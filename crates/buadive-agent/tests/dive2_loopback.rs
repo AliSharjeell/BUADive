@@ -583,3 +583,95 @@ async fn offline_first_turn_retries_and_recovers_without_desktop_actions() {
     assert!(!run.events.iter().any(|e| e.kind == TraceEventKind::ToolCall));
     assert!(harness.status().offline_retry.is_none());
 }
+
+/// Runs a 30-step plan, says `follow_up` during the first step, and returns the steps that ran and
+/// the second model request.
+async fn steps_run_after(follow_up: &str) -> (usize, String) {
+    const STEPS: usize = 30;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let mut reader = BufReader::new(sock);
+            let request = read_http_request(&mut reader).await;
+            let first = {
+                let mut seen = seen.lock();
+                seen.push(request);
+                seen.len() == 1
+            };
+            let content = if first {
+                let steps = vec![json!({"tool": "hotkey", "args": {"keys": "escape"}}); STEPS];
+                json!({"thought": "Working through the checklist", "steps": steps})
+            } else {
+                json!({"done": "Finished"})
+            };
+            let body = json!({"choices": [{"message": {"content": content.to_string()}}]}).to_string();
+            let mut sock = reader.into_inner();
+            let _ = sock.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await;
+        }
+    });
+
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let mut trace_rx = traces.subscribe();
+    let providers = ProviderEngine::new();
+    let harness = AgentHarness::new(
+        providers.clone(),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        traces.clone(),
+        hub.clone(),
+    );
+    let mut cfg = AppConfig::default();
+    cfg.provider = ProviderKind::OpenAiByok;
+    cfg.model = "queued-actions".into();
+    cfg.byok.openai_base_url = format!("http://{addr}");
+    cfg.byok.openai_api_key = "test-key".into();
+    cfg.animate_cursor = false;
+    cfg.network_health_monitoring = false;
+    providers.for_account(cfg.account_id(&cfg.provider)).mark_ready(
+        &cfg.provider, cfg.api(), &cfg.model, cfg.reasoning_effort, 15,
+    );
+
+    let steer = hub.clone();
+    let words = follow_up.split_whitespace().count();
+    let event = buadive_core::SteerEvent::voice_final(follow_up, words).in_session(91).in_utterance(2);
+    tokio::spawn(async move {
+        while let Ok((_, ev)) = trace_rx.recv().await {
+            if ev.title == "Tool: hotkey" {
+                steer.send(event);
+                break;
+            }
+        }
+    });
+    let mut rx = hub.subscribe();
+    let goal = buadive_core::SteerEvent::voice_final("Work through the checklist carefully", 5)
+        .in_session(91)
+        .in_utterance(1);
+    let out = harness.run_with_events(goal, cfg, None, None, &mut rx).await.unwrap();
+    server.abort();
+    assert!(out.success, "{}", out.summary);
+    let run = traces.get_run(&out.run_id).unwrap();
+    let ran = run.events.iter()
+        .filter(|e| e.kind == TraceEventKind::ToolCall && e.tool_name.as_deref() == Some("hotkey"))
+        .count();
+    let second = requests.lock().get(1).cloned().unwrap_or_default();
+    (ran, second)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_stops_queued_steps_but_an_added_clause_does_not() {
+    let (ran, request) = steps_run_after("use blue for the boxes").await;
+    eprintln!("[QUEUE] change: {ran} of 30 steps ran");
+    assert!(ran < 30, "a change must stop the queued steps");
+    assert!(request.contains("use blue for the boxes") && request.contains("planned steps were not run"));
+
+    let (ran, request) = steps_run_after("and use blue for the boxes").await;
+    eprintln!("[QUEUE] added clause: {ran} of 30 steps ran");
+    assert_eq!(ran, 30, "an added clause must not stop the queued steps");
+    assert!(request.contains("use blue for the boxes"));
+}

@@ -44,6 +44,33 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
 }
 
+/// A finished sentence that changes the work already planned, such as "make it red" or "but don't
+/// send it". Steps planned before it are out of date. Added clauses such as "and use blue" are not,
+/// and neither is the rest of the sentence the plan was made from.
+pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
+    let same_utterance = ev.session.is_some()
+        && ev.session == planned_for.session
+        && ev.utterance.is_some()
+        && ev.utterance == planned_for.utterance;
+    if !ev.is_user_intent() || !ev.is_final || same_utterance {
+        return false;
+    }
+    let raw = clean(&ev.text);
+    let english = buadive_core::russian::interpret(&raw);
+    let mut text = english.as_deref().unwrap_or(&raw);
+    while let Some(rest) = ["okay", "ok", "please", "uh", "um", "so", "well"].iter()
+        .find_map(|lead| text.strip_prefix(lead).filter(|rest| rest.starts_with([' ', ','])))
+    {
+        text = rest.trim_start_matches([' ', ',']);
+    }
+    [
+        "make it ", "make that ", "change it ", "change the ", "use ", "click use ", "like use ",
+        "i meant ", "i mean ", "but ", "and don't ", "and do not ",
+    ]
+    .iter()
+    .any(|start| text.starts_with(start))
+}
+
 pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if !ev.is_user_intent() {
         return None;
@@ -333,6 +360,23 @@ mod tests {
             route(&first, &SteerEvent::text_final("Open Calculator", 2)),
             Some(Change::Interrupt(_))
         ));
+    }
+
+    #[test]
+    fn changes_revise_the_plan_but_added_clauses_do_not() {
+        let first = voice(1, "draw a house");
+        for text in ["Make it red.", "Okay use blue", "I meant the left one", "But don't send it", "and don't save it"] {
+            assert!(revises_plan(&first, &voice(2, text)), "{text}");
+            assert!(route(&first, &voice(2, text)).is_none(), "already handled: {text}");
+        }
+        for text in ["and use blue", "Then add a chimney", "also make it red", "with a door", "Okay.", "yes", "continue"] {
+            assert!(!revises_plan(&first, &voice(2, text)), "{text}");
+        }
+        // The plan may start on the first words of a sentence. Its ending is not a change.
+        let part = SteerEvent::voice_partial("use the pencil", "use the pencil", 3).in_session(8).in_utterance(1);
+        assert!(!revises_plan(&part, &voice(1, "use the pencil and draw a house")));
+        assert!(!revises_plan(&first, &SteerEvent::voice_partial("make it", "make it", 2).in_session(8).in_utterance(2)));
+        assert!(revises_plan(&first, &SteerEvent::text_final("make it red", 3)));
     }
 
     #[test]

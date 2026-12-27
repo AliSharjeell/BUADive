@@ -1738,6 +1738,8 @@ impl AgentHarness {
             // Race model turn against live user-steer interrupt, cancel, and validated streamed actions!
             let turn_started_final = input.is_final;
             let turn_started_words = input.word_count;
+            let planned_for = input.clone();
+            let mut plan_revised = false;
             let turn_is_verify = self.live_status.read().activity == Activity::Verifying;
             let turn_future = providers
                 .send_turn(&cfg.provider, cfg.api(), &req, Some(delta_tx));
@@ -1896,8 +1898,11 @@ impl AgentHarness {
                                         providers.cancel_inflight(&cfg.provider)).await;
                                     break None;
                                 }
+                                plan_revised |= agenda::revises_plan(&planned_for, &ev);
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
+                                // Streamed actions already ran, so keep this turn and its reports.
+                                let restart_for_revision = plan_revised && streamed_batch_reports.is_empty();
                                 let obsolete_tiny_partial = !turn_started_final
                                     && turn_started_words <= 5
                                     && ev.is_final
@@ -1908,7 +1913,7 @@ impl AgentHarness {
                                 let preempt_for_local = last_action_report.is_empty()
                                     && pinned_hwnd.is_none()
                                     && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some();
-                                if correction || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session) {
+                                if correction || restart_for_revision || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session) {
                                     // Explicit reversal/correction, local fast-path preemption, or tiny <6w
                                     // partial superseded by full utterance: cancel obsolete turn immediately!
                                     let _ = tokio::time::timeout(
@@ -2475,11 +2480,21 @@ impl AgentHarness {
                                     transition = Some(change);
                                     continue 'planning;
                                 }
+                                plan_revised |= agenda::revises_plan(&planned_for, &ev);
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                 interrupted_by_steer = Some(input.clone());
                             }
                         }
                         if hard_redirect {
+                            break;
+                        }
+                        if plan_revised {
+                            recovery_note = format!(
+                                "The user changed the request, so the last {} planned steps were not run. Updated goal: \"{}\". Plan again from the current screen, without repeating finished steps.",
+                                batch_len - idx, input.text
+                            );
+                            // Queued steps may have skipped observation, so look again before planning.
+                            if pinned_hwnd.is_none() { last_snap = None; }
                             break;
                         }
                         if interrupted_by_steer.is_some() || !input.is_final {
@@ -2779,6 +2794,7 @@ impl AgentHarness {
                                         }
                                         // Additive mid-sentence continuation while an action runs: record it
                                         // without dropping the in-flight tool, then stop after this step if needed.
+                                        plan_revised |= agenda::revises_plan(&planned_for, &ev);
                                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                         interrupted_by_steer = Some(input.clone());
                                     }
