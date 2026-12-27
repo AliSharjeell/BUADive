@@ -483,7 +483,7 @@ pub(super) fn escape_down() -> bool {
     unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 }
 }
 
-pub(super) fn present(hwnd: Window, frame: &Pixmap) {
+pub(super) fn present(hwnd: Window, frame: &Pixmap, _scale: f32) {
     let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - frame.width() as i32) / 2;
     present_layered(hwnd, x, 0, frame);
 }

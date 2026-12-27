@@ -96,6 +96,9 @@ impl NotchView {
 }
 
 fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>) {
+    if let Some(screen) = NSScreen::screens(mtm).firstObject() {
+        BACKING_SCALE.store((screen.backingScaleFactor() as f32).to_bits(), Ordering::Relaxed);
+    }
     let panel = new_panel(mtm, "BUADive Dynamic Notch");
     let view: Retained<NotchView> = unsafe { msg_send![NotchView::alloc(mtm), init] };
     let area = unsafe {
@@ -232,15 +235,18 @@ pub(super) fn hide(_: Window) {
     });
 }
 
-pub(super) fn present(_: Window, frame: &Pixmap) {
-    let scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
+pub(super) fn present(_: Window, frame: &Pixmap, scale: f32) {
+    let scale = scale.max(1.0);
     if NEXT_FRAME.lock().replace((frame.clone(), scale)).is_some() {
         return; // The main thread has yet to draw the frame this one replaces.
     }
     on_main(|mtm| {
         let Some((frame, scale)) = NEXT_FRAME.lock().take() else { return };
         let Some(screen) = NSScreen::screens(mtm).firstObject() else { return };
-        BACKING_SCALE.store((screen.backingScaleFactor() as f32).to_bits(), Ordering::Relaxed);
+        let backing = (screen.backingScaleFactor() as f32).max(1.0);
+        if BACKING_SCALE.swap(backing.to_bits(), Ordering::Relaxed) != backing.to_bits() {
+            wake();
+        }
         let Some(image) = image_from_pixmap(&frame) else { return };
         let size = NSSize::new(frame.width() as f64 / scale as f64, frame.height() as f64 / scale as f64);
         let rect = below_camera(screen.frame(), screen.safeAreaInsets().top, size);

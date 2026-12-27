@@ -51,19 +51,38 @@ fn already_installed(code: Option<i32>) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+const BREW_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+#[cfg(target_os = "macos")]
+fn brew_install_command(brew: &Path, package: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(brew);
+    cmd.arg("install")
+        .args(package.split(' '))
+        .env("NONINTERACTIVE", "1")
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+        .env("HOMEBREW_NO_ENV_HINTS", "1")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+#[cfg(target_os = "macos")]
 async fn install_package(package: &str) -> Result<()> {
     let Some(brew) = resolve_executable("brew") else {
         AppCatalog::open_url("https://brew.sh")?;
         anyhow::bail!("Install Homebrew, then retry.");
     };
-    let status = tokio::process::Command::new(brew)
-        .arg("install")
-        .args(package.split(' '))
-        .env("NONINTERACTIVE", "1")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .await
+    let mut child = brew_install_command(&brew, package)
+        .spawn()
         .context("Homebrew could not start")?;
+    let status = tokio::time::timeout(BREW_INSTALL_TIMEOUT, child.wait())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Homebrew install timed out. Run `brew install {package}` in Terminal."
+            )
+        })??;
     ensure!(status.success(), "Homebrew could not install it. Run `brew install {package}` in Terminal.");
     Ok(())
 }
@@ -226,6 +245,23 @@ fn account_script(path: &Path, args: &[&str], env: &HashMap<String, String>, sta
          TMPDIR=\"$TMPDIR\" LANG=\"${{LANG:-en_US.UTF-8}}\" {} {}\n",
         quote(&status.to_string_lossy()), changed.join(" "), command.join(" "),
     )
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn brew_install_disables_auto_update() {
+    let cmd = brew_install_command(Path::new("/opt/homebrew/bin/brew"), "--cask antigravity-cli");
+    let std_cmd = cmd.as_std();
+    let args: Vec<_> = std_cmd.get_args().map(|a| a.to_string_lossy()).collect();
+    assert_eq!(args, ["install", "--cask", "antigravity-cli"]);
+    let envs: HashMap<_, _> = std_cmd
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_string_lossy(), v?.to_string_lossy())))
+        .collect();
+    assert_eq!(envs.get("NONINTERACTIVE").map(AsRef::as_ref), Some("1"));
+    assert_eq!(envs.get("HOMEBREW_NO_AUTO_UPDATE").map(AsRef::as_ref), Some("1"));
+    assert_eq!(envs.get("HOMEBREW_NO_INSTALL_CLEANUP").map(AsRef::as_ref), Some("1"));
+    assert_eq!(envs.get("HOMEBREW_NO_ENV_HINTS").map(AsRef::as_ref), Some("1"));
 }
 
 #[cfg(target_os = "macos")]
