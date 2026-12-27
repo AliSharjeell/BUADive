@@ -1,0 +1,3 @@
+# Overrides the Windows toolchain pinned at the repository root.
+[toolchain]
+channel = "stable"
