@@ -1,6 +1,11 @@
 mod dependencies;
+#[cfg_attr(target_os = "macos", path = "updates_macos.rs")]
 mod updates;
+#[cfg_attr(target_os = "macos", path = "package_macos.rs")]
 mod package;
+#[cfg(target_os = "macos")]
+#[path = "sign_in_macos.rs"]
+mod sign_in;
 mod art;
 mod install;
 mod companion;
@@ -29,7 +34,7 @@ use std::time::Duration;
 #[command(
     name = "buadive",
     version,
-    about = "BUA Dive: Ultra-fast pure-Rust Windows computer-use agent"
+    about = "BUA Dive: Ultra-fast pure-Rust computer-use agent"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -40,7 +45,7 @@ struct Cli {
 enum Commands {
     /// Launch Dynamic Notch + Full Companion Observability App (default)
     Gui,
-    /// Run a live Windows task and print the full observability trace + timings
+    /// Run a live desktop task and print the full observability trace + timings
     Run {
         goal: String,
         #[arg(long)]
@@ -69,14 +74,14 @@ enum Commands {
         #[arg(long)]
         discover: bool,
     },
-    /// Verify local streaming STT (`transcribe.dll` + Moonshine Medium / Nemotron GGUF, optional --wav real speech test)
+    /// Verify local streaming STT (Moonshine Medium / Nemotron GGUF, optional --wav real speech test)
     TestStt {
         #[arg(long)]
         wav: Option<String>,
         #[arg(long)]
         model: Option<String>,
     },
-    /// Probe the default Windows WASAPI microphone + 16 kHz resampler + VAD levels
+    /// Probe the default microphone + 16 kHz resampler + VAD levels
     TestMic {
         #[arg(long, default_value_t = 1500)]
         ms: u64,
@@ -110,7 +115,13 @@ fn main() -> Result<()> {
         )
         .init();
 
+    #[cfg(target_os = "macos")]
+    if let Err(e) = package::adopt_shell_path() {
+        tracing::warn!("Using the default PATH: {e:#}");
+    }
+
     // Ensure DPI awareness on Windows so UIA rects, BitBlt screenshots, and cursor overlay align 1:1!
+    #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -118,6 +129,7 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    #[cfg(windows)]
     if matches!(&cli.command, None | Some(Commands::Gui)) {
         // Explorer creates a private console for console-subsystem executables.
         // Keep CLI output and any terminal the user actually launched from.
@@ -126,6 +138,7 @@ fn main() -> Result<()> {
             if GetConsoleProcessList(&mut [0; 2]) == 1 { let _ = FreeConsole(); }
         }
     }
+    #[cfg(windows)]
     if cli.command.is_none() {
         let path = std::env::current_exe()?;
         if package::is_setup(&path) {
@@ -140,6 +153,17 @@ fn main() -> Result<()> {
 
     match cli.command.unwrap_or(Commands::Gui) {
         Commands::Gui => run_gui(rt),
+        // macOS serves the cursor and highlight windows from the main thread.
+        #[cfg(target_os = "macos")]
+        command => buadive_macos::app::run_with_overlays(move || run_command(rt, command))?,
+        #[cfg(windows)]
+        command => run_command(rt, command),
+    }
+}
+
+fn run_command(rt: tokio::runtime::Runtime, command: Commands) -> Result<()> {
+    match command {
+        Commands::Gui => unreachable!("handled by main"),
         Commands::Run {
             goal,
             provider,
@@ -215,7 +239,7 @@ fn run_gui(rt: tokio::runtime::Runtime) -> Result<()> {
                 warm_cfg.provider.clone(),
                 &warm_cfg.model,
                 warm_cfg.reasoning_effort,
-                buadive_agent::SYSTEM_PROMPT,
+                buadive_agent::system_prompt(),
             )
             .await
         {
@@ -320,6 +344,11 @@ async fn run_cli_task(
     }
 
     let hub = SteeringHub::new();
+    #[cfg(target_os = "macos")]
+    {
+        buadive_macos::require_accessibility()?;
+        buadive_cursor::watch_escape(hub.clone());
+    }
     let traces = TraceStore::new();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
@@ -442,7 +471,7 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     if let Some(m) = model_override {
         cfg.voice.stt_model_path = m;
     }
-    println!("Loading transcribe.dll: {}", cfg.voice.transcribe_dll_path);
+    println!("Loading speech library: {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
     let mut eng = TranscribeEngine::load(

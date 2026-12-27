@@ -4,7 +4,7 @@ use buadive_cursor::{
     capture_cv_region, capture_screenshot, capture_snippet, capture_snippet_sized,
     clear_screen_annotations, clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_text, focus_window_by_hwnd, foreground_window_rect,
     generate_arc_points, generate_ellipse_points, generate_star_points, hover_point,
-    manage_window_hwnd, mouse_click, mouse_scroll, send_hotkey, show_screen_annotations,
+    manage_window_hwnd, mouse_click, native_shortcut, mouse_scroll, send_hotkey, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
@@ -753,7 +753,7 @@ impl ToolExecutor {
                     output = "Aborted by user override.".into();
                 } else {
                     if clear && !value_set {
-                        send_hotkey("ctrl+a")?;
+                        send_hotkey(native_shortcut("ctrl+a"))?;
                         if text.is_empty() { send_hotkey("backspace")?; }
                     }
                     if !value_set && !text.is_empty() {
@@ -1105,7 +1105,7 @@ impl ToolExecutor {
                         if window != 0 {
                             let _ = focus_window_by_hwnd(window);
                         }
-                        send_hotkey("ctrl+v")?;
+                        send_hotkey(native_shortcut("ctrl+v"))?;
                         need_dom_refresh = true;
                         settle_ms = 50;
                     }
@@ -1125,7 +1125,7 @@ impl ToolExecutor {
                         if window != 0 {
                             let _ = focus_window_by_hwnd(window);
                         }
-                        send_hotkey("ctrl+v")?;
+                        send_hotkey(native_shortcut("ctrl+v"))?;
                         need_dom_refresh = true;
                         settle_ms = 50;
                     }
@@ -1195,10 +1195,10 @@ impl ToolExecutor {
                     if let Some((hx, hy)) = hover_xy {
                         let _scope = BatchCursorScope::enter();
                         let _ = hover_point(window, hx, hy);
-                        send_hotkey("ctrl+v")?;
+                        send_hotkey(native_shortcut("ctrl+v"))?;
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     } else {
-                        send_hotkey("ctrl+v")?;
+                        send_hotkey(native_shortcut("ctrl+v"))?;
                     }
                     need_dom_refresh = true;
                     settle_ms = 24;
@@ -1701,12 +1701,7 @@ impl ToolExecutor {
                 let still_self = matches!(tool, "open_url" | "open_app" | "open_path")
                     && now.window.process_name.eq_ignore_ascii_case("buadive.exe");
                 let app_ready = if let Some(ref q) = launched_app_q {
-                    let q_key = match q.as_str() {
-                        "calc" => "calculator",
-                        "wt" | "terminal" => "terminal",
-                        "vscode" | "vs code" => "visual studio code",
-                        other => other,
-                    };
+                    let q_key = buadive_cursor::apps::window_name(q);
                     now.window.title.to_ascii_lowercase().contains(q_key)
                         || now.window.process_name.to_ascii_lowercase().contains(q_key)
                 } else {
@@ -1716,10 +1711,7 @@ impl ToolExecutor {
                 // automatically restore & focus its window instead of wasting 3 LLM turns!
                 if !app_ready && !tried_restore_existing && started.elapsed() >= Duration::from_millis(450) {
                     if let Some(ref q) = launched_app_q {
-                        let q_key = match q.as_str() {
-                            "calc" => "calculator",
-                            other => other,
-                        };
+                        let q_key = buadive_cursor::apps::window_name(q);
                         if let Ok(wins) = self.uia.list_windows().await {
                             if let Some(found) = wins.into_iter().find(|w| {
                                 w.title.to_ascii_lowercase().contains(q_key)
@@ -2103,6 +2095,9 @@ fn site_tab_title_aliases(key: &str) -> &'static [&'static str] {
 }
 
 fn is_web_browser_process(process_name: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return buadive_uia::is_browser_process(process_name);
+    }
     let p = process_name.to_ascii_lowercase();
     ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
         .iter()
@@ -2111,6 +2106,11 @@ fn is_web_browser_process(process_name: &str) -> bool {
 
 fn is_chromium_or_browser(process_name: &str) -> bool {
     let p = process_name.to_ascii_lowercase();
+    if cfg!(target_os = "macos") {
+        return buadive_uia::is_browser_process(&p)
+            || p.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word,
+                "electron" | "code" | "discord" | "spotify" | "slack" | "notion" | "obsidian" | "figma" | "whatsapp"));
+    }
     [
         "chrome", "msedge", "dia", "arc", "brave", "firefox", "opera", "vivaldi", "electron",
         "t3 code", "code.exe", "discord", "spotify", "slack", "notion", "obsidian", "figma",

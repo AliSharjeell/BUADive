@@ -8,7 +8,7 @@ pub mod vad;
 pub use capture::{list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
 pub use ffi::TranscribeEngine;
 pub use resampler::Resampler16k;
-pub use silero::{SileroVad, VadEngine};
+pub use silero::{SileroVad, VadEngine, RUNTIME_LIBRARY};
 pub use steerer::{IncrementalWordSteerer, SteerDecision};
 pub use vad::SimpleVad;
 

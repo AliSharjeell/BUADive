@@ -41,6 +41,24 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
 }
 
+/// A finished instruction that should stop the current plan or queued actions, so the model can
+/// plan again with it. Short acknowledgements let the work continue.
+pub(crate) fn interrupts(ev: &SteerEvent) -> bool {
+    ev.is_user_intent() && ev.is_final && !matches!(
+        clean(&ev.text).as_str(),
+        "yes" | "yeah" | "yep" | "ok" | "okay" | "good" | "great" | "nice" | "cool" | "thanks" | "thank you"
+            | "continue" | "keep going" | "go on" | "go ahead" | "yes please" | "perfect" | "right" | "alright"
+    )
+}
+
+#[test]
+fn finished_instructions_interrupt_but_acknowledgements_do_not() {
+    assert!(interrupts(&SteerEvent::voice_final("no make the boxes bigger", 5)));
+    assert!(interrupts(&SteerEvent::voice_final("and use blue", 3)));
+    assert!(!interrupts(&SteerEvent::voice_final("Okay.", 1)));
+    assert!(!interrupts(&SteerEvent::voice_partial("open my file", "open my file", 3)));
+}
+
 pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if !ev.is_user_intent() {
         return None;

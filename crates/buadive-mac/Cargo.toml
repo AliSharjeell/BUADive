@@ -1,0 +1,19 @@
+[package]
+name = "buadive-mac"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+buadive-agent.workspace = true
+buadive-core.workspace = true
+buadive-cursor.workspace = true
+buadive-providers.workspace = true
+buadive-uia.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+base64.workspace = true
+buadive-macos.workspace = true

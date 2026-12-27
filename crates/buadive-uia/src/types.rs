@@ -320,6 +320,15 @@ impl UiSnapshot {
         if let Some(id) = id {
             let id_trim = id.trim();
             if let Some(node) = self.nodes.iter().find(|n| n.id.eq_ignore_ascii_case(id_trim)) {
+                // Models sometimes pair the right name with a neighbour's ID. Trust the name when
+                // it is exactly one other control's.
+                if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&node.name)) {
+                    let mut named = self.nodes.iter()
+                        .filter(|n| n.is_interactive() && n.name.eq_ignore_ascii_case(name));
+                    if let (Some(only), None) = (named.next(), named.next()) {
+                        return Some(only);
+                    }
+                }
                 return Some(node);
             }
         }
@@ -342,6 +351,11 @@ impl UiSnapshot {
                 .find(|n| n.name.to_ascii_lowercase() == q || n.automation_id.to_ascii_lowercase() == q)
             {
                 return Some(n);
+            }
+            // A stale ID means the window changed, and "1" is part of many names. Guessing in
+            // either case can click something in the wrong app.
+            if id.is_some_and(|id| !id.trim().is_empty()) || q.chars().count() < 3 {
+                return None;
             }
             if let Some(n) = self
                 .nodes
@@ -377,6 +391,43 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exact_unique_name_beats_a_mismatched_id() {
+        let button = |id: &str, name: &str| UiNode {
+            id: id.into(), role: "btn".into(), name: name.into(), automation_id: String::new(), value: None,
+            state: None, rect: Rect::default(), actions: vec![UiAction::Invoke], has_focus: false,
+            is_enabled: true, runtime_id: vec![],
+        };
+        let snap = UiSnapshot {
+            nodes: vec![button("e10", "7"), button("e12", "9"), button("e20", "Open"), button("e21", "Open")],
+            ..Default::default()
+        };
+        let found = |id, name| snap.find_node(Some(id), Some(name)).unwrap().id.as_str();
+        assert_eq!(found("e12", "7"), "e10");
+        assert_eq!(found("e12", "9"), "e12");
+        // No match, or several, leaves the ID in charge.
+        assert_eq!(found("e12", "nine"), "e12");
+        assert_eq!(found("e21", "Open"), "e21");
+        assert_eq!(found("e12", "Open"), "e12");
+    }
+
+    #[test]
+    fn a_stale_id_never_falls_back_to_a_loose_name_match() {
+        let snap = UiSnapshot {
+            nodes: vec![UiNode {
+                id: "e1".into(), role: "btn".into(), name: "Desktop - claude - 213x62".into(),
+                automation_id: String::new(), value: None, state: None, rect: Rect::default(),
+                actions: vec![UiAction::Invoke], has_focus: false, is_enabled: true, runtime_id: vec![],
+            }],
+            ..Default::default()
+        };
+        assert!(snap.find_node(Some("e32"), Some("1")).is_none());
+        assert!(snap.find_node(Some("e32"), Some("claude")).is_none());
+        assert!(snap.find_node(None, Some("1")).is_none());
+        assert!(snap.find_node(None, Some("claude")).is_some());
+        assert!(snap.find_node(Some("e32"), Some("desktop - claude - 213x62")).is_some());
+    }
 
     #[test]
     fn compact_prompt_is_concise_and_diffs_cleanly() {

@@ -177,6 +177,11 @@ impl Default for HotkeyConfig {
     }
 }
 
+/// Acting on half a sentence is fast but often wrong, so macOS waits by default.
+fn act_while_speaking() -> bool {
+    cfg!(windows)
+}
+
 fn default_false() -> bool {
     false
 }
@@ -195,11 +200,15 @@ pub struct VoiceConfig {
     pub vad_model_path: String,
     /// Number of new words before firing an incremental mid-flight steer
     pub steer_word_stride: usize,
+    /// Start on the first words instead of waiting for the end of the sentence
+    #[serde(default = "act_while_speaking")]
+    pub act_while_speaking: bool,
     pub vad_silence_ms: u64,
     pub n_threads: i32,
     pub use_vulkan: bool,
 }
 
+#[cfg(windows)]
 impl Default for VoiceConfig {
     fn default() -> Self {
         let local_app_data = std::env::var("LOCALAPPDATA")
@@ -238,6 +247,7 @@ impl Default for VoiceConfig {
             stt_model_path,
             vad_model_path: if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
             steer_word_stride: 3,
+            act_while_speaking: act_while_speaking(),
             vad_silence_ms: 780,
             n_threads: 4,
             use_vulkan: false,
@@ -245,23 +255,71 @@ impl Default for VoiceConfig {
     }
 }
 
-pub fn find_moonshine_medium() -> Option<String> {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let base = PathBuf::from(local).join("BUADive-Computer");
-        for rel in [
-            r"models\moonshine-streaming-medium-Q8_0.gguf",
-            r"voice-0.6\moonshine-streaming-medium-Q8_0.gguf",
-            r"models\moonshine-streaming-medium-F16.gguf",
-        ] {
-            let p = base.join(rel);
-            if p.is_file() {
-                return Some(p.to_string_lossy().into_owned());
-            }
+#[cfg(not(windows))]
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        let pack = data_dir().join("voice-0.6");
+        let file = |name: &str| pack.join(name).to_string_lossy().into_owned();
+        Self {
+            enabled: true,
+            always_listening: false,
+            input_device: None,
+            transcribe_dll_path: file(speech_library()),
+            stt_model_path: find_moonshine_medium().unwrap_or_else(|| file(SPEECH_MODEL)),
+            vad_model_path: file("silero_vad.onnx"),
+            steer_word_stride: 3,
+            act_while_speaking: act_while_speaking(),
+            vad_silence_ms: 780,
+            n_threads: 4,
+            use_vulkan: false,
         }
     }
-    let profile = std::env::var("USERPROFILE").ok()?;
-    let snapshots = PathBuf::from(profile)
-        .join(r".cache\huggingface\hub\models--handy-computer--moonshine-streaming-medium-gguf\snapshots");
+}
+
+/// Folder for downloads such as the voice pack.
+pub fn data_dir() -> PathBuf {
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("BUADive-Computer")
+    } else {
+        AppConfig::config_path().parent().map(PathBuf::from).unwrap_or_default()
+    }
+}
+
+/// File name of the native speech library.
+pub fn speech_library() -> &'static str {
+    if cfg!(windows) { "transcribe.dll" } else { "libtranscribe.dylib" }
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+/// File name of the speech model the installer downloads.
+pub const SPEECH_MODEL: &str = if cfg!(windows) {
+    "moonshine-streaming-medium-Q8_0.gguf"
+} else {
+    // Fewer errors at the same speed, but it cannot stream, which Windows relies on.
+    "cohere-transcribe-2.0-nano-Q4_K_M.gguf"
+};
+
+/// The best installed speech model.
+pub fn find_moonshine_medium() -> Option<String> {
+    let base = data_dir();
+    if let Some(p) = ["models", "voice-0.6"].iter().map(|d| base.join(d).join(SPEECH_MODEL)).find(|p| p.is_file()) {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    for (folder, name) in [
+        ("models", "moonshine-streaming-medium-Q8_0.gguf"),
+        ("voice-0.6", "moonshine-streaming-medium-Q8_0.gguf"),
+        ("models", "moonshine-streaming-medium-F16.gguf"),
+    ] {
+        let p = base.join(folder).join(name);
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    let snapshots = home()?.join(".cache").join("huggingface").join("hub")
+        .join("models--handy-computer--moonshine-streaming-medium-gguf").join("snapshots");
     let entries = std::fs::read_dir(snapshots).ok()?;
     for entry in entries.flatten() {
         let candidate = entry.path().join("moonshine-streaming-medium-Q8_0.gguf");
@@ -273,13 +331,13 @@ pub fn find_moonshine_medium() -> Option<String> {
 }
 
 pub fn moonshine_medium_installed() -> bool {
-    find_moonshine_medium().is_some()
+    // Older macOS installs have Moonshine, which still works but is offered the upgrade.
+    find_moonshine_medium().is_some_and(|p| cfg!(windows) || p.ends_with(SPEECH_MODEL))
 }
 
 fn find_handy_q8_nemotron() -> Option<String> {
-    let profile = std::env::var("USERPROFILE").ok()?;
-    let snapshots = PathBuf::from(profile)
-        .join(r".cache\huggingface\hub\models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf\snapshots");
+    let snapshots = home()?.join(".cache").join("huggingface").join("hub")
+        .join("models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf").join("snapshots");
     let entries = std::fs::read_dir(snapshots).ok()?;
     for entry in entries.flatten() {
         let candidate = entry.path().join("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf");
@@ -410,9 +468,12 @@ impl AppConfig {
     }
 
     pub fn config_path() -> PathBuf {
-        let base = std::env::var("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir());
+        let base = if cfg!(target_os = "macos") {
+            std::env::var("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+        } else {
+            std::env::var("APPDATA").map(PathBuf::from)
+        }
+        .unwrap_or_else(|_| std::env::temp_dir());
         base.join("BUADive-Computer").join("config.json")
     }
 
@@ -429,6 +490,9 @@ impl AppConfig {
                 }
                 // Auto-upgrade legacy Nemotron GGUF paths to Moonshine Streaming Medium (higher accuracy, 2x lighter & faster)
                 let model_lower = cfg.voice.stt_model_path.to_ascii_lowercase();
+                if cfg!(not(windows)) && model_lower.contains("moonshine") && moonshine_medium_installed() {
+                    cfg.voice.stt_model_path = find_moonshine_medium().unwrap_or_default();
+                }
                 if model_lower.contains("nemotron-3.5-asr-streaming") {
                     if let Some(ms) = find_moonshine_medium() {
                         cfg.voice.stt_model_path = ms;

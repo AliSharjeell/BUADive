@@ -1,10 +1,20 @@
 pub mod annotate;
+pub mod annotation;
 pub mod apps;
+#[cfg(target_os = "macos")]
+mod capture_macos;
+#[cfg(windows)]
+mod capture_windows;
 pub mod clipboard;
 pub mod cv_watch;
+pub mod gesture;
+#[cfg_attr(target_os = "macos", path = "input_macos.rs")]
 pub mod input;
 pub mod overlay;
 pub mod screenshot;
+#[cfg_attr(windows, path = "surface_windows.rs")]
+#[cfg_attr(target_os = "macos", path = "surface_macos.rs")]
+mod surface;
 pub mod typography;
 
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
@@ -30,3 +40,32 @@ pub use screenshot::{
     capture_screenshot, capture_snippet, capture_snippet_sized, ScreenResolution, ScreenshotResult,
     ScreenshotScope, SnippetResult,
 };
+
+/// Turns Esc into a stop request while a command-line task runs. The app's notch does this itself.
+#[cfg(target_os = "macos")]
+pub fn watch_escape(hub: buadive_core::SteeringHub) {
+    std::thread::spawn(move || loop {
+        if surface::is_escape_pressed() {
+            hub.request_cancel();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    });
+}
+
+/// Translates a shortcut the agent sends on its own behalf into the platform's equivalent.
+/// Shortcuts chosen by the model are sent exactly as written.
+pub fn native_shortcut(windows_keys: &'static str) -> &'static str {
+    if !cfg!(target_os = "macos") {
+        return windows_keys;
+    }
+    match windows_keys {
+        "ctrl+a" => "cmd+a",
+        "ctrl+v" => "cmd+v",
+        "ctrl+r" => "cmd+r",
+        "ctrl+t" => "cmd+t",
+        "ctrl+w" => "cmd+w",
+        "alt+left" => "cmd+[",
+        "alt+right" => "cmd+]",
+        other => other,
+    }
+}

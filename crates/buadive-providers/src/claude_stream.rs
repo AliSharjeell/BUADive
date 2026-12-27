@@ -534,7 +534,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("buadive-mock-claude-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let py_script = dir.join("mock_claude.py");
-        let shim = dir.join("mock_claude.cmd");
+        let shim = dir.join(if cfg!(windows) { "mock_claude.cmd" } else { "mock_claude" });
         std::fs::write(
             &py_script,
             r#"import sys, json, os
@@ -556,11 +556,14 @@ for line in sys.stdin:
 "#,
         )
         .unwrap();
-        std::fs::write(
-            &shim,
-            format!("@echo off\r\npython \"{}\" %*\r\n", py_script.display()),
-        )
-        .unwrap();
+        let launcher = if cfg!(windows) {
+            format!("@echo off\r\npython \"{}\" %*\r\n", py_script.display())
+        } else {
+            format!("#!/bin/sh\nexec python3 \"{}\"\n", py_script.display())
+        };
+        std::fs::write(&shim, launcher).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
         let client = WarmClaudeClient::for_test_exe(shim.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();

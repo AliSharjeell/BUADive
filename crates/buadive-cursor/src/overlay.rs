@@ -1,25 +1,11 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use buadive_core::SteeringHub;
 use fontdue::Font;
 use crate::typography::{inter, measure_text, draw_text as draw_text_premul};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
-use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-};
+use crate::surface::{is_escape_pressed, monitor_bounds, scale_at, Surface};
 
 const CANVAS_W: i32 = 340;
 const CANVAS_H: i32 = 120;
@@ -47,7 +33,7 @@ enum CursorCmd {
     Shutdown,
 }
 
-/// Skydive-style animated Win32 layered cursor overlay with pearl cursor,
+/// Skydive-style animated cursor overlay with pearl cursor,
 /// smooth curved glide, click ripple, floating action pill, and instant human-override stop.
 #[derive(Clone)]
 pub struct CursorAnimator {
@@ -99,15 +85,6 @@ impl CursorAnimator {
     }
 }
 
-unsafe extern "system" fn cursor_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
 struct Motion {
     start: Instant,
     from: (f32, f32),
@@ -141,13 +118,13 @@ fn run_overlay_loop(
     _human_override: bool,
 ) -> Result<()> {
     let font = inter(true);
-    let hwnd = create_cursor_window()?;
+    let mut surface = Surface::new(false)?;
     let mut motion: Option<Motion> = None;
     let mut visible = false;
     let mut next_frame = Instant::now();
     let mut pending = None;
     'worker: loop {
-        pump_messages();
+        surface.pump();
         let timeout = if motion.is_some() {
             next_frame.saturating_duration_since(Instant::now())
         } else { Duration::from_millis(100) };
@@ -189,21 +166,17 @@ fn run_overlay_loop(
                 m.tracking = true;
             }
             if alpha > 0. {
-                render_cursor_frame(hwnd, pos.0.round() as i32, pos.1.round() as i32,
+                render_cursor_frame(&mut surface, pos.0.round() as i32, pos.1.round() as i32,
                     &m.label, pulse, alpha, font);
-                if !visible {
-                    unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
-                    visible = true;
-                }
+                visible = true;
                 next_frame = now + Duration::from_millis(14);
             } else { motion = None; }
         }
         if visible && motion.is_none() {
-            unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+            surface.hide();
             visible = false;
         }
     }
-    unsafe { let _ = DestroyWindow(hwnd); }
     Ok(())
 }
 
@@ -218,51 +191,8 @@ fn glide_reaches_target_before_pulse_and_fades_even_without_hide() {
     assert_eq!(m.sample(start + Duration::from_millis(1100)).2, 0.);
 }
 
-fn create_cursor_window() -> Result<HWND> {
-    unsafe {
-        let hinstance = GetModuleHandleW(None)?;
-        let class_name = w!("BUADiveCursorOverlayClass");
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(cursor_wnd_proc),
-            hInstance: hinstance.into(),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
-
-        let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class_name,
-            w!("BUADive Cursor"),
-            WS_POPUP,
-            0,
-            0,
-            CANVAS_W,
-            CANVAS_H,
-            None,
-            None,
-            hinstance,
-            None,
-        )?;
-        if hwnd.0.is_null() {
-            return Err(anyhow!("CreateWindowExW for cursor overlay returned null"));
-        }
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-        Ok(hwnd)
-    }
-}
-
 fn render_cursor_frame(
-    hwnd: HWND,
+    surface: &mut Surface,
     tip_x: i32,
     tip_y: i32,
     label: &str,
@@ -270,18 +200,16 @@ fn render_cursor_frame(
     opacity: f32,
     font: Option<&Font>,
 ) {
-    let Some(mut pixmap) = Pixmap::new(CANVAS_W as u32, CANVAS_H as u32) else {
+    let scale = scale_at(tip_x, tip_y);
+    let place = Transform::from_scale(scale, scale);
+    let size = |side: i32| (side as f32 * scale).ceil() as u32;
+    let Some(mut pixmap) = Pixmap::new(size(CANVAS_W), size(CANVAS_H)) else {
         return;
     };
 
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let monitor = unsafe { MonitorFromPoint(POINT { x: tip_x, y: tip_y }, MONITOR_DEFAULTTONEAREST) };
-    let valid = unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() };
-    let left = valid && tip_x > mi.rcMonitor.right - 278;
-    let above = valid && tip_y > mi.rcMonitor.bottom - 58;
+    let monitor = monitor_bounds(tip_x, tip_y);
+    let left = monitor.is_some_and(|m| tip_x > m.2 - 278);
+    let above = monitor.is_some_and(|m| tip_y > m.3 - 58);
     let tx = if left { CANVAS_W - CURSOR_TIP_X } else { CURSOR_TIP_X } as f32;
     let ty = if above { CANVAS_H - CURSOR_TIP_Y } else { CURSOR_TIP_Y } as f32;
 
@@ -297,7 +225,7 @@ fn render_cursor_frame(
                 width: 2.6 * (1.0 - ripple_t * 0.5),
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&circle, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(&circle, &paint, &stroke, place, None);
         }
     }
 
@@ -315,14 +243,14 @@ fn render_cursor_frame(
     if let Some(arrow) = pb.finish() {
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(12, 12, 14, 235));
-        pixmap.stroke_path(&arrow, &paint, &Stroke { width: 3., ..Stroke::default() }, Transform::identity(), None);
+        pixmap.stroke_path(&arrow, &paint, &Stroke { width: 3., ..Stroke::default() }, place, None);
         paint.shader = tiny_skia::LinearGradient::new(
             tiny_skia::Point::from_xy(tx, ty), tiny_skia::Point::from_xy(tx + 4., ty + 27.),
             vec![tiny_skia::GradientStop::new(0., Color::WHITE),
                  tiny_skia::GradientStop::new(0.49, Color::from_rgba8(249, 249, 250, 255)),
                  tiny_skia::GradientStop::new(1., Color::from_rgba8(194, 196, 202, 255))],
             tiny_skia::SpreadMode::Pad, Transform::identity()).unwrap();
-        pixmap.fill_path(&arrow, &paint, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(&arrow, &paint, FillRule::Winding, place, None);
     }
 
     if !label.trim().is_empty() {
@@ -338,7 +266,7 @@ fn render_cursor_frame(
             let mut bg = Paint::default();
             bg.set_color(Color::from_rgba8(22, 22, 24, 255));
             bg.anti_alias = true;
-            pixmap.fill_path(&pill_path, &bg, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(&pill_path, &bg, FillRule::Winding, place, None);
 
             let mut rim = Paint::default();
             rim.set_color(Color::from_rgba8(255, 255, 255, 58));
@@ -350,7 +278,7 @@ fn render_cursor_frame(
                     width: 1.2,
                     ..Stroke::default()
                 },
-                Transform::identity(),
+                place,
                 None,
             );
         }
@@ -360,15 +288,15 @@ fn render_cursor_frame(
                 &mut pixmap,
                 f,
                 &pill_text,
-                font_size,
-                (pill_x + 11.0).round() as i32,
-                (pill_y + 17.5) as i32,
+                font_size * scale,
+                ((pill_x + 11.0).round() * scale) as i32,
+                ((pill_y + 17.5).floor() * scale) as i32,
                 (248, 248, 248),
             );
         }
     }
 
-    present_layered_pixmap(hwnd, tip_x - tx as i32, tip_y - ty as i32, &pixmap, opacity);
+    surface.present(tip_x - tx as i32, tip_y - ty as i32, &pixmap, scale, opacity);
 }
 
 fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
@@ -387,92 +315,3 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
     pb.finish()
 }
 
-fn present_layered_pixmap(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, opacity: f32) {
-    let w = pixmap.width() as i32;
-    let h = pixmap.height() as i32;
-    unsafe {
-        let mem_dc = CreateCompatibleDC(None);
-        if mem_dc.is_invalid() {
-            return;
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-        else {
-            let _ = DeleteDC(mem_dc);
-            return;
-        };
-        if bits_ptr.is_null() {
-            let _ = DeleteObject(hbmp);
-            let _ = DeleteDC(mem_dc);
-            return;
-        }
-
-        // Convert premultiplied RGBA (tiny-skia) -> premultiplied BGRA (Win32 UpdateLayeredWindow)
-        let src = pixmap.data();
-        let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (w * h * 4) as usize);
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            d[0] = s[2]; // B
-            d[1] = s[1]; // G
-            d[2] = s[0]; // R
-            d[3] = s[3]; // A
-        }
-
-        let old = SelectObject(mem_dc, hbmp);
-        let dst_pt = POINT {
-            x: screen_x,
-            y: screen_y,
-        };
-        let size = SIZE { cx: w, cy: h };
-        let src_pt = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: (255. * opacity).round() as u8,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            None,
-            Some(&dst_pt),
-            Some(&size),
-            mem_dc,
-            Some(&src_pt),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-
-        let _ = SelectObject(mem_dc, old);
-        let _ = DeleteObject(hbmp);
-        let _ = DeleteDC(mem_dc);
-    }
-}
-
-fn is_escape_pressed() -> bool {
-    if crate::input::is_synthetic_escape_active() {
-        return false;
-    }
-    unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
-}
-
-fn pump_messages() {
-    let mut msg = MSG::default();
-    unsafe {
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-}

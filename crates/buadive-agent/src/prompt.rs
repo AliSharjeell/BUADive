@@ -89,6 +89,54 @@ RULES:
   - When answering a question or highlighting something on screen, put the clear, concise answer directly inside `{"done":"..."}` so it renders immediately in the Dynamic Notch Output row!"#;
 
 
+/// The system prompt for this platform.
+pub fn system_prompt() -> &'static str {
+    #[cfg(windows)]
+    return SYSTEM_PROMPT;
+    #[cfg(not(windows))]
+    {
+        static MAC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        MAC.get_or_init(|| {
+            let mut prompt = SYSTEM_PROMPT.to_string();
+            for (windows, mac) in MAC_WORDING {
+                prompt = prompt.replace(windows, mac);
+            }
+            prompt.push_str(MAC_RULES);
+            prompt
+        })
+    }
+}
+
+#[cfg(not(windows))]
+const MAC_WORDING: &[(&str, &str)] = &[
+    ("an ultra-fast native Windows desktop automation agent", "an ultra-fast macOS desktop automation agent"),
+    ("You control the user's Windows PC via Windows UI Automation (UIA) DOM elements", "You control the user's Mac via macOS Accessibility elements (called UIA DOM below)"),
+    ("ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab|shift+a", "cmd+l|cmd+a|enter|escape|cmd+q|cmd+space|tab|shift+a"),
+    ("calc|notepad|chrome|edge|spotify|blender|paint|...", "calculator|textedit|safari|finder|notes|spotify|..."),
+    ("installed Windows Win32 & Store apps on this PC", "installed apps on this Mac"),
+    ("any installed Windows app", "any installed app"),
+    ("Windows clipboard", "clipboard"),
+    ("C:\\\\...", "/full/path"),
+    ("alt+left", "cmd+["),
+    ("ctrl+v", "cmd+v"),
+    ("Ctrl+V", "Cmd+V"),
+];
+
+#[cfg(not(windows))]
+const MAC_RULES: &str = r#"
+
+MACOS RULES (these override anything above that conflicts):
+- This is a Mac. Use cmd, option, ctrl and shift. Copy, paste, save, find, new tab and close are cmd shortcuts. Never use alt+f4 or win keys.
+- "backspace" deletes backward and "delete" deletes forward.
+- Each app's menu bar titles appear as `menu` elements. Click one, then read the opened items in the next snapshot. Prefer a known cmd shortcut when there is one.
+- Closing the last window leaves the app running. Quit with cmd+q only when the user asks to quit.
+- MS Paint does not exist here.
+- When the user names a browser, use exactly that browser, even if another one is already open.
+- If a tool reports a missing permission, pass on its instructions exactly. Do not suggest enabling a different app.
+- Paths use forward slashes, such as Downloads/report.pdf. The file manager is Finder and settings live in System Settings.
+- Clear Calculator with "escape" before a new calculation, then type the whole expression with press_enter.
+- Do not claim an action worked until the refreshed elements show it."#;
+
 /// Codex exec starts fresh on each turn. Describe the external renderer as a data
 /// contract so the planner doesn't try to find a native desktop tool in its CLI.
 pub const PAINT_PLAN: &str = r#"Generate ONE complete, high-craft JSON drawing + coloring plan for the external BUA Dive Windows Paint renderer. Your only job is to return ONE raw JSON object (no prose, no shell/CLI tools).

@@ -1,6 +1,6 @@
 use crate::agenda::{self, Change, Paused};
 use crate::executor::ToolExecutor;
-use crate::prompt::SYSTEM_PROMPT;
+use crate::prompt::system_prompt;
 use anyhow::Result;
 use buadive_core::{
     AppConfig, RunTrace, SteerEvent, SteerSource, SteeringHub, TraceEvent, TraceEventKind,
@@ -544,7 +544,7 @@ impl AgentHarness {
                 let warm_effort = cfg.reasoning_effort;
                 tokio::spawn(async move {
                     let _ = warm_providers
-                        .warm_up_session(warm_kind, &warm_model, warm_effort, SYSTEM_PROMPT)
+                        .warm_up_session(warm_kind, &warm_model, warm_effort, system_prompt())
                         .await;
                 });
 
@@ -928,7 +928,7 @@ impl AgentHarness {
             }
             if pending_images.is_empty() {
                 if let Some(ref snap) = last_snap {
-                    let is_self = snap.window.process_name.eq_ignore_ascii_case("buadive.exe");
+                    let is_self = buadive_uia::is_self_window(&snap.window);
                     if !is_self && needs_canvas_vision(snap, &input.text, round) {
                         let is_paint_draw = snap.window.process_name.eq_ignore_ascii_case("mspaint.exe")
                             && drawing_request(&input.text);
@@ -1130,7 +1130,7 @@ impl AgentHarness {
             let req = TurnRequest {
                 system_prompt: if native_form { crate::prompt::CONTROLS }
                     else if reviewing_paint { crate::prompt::PAINT_REVIEW }
-                    else if paint_plan { crate::prompt::PAINT_PLAN } else { SYSTEM_PROMPT }.to_string(),
+                    else if paint_plan { crate::prompt::PAINT_PLAN } else { system_prompt() }.to_string(),
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
                 model: cfg.model.clone(),
@@ -1208,7 +1208,7 @@ impl AgentHarness {
                         }
                         if let Ok(ev) = ev_res {
                             if ev.is_user_intent() {
-                                let correction = is_explicit_correction(&ev.text);
+                                let correction = is_explicit_correction(&ev.text) || agenda::interrupts(&ev);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
                                     transition = Some(change);
@@ -1673,7 +1673,7 @@ impl AgentHarness {
                         let mut hard_redirect = false;
                         while let Ok(ev) = steer_rx.try_recv() {
                             if ev.is_user_intent() {
-                                if is_explicit_correction(&ev.text) {
+                                if is_explicit_correction(&ev.text) || agenda::interrupts(&ev) {
                                     hard_redirect = true;
                                 }
                                 if let Some(change) = agenda::route(&input, &ev) {
@@ -2098,7 +2098,7 @@ impl AgentHarness {
             let bg_effort = cfg.reasoning_effort;
             tokio::spawn(async move {
                 let _ = bg_providers
-                    .warm_up_session(bg_provider, &bg_model, bg_effort, SYSTEM_PROMPT)
+                    .warm_up_session(bg_provider, &bg_model, bg_effort, system_prompt())
                     .await;
             });
         }

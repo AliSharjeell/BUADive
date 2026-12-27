@@ -201,6 +201,7 @@ fn windows_image(path: &Path) -> bool {
 
 fn usable_candidate(command: &str, path: &Path) -> bool {
     if !path.is_file() { return false; }
+    if cfg!(not(windows)) { return true; }
     if !command.eq_ignore_ascii_case("opencode") { return true; }
     let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
     if ext.eq_ignore_ascii_case("exe") || ext.is_empty() { return windows_image(path); }
@@ -228,29 +229,43 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
         }
     }
 
-    // 2. Well-known Windows user install paths
-    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let appdata = std::env::var("APPDATA").unwrap_or_default();
-    let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
+    // 2. Where installers and package managers put CLIs when PATH does not say
+    #[cfg(not(windows))]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let folders = [
+            home.join(".local/bin"), home.join(".claude/local"), "/opt/homebrew/bin".into(), "/usr/local/bin".into(),
+            home.join(".opencode/bin"), home.join(".bun/bin"), home.join(".npm-global/bin"), home.join(".grok/bin"),
+        ];
+        return folders.iter().map(|dir| dir.join(command)).find(|path| usable_candidate(command, path));
+    }
 
-    let extra_dirs = [
-        PathBuf::from(&local_app).join(r"Microsoft\WinGet\Links"),
-        PathBuf::from(&local_app).join(r"Microsoft\WindowsApps"),
-        PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinGet\Links"),
-        PathBuf::from(&local_app).join("agy").join("bin"),
-        PathBuf::from(&appdata).join("npm"),
-        PathBuf::from(&userprofile).join(".grok").join("bin"),
-        PathBuf::from(&userprofile).join(".local").join("bin"),
-    ];
-    for dir in extra_dirs {
-        for ext in exts {
-            let candidate = dir.join(format!("{}{}", command, ext));
-            if usable_candidate(command, &candidate) {
-                return Some(candidate);
+    // Well-known Windows user install paths
+    #[cfg(windows)]
+    {
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let appdata = std::env::var("APPDATA").unwrap_or_default();
+        let userprofile = std::env::var("USERPROFILE").unwrap_or_default();
+
+        let extra_dirs = [
+            PathBuf::from(&local_app).join(r"Microsoft\WinGet\Links"),
+            PathBuf::from(&local_app).join(r"Microsoft\WindowsApps"),
+            PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinGet\Links"),
+            PathBuf::from(&local_app).join("agy").join("bin"),
+            PathBuf::from(&appdata).join("npm"),
+            PathBuf::from(&userprofile).join(".grok").join("bin"),
+            PathBuf::from(&userprofile).join(".local").join("bin"),
+        ];
+        for dir in extra_dirs {
+            for ext in exts {
+                let candidate = dir.join(format!("{}{}", command, ext));
+                if usable_candidate(command, &candidate) {
+                    return Some(candidate);
+                }
             }
         }
-    }
     None
+    }
 }
 
 pub async fn signed_in(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>) -> Option<bool> {
@@ -633,6 +648,7 @@ async fn read_rpc_response(
 #[cfg(test)]
 mod tests {
     #[test]
+    #[cfg(windows)]
     fn skips_opencode_placeholder_and_its_npm_launchers() {
         let dir = std::env::temp_dir().join(format!("buadive-shim-{}", std::process::id()));
         let exe = dir.join(r"node_modules\@opencode\cli\bin\opencode.exe");

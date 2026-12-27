@@ -266,6 +266,10 @@ mod tests {
         assert!(replay("1. e5".split_whitespace(), &[]).is_none());
         assert!(replay("1. d4".split_whitespace(), &moves).is_none());
     }
+    #[cfg(not(windows))]
+    fn match_app_dpi() {}
+
+    #[cfg(windows)]
     fn match_app_dpi() {
         use windows::Win32::UI::HiDpi::*;
         unsafe {
@@ -300,6 +304,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     #[ignore = "Plays one actual move on the foreground Chess.com computer board"]
     async fn live_bot_reply() -> Result<()> {

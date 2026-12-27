@@ -1,4 +1,7 @@
+#[cfg(windows)]
 pub mod chromium;
+pub mod common;
+#[cfg_attr(target_os = "macos", path = "engine_macos.rs")]
 pub mod engine;
 pub mod types;
 pub mod watcher;

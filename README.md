@@ -4,7 +4,7 @@
 
 # BUA Dive
 
-**A Ultra Fast Computer Use Agent For Windows, built in RUST.**
+**A Ultra Fast Computer Use Agent For Windows, built in RUST.** Now with an experimental [macOS port](#macos-experimental).
 
 **Completely free to use with your existing subscriptions.** BUA Dive adds no subscription fee or per-task charge.
 
@@ -123,8 +123,10 @@ Speech recognition runs locally. Model-based commands send the transcript, relev
 | Crate | Purpose |
 | --- | --- |
 | `buadive-core` | Shared types, persistent `%APPDATA%\BUADive-Computer\config.json`, `SteeringHub`, structured `TraceStore` + Markdown/JSON export |
-| `buadive-uia` | Native Windows UI Automation (UIA) DOM extractor, live browser tab discovery/switching (Dia, Chrome, Edge, Brave, Firefox), Chromium/Electron accessibility wake-up, bounded modal-safe pattern executor, and live event watcher |
-| `buadive-cursor` | Win32 cursor overlay, native input, screen annotation, clipboard, app discovery, screenshots and visual change detection |
+| `buadive-uia` | Native Windows UI Automation (UIA) and macOS Accessibility DOM extractor, live browser tab discovery/switching (Dia, Chrome, Edge, Brave, Firefox), Chromium/Electron accessibility wake-up, bounded modal-safe pattern executor, and live event watcher |
+| `buadive-macos` | macOS Accessibility, window lookup, input and screen capture bindings |
+| `buadive-mac` | Command-line agent for macOS |
+| `buadive-cursor` | Cursor overlay, native input, screen annotation, clipboard, app discovery, screenshots and visual change detection |
 | `buadive-providers` | Persistent warm sessions for ACP (`agy acp`, `opencode acp`, Cursor, Kiro), `codex app-server`, Claude `stream-json`, streaming HTTP/2 BYOK clients, full BYOS CLI discovery, and balanced-brace JSON decision parser |
 | `buadive-voice` | WASAPI microphone capture via `cpal`, Silero speech detection, Moonshine Medium Streaming via `transcribe.dll`, and live steering roughly every three words |
 | `buadive-agent` | OpenBUA-inspired DOM-first computer-use agent loop, mid-flight steering merger, recovery guardrails, and out-of-process Win32 sandbox test target |
@@ -165,6 +167,63 @@ cargo test --locked -p buadive-cursor --test overlay -- --ignored
 .\target\release\buadive.exe snap --out timeline.png --tab timeline
 .\target\release\buadive.exe snap --out notch.png --tab notch
 ```
+
+## macOS (experimental)
+
+The companion app, notch, animated cursor, on-screen highlights and voice run on macOS 14 or later. There is no download yet, so build the app:
+
+```sh
+# The toolchain file pins the Windows host, so the script names the Mac one
+rustup toolchain install 1.99.1-aarch64-apple-darwin --profile minimal
+scripts/build-mac-app.sh
+open "target/release/BUA Dive.app"
+```
+
+Enable **BUA Dive** under **System Settings → Privacy & Security** for **Accessibility** and **Screen & System Audio Recording**, then reopen it. macOS asks for the microphone the first time you use voice. The build is signed for your Mac only, so macOS may ask again after a rebuild.
+
+- On a MacBook with a camera housing, the notch sits around it and opens below it.
+- Click the menu bar icon to toggle the microphone. Right-click it to open the companion app.
+- Hold **Esc** to stop a run. Keystrokes go to the focused app, so avoid switching windows while a task types.
+- Voice needs Apple silicon. Install the voice pack (362 MB) from the setup screen or **Settings → Voice**.
+- Commands start when you stop talking. Turn on **Act while I'm speaking** for the faster Windows behaviour. A new instruction stops queued actions.
+- Bluetooth headset microphones cause more recognition errors, so the built-in microphone is used unless you pick another in **Settings → Voice**.
+- Provider command-line tools are not installed for you. The app links to each vendor's instructions and signs in through Terminal.
+- The sandbox tests and automatic updates are Windows only. Key codes assume a US keyboard layout.
+
+The same binary has the command-line tools shown above, and `buadive-mac` is a smaller build without the app or voice:
+
+```sh
+cargo +1.99.1-aarch64-apple-darwin build --locked --release -p buadive-mac
+./target/release/buadive-mac permissions --request
+./target/release/buadive-mac run "Open Calculator and compute 57 * 8" --model claude-sonnet-5-6
+```
+
+From a terminal, macOS gives these permissions to the terminal app, and so to anything started from it. Turn them off when you are done. Settings are stored in `~/Library/Application Support/BUADive-Computer`.
+
+### How the port works
+
+The agent loop, providers, companion UI and voice steering are shared with Windows. Only the parts that touch the operating system differ:
+
+| Part | Windows | macOS |
+| --- | --- | --- |
+| Reading and pressing controls | UI Automation | Accessibility API, with element IDs that stay stable between snapshots |
+| Mouse, keyboard, windows | Win32 input | Core Graphics events, checked against the window under the pointer first |
+| Screenshots | GDI | Core Graphics, leaving out the app's own cursor and highlights |
+| Cursor, highlights and notch | Layered windows | Click-through AppKit panels at Retina scale |
+| Tray icon and shortcut | Win32 | Menu bar item and Carbon hot key |
+| Speech model | Moonshine Medium, streaming | Cohere Transcribe Nano, which reads the whole sentence |
+| Prompt | Windows shortcuts and rules | The same prompt with Mac shortcuts and rules |
+
+New code is in `buadive-macos` (system bindings), `buadive-mac` (small CLI) and the `*_macos.rs` files. The Windows code from shared files moved to matching `*_windows.rs` files.
+
+In a small test with 54 clips of synthetic speech (three voices, 18 commands), word errors were:
+
+| Audio | Moonshine Medium | Cohere Transcribe Nano |
+| --- | --- | --- |
+| Clean | 7% | 6% |
+| Simulated headset microphone | 12% | 9% |
+
+Unusual names are still often misheard. Real voices will give different numbers.
 
 ## Packaging and releases
 

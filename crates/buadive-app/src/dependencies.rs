@@ -2,12 +2,16 @@
 use anyhow::{Context, Result, ensure};
 use buadive_core::ProviderKind;
 use buadive_cursor::AppCatalog;
+#[cfg(windows)]
+use buadive_providers::discovery::spawn_cli_command;
 use buadive_providers::{
-    discovery::{account_env, command_for_provider, login_command_for_provider, signed_in, spawn_cli_command},
+    discovery::{account_env, command_for_provider, login_command_for_provider, signed_in},
     resolve_executable,
 };
 
+/// WinGet package. macOS sends the user to the vendor's own instructions instead.
 pub fn package(kind: &ProviderKind) -> Option<&'static str> {
+    if cfg!(not(windows)) { return None; }
     use ProviderKind::*;
     Some(match kind {
         Codex => "OpenAI.Codex",
@@ -21,6 +25,10 @@ pub fn package(kind: &ProviderKind) -> Option<&'static str> {
 fn guide(kind: &ProviderKind) -> Option<&'static str> {
     use ProviderKind::*;
     Some(match kind {
+        Codex => "https://developers.openai.com/codex/cli",
+        Antigravity => "https://antigravity.google/docs/cli",
+        Claude => "https://code.claude.com/docs/en/setup",
+        OpenCode => "https://opencode.ai/docs/",
         Cursor => "https://cursor.com/docs/cli/installation",
         Kiro => "https://kiro.dev/docs/cli/",
         Grok => "https://docs.x.ai/",
@@ -29,6 +37,12 @@ fn guide(kind: &ProviderKind) -> Option<&'static str> {
     })
 }
 
+#[cfg(not(windows))]
+async fn winget(_id: &str) -> Result<()> {
+    anyhow::bail!("WinGet is only available on Windows")
+}
+
+#[cfg(windows)]
 async fn winget(id: &str) -> Result<()> {
     let Some(path) = resolve_executable("winget") else {
         AppCatalog::open_url("https://apps.microsoft.com/detail/9nblggh4nns1")?;
@@ -58,6 +72,12 @@ async fn winget(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+pub async fn speech_runtime() -> Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
 pub async fn speech_runtime() -> Result<()> {
     let system = std::path::PathBuf::from(
         std::env::var_os("SystemRoot").context("Missing Windows directory")?,
@@ -101,26 +121,32 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
         return Ok(format!("{} is signed in.", kind.short_name()));
     }
     let args = auth_args(kind, logout)?;
-    let mut cmd = spawn_cli_command(&path, &args);
-    // The vendor owns the interactive OAuth browser/device flow. Never put
-    // tokens in the UI, command line, trace, or the parent process environment.
-    cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, id)?)
-        .creation_flags(0x00000010); // CREATE_NEW_CONSOLE
-    let mut child = cmd.spawn().context("Could not open the provider window")?;
-    // OAuth may have completed while the CLI is still waiting for its terminal to close.
-    let status = loop {
-        tokio::select! {
-            status = child.wait() => break status?,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if *kind == ProviderKind::Antigravity => {
-                if signed_in(kind, &path, id).await == Some(!logout) {
-                    tokio::spawn(async move { let _ = child.wait().await; });
-                    return Ok(if logout {"Signed out."} else {"Signed in."}.into());
+    #[cfg(not(windows))]
+    let succeeded = crate::sign_in::run(&path, &args, &account_env(kind, id)?).await?;
+    #[cfg(windows)]
+    let succeeded = {
+        let mut cmd = spawn_cli_command(&path, &args);
+        // The vendor owns the interactive OAuth browser/device flow. Never put
+        // tokens in the UI, command line, trace, or the parent process environment.
+        cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, id)?)
+            .creation_flags(0x00000010); // CREATE_NEW_CONSOLE
+        let mut child = cmd.spawn().context("Could not open the provider window")?;
+        // OAuth may have completed while the CLI is still waiting for its terminal to close.
+        let status = loop {
+            tokio::select! {
+                status = child.wait() => break status?,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if *kind == ProviderKind::Antigravity => {
+                    if signed_in(kind, &path, id).await == Some(!logout) {
+                        tokio::spawn(async move { let _ = child.wait().await; });
+                        return Ok(if logout {"Signed out."} else {"Signed in."}.into());
+                    }
                 }
             }
-        }
+        };
+        status.success()
     };
     let confirmed = signed_in(kind, &path, id).await;
-    ensure!(confirmed.map_or(status.success(), |yes| yes != logout),
+    ensure!(confirmed.map_or(succeeded, |yes| yes != logout),
         "Account change unfinished. Try again or refresh models.");
     let label = match (logout, confirmed) {
         (_, None) => "account window closed. Check your provider to confirm.",
@@ -163,5 +189,6 @@ fn every_subscription_has_an_install_path() {
             Some(command_for_provider(kind))
         );
     }
+    #[cfg(windows)]
     assert_eq!(package(&ProviderKind::Codex), Some("OpenAI.Codex"));
 }

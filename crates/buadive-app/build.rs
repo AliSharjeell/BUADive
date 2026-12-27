@@ -6,6 +6,9 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let logo = image::open(source).unwrap().thumbnail(256, 256).into_rgba8();
     std::fs::write(out.join("logo.rgba"), logo.as_raw()).unwrap();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     let ico = out.join("buadive.ico");
     logo.save(&ico).unwrap();
     winresource::WindowsResource::new()

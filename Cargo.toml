@@ -2,12 +2,14 @@
 resolver = "3"
 members = [
     "crates/buadive-core",
+    "crates/buadive-macos",
     "crates/buadive-uia",
     "crates/buadive-cursor",
     "crates/buadive-providers",
     "crates/buadive-voice",
     "crates/buadive-agent",
     "crates/buadive-app",
+    "crates/buadive-mac",
 ]
 
 [workspace.package]
@@ -62,6 +64,7 @@ windows = { version = "0.58", features = [
 windows-core = "0.58"
 
 buadive-core = { path = "crates/buadive-core" }
+buadive-macos = { path = "crates/buadive-macos" }
 buadive-uia = { path = "crates/buadive-uia" }
 buadive-cursor = { path = "crates/buadive-cursor" }
 buadive-providers = { path = "crates/buadive-providers" }

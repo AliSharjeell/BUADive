@@ -74,6 +74,10 @@ static ICON_WIN_CLOSE: Icon = Icon {
     body: r#"<path d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
+const MAC: bool = cfg!(target_os = "macos");
+/// Speech model name, and the download size alone and with its libraries.
+const STT: (&str, &str, &str) = if MAC { ("Cohere Transcribe", "335 MB", "362 MB") } else { ("Moonshine Medium", "282 MB", "333 MB") };
+
 // Extra-dark pure black canvas with a slightly lighter charcoal sidebar.
 fn bg_void() -> Color { Color::srgb(0x000000) }
 fn bg_sidebar() -> Color { Color::srgb(0x0C0C0E) }
@@ -637,9 +641,9 @@ impl CompanionState {
                         if let Some(d) = &s.deps {
                             d.voice.reload(s.cfg_snapshot.voice.clone());
                             s.voice_ui.last_error = None;
-                            s.voice_ui.backend_label = "Loading Moonshine Medium…".into();
+                            s.voice_ui.backend_label = format!("Loading {}…", STT.0);
                         }
-                        s.toast = Some("Moonshine Medium Streaming installed and active".into());
+                        s.toast = Some(format!("{} installed and active", STT.0));
                     }
                     Ok((None, Some(model_path))) => {
                         s.cfg_snapshot.voice.enabled = true;
@@ -649,9 +653,9 @@ impl CompanionState {
                         if let Some(d) = &s.deps {
                             d.voice.reload(s.cfg_snapshot.voice.clone());
                             s.voice_ui.last_error = None;
-                            s.voice_ui.backend_label = "Loading Moonshine Medium…".into();
+                            s.voice_ui.backend_label = format!("Loading {}…", STT.0);
                         }
-                        s.toast = Some("Moonshine Medium Streaming installed and active".into());
+                        s.toast = Some(format!("{} installed and active", STT.0));
                     }
                     Ok((None, None)) => {}
                     Err(e) => s.setup_error = Some(format!("{e:#}")),
@@ -721,7 +725,7 @@ impl CompanionState {
         let effort = self.cfg_snapshot.reasoning_effort;
         deps.runtime.spawn(async move {
             let _ = providers
-                .warm_up_session(kind, &model, effort, buadive_agent::SYSTEM_PROMPT)
+                .warm_up_session(kind, &model, effort, buadive_agent::system_prompt())
                 .await;
         });
     }
@@ -917,7 +921,7 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
         1 => {
             center = center.child(crate::art::light(470., 1.))
                 .child(heading("Give your computer a voice command."))
-                .child(note("Speech is transcribed on this PC. Use the shortcut to toggle your microphone."))
+                .child(note(if MAC { "Speech is transcribed on this Mac. Use the shortcut to toggle your microphone." } else { "Speech is transcribed on this PC. Use the shortcut to toggle your microphone." }))
                 .child(note("Commands and screen context go to your chosen model for planning."))
                 .child(el().h(12.))
                 .child(voice_setup(s, k))
@@ -938,7 +942,8 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
                     if available { "Provider detected" } else { "Choose one provider to get started" })))
                 .child(choices)
                 .child(text(s.connection_note.clone().unwrap_or_else(||
-                    "Windows installs the CLI and its dependencies. Sign in with your own account.".into()))
+                    if MAC { "Install a provider's command-line tool, then sign in with your own account.".into() }
+                    else { "Windows installs the CLI and its dependencies. Sign in with your own account.".into() }))
                     .w(560.).wrap().font(inter_style(12., 400.).lh(17.)).color(text_muted()))
                 .child(row().gap(12.).items_center()
                     .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
@@ -992,7 +997,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
         el()
     };
 
-    row()
+    let bar = row()
         .key("custom-titlebar")
         .w_full()
         .h(34.0)
@@ -1007,6 +1012,8 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                 .gap(8.0)
                 .items_center()
                 .window_drag()
+                // Room for the system window buttons.
+                .child(el().w(if MAC { 68.0 } else { 0.0 }))
                 .child(logo(16.0))
                 .child(
                     text("BUA Dive")
@@ -1016,8 +1023,11 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                 .child(el().w(8.0))
                 .child(status_pill)
                 .child(el().grow(1.0)),
-        )
-        .child(
+        );
+    if MAC {
+        return bar;
+    }
+    bar.child(
             win_btn("win-min", &ICON_WIN_MIN, bg_hover(), "Minimize")
                 .on_press(|_: &mut CompanionState, tx: &mut Tx| tx.minimize()),
         )
@@ -1042,7 +1052,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
             .justify_between()
             .gap(12.0)
             .child(
-                text(format!("Installing Moonshine Medium STT · {p}%"))
+                text(format!("Installing {} · {p}%", STT.0))
                     .font(inter_style(12.0, 500.0).lh(15.0))
                     .color(text_primary()),
             )
@@ -1067,7 +1077,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                     .min_w(0.0)
                     .gap(2.0)
                     .child(
-                        text("Moonshine Medium voice model not installed")
+                        text(format!("{} voice model not installed", STT.0))
                             .font(inter_style(12.5, 600.0).lh(16.0))
                             .color(text_primary()),
                     )
@@ -1075,7 +1085,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                         text(
                             s.setup_error
                                 .clone()
-                                .unwrap_or_else(|| "Higher accuracy & 2× lighter local streaming STT (282 MB).".into()),
+                                .unwrap_or_else(|| format!("Better accuracy, and speech stays on this computer ({}).", STT.1)),
                         )
                         .font(inter_style(11.5, 400.0).lh(15.0))
                         .color(text_muted())
@@ -1083,7 +1093,7 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                     ),
             )
             .child(
-                Button::new("Install Moonshine Medium")
+                Button::new(format!("Install {}", STT.0))
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut CompanionState| s.install_voice())
@@ -1110,6 +1120,37 @@ fn moonshine_prompt_banner(s: &CompanionState, k: &Kit) -> Option<El> {
     )
 }
 
+/// Asks for the macOS permission that is still missing, one at a time.
+#[cfg(target_os = "macos")]
+fn permission_banner(k: &Kit) -> Option<El> {
+    let (pane, title, detail) = if !buadive_macos::accessibility_granted() {
+        ("Accessibility", "Allow Accessibility", "Needed to read app controls, click and type.")
+    } else if !buadive_macos::screen_capture_granted() {
+        ("ScreenCapture", "Allow Screen Recording", "Needed for screenshots. Reopen BUA Dive after you turn it on.")
+    } else {
+        return None;
+    };
+    let words = col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+        .child(text(title).font(inter_style(12.5, 600.0).lh(16.0)).color(text_primary()))
+        .child(text(detail).font(inter_style(11.5, 400.0).lh(15.0)).color(text_muted()).truncate());
+    let button = Button::new("Open Settings")
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Small)
+        .on_press(move |_: &mut CompanionState| {
+            // The request adds this app to the list the user is about to see.
+            std::thread::spawn(move || {
+                buadive_macos::request_permissions();
+                buadive_macos::app::open_privacy_settings(pane);
+            });
+        })
+        .build(k)
+        .key("btn-permission");
+    Some(el().w_full().px(24.0).pt(14.0).child(
+        row().w_full().items_center().gap(12.0).px(14.0).py(10.0).radius(10.0)
+            .fill(bg_surface()).border(1.0, border_strong()).child(words).child(button),
+    ))
+}
+
 pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
     let k = zinc_kit();
 
@@ -1117,6 +1158,10 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
         welcome(s, page, &k)
     } else {
         let mut main_col = col().grow(1.0).shrink().min_w(0.0).h_full().fill(bg_void());
+        #[cfg(target_os = "macos")]
+        if let Some(banner) = permission_banner(&k) {
+            main_col = main_col.child(banner);
+        }
         if let Some(banner) = moonshine_prompt_banner(s, &k) {
             main_col = main_col.child(banner);
         }
@@ -1712,7 +1757,7 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
     if let Some(p) = s.installing {
-        return panel.child(field_label(&format!("Installing Moonshine Medium  ·  {p}%")))
+        return panel.child(field_label(&format!("Installing {}  ·  {p}%", STT.0)))
             .child(row().w(280.).h(5.).radius(2.5).fill(bg_hover())
                 .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
     }
@@ -1729,16 +1774,17 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let runtime_ready = std::path::Path::new(&s.cfg_snapshot.voice.transcribe_dll_path).is_file()
         && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file();
     let label = if s.setup_error.is_some() {
-        "Retry Moonshine download"
+        "Retry the download".to_string()
     } else if runtime_ready {
-        "Install Moonshine Medium  ·  282 MB"
+        format!("Install {}  ·  {}", STT.0, STT.1)
     } else {
-        "Install Moonshine Medium  ·  333 MB"
+        format!("Install {}  ·  {}", STT.0, STT.2)
     };
     panel.child(Button::new(label)
         .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
         .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
-        .child(field_label("Moonshine Medium Streaming (Q8_0), Silero VAD and Windows speech libraries"))
+        .child(field_label(if MAC { "Cohere Transcribe Nano (Q4_K_M), Silero VAD and speech libraries" }
+            else { "Moonshine Medium Streaming (Q8_0), Silero VAD and Windows speech libraries" }))
 }
 
 fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
@@ -1971,7 +2017,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             } else if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
                 row().gap(12.).items_center().child(accounts::controls(s,p,k,"selected"))
                     .child(field_label(s.connection_note.as_deref().unwrap_or(
-                        if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in and ready on this PC.") }
+                        if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or(if MAC { "Signed in and ready on this Mac." } else { "Signed in and ready on this PC." }) }
                         else if p.signed_in == Some(false) { "Sign in to connect your account." }
                         else if p.installed { "Installed. Manage access in the provider window." }
                         else if crate::dependencies::package(&p.kind).is_some() { "Windows Package Manager will install the CLI and dependencies." }
@@ -2144,6 +2190,17 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     ),
             )
             .child(mic_chips)
+            .child(toggle_row(
+                "Act while I'm speaking",
+                "Faster, but may start on half a sentence.",
+                s.cfg_snapshot.voice.act_while_speaking,
+                "sw-act-early",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.act_while_speaking = !s.cfg_snapshot.voice.act_while_speaking;
+                    s.commit_config(true);
+                },
+                k,
+            ))
             .child(toggle_row(
                 "Listen on startup",
                 "The shortcut toggles listening. Stop cancels the task.",
@@ -2341,7 +2398,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
         .gap(8.0)
         .child(
             Button::new("Sandbox controls")
-                .disabled(busy)
+                .disabled(busy || MAC)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
                 .on_press(|s: &mut CompanionState| s.run_deterministic_sandbox())
@@ -2350,7 +2407,7 @@ fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
         )
         .child(
             Button::new("Sandbox agent")
-                .disabled(busy)
+                .disabled(busy || MAC)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
                 .on_press(|s: &mut CompanionState| {
@@ -2786,14 +2843,21 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
         _ => None,
     };
 
+    // Option turns letters into symbols, so ask the keyboard which key is down.
+    #[cfg(target_os = "macos")]
+    let key_part = key_part.or_else(buadive_macos::input::shortcut_key_down);
+
     let Some(key_name) = key_part else {
         s.hotkey_error = Some("Use Ctrl, Alt, or Shift + Space, letter, digit, or F1–F11".into());
         return true;
     };
 
     let mut parts = Vec::new();
-    if ev.mods.ctrl || ev.mods.cmd {
+    if ev.mods.ctrl || (ev.mods.cmd && !MAC) {
         parts.push("Ctrl".to_string());
+    }
+    if ev.mods.cmd && MAC {
+        parts.push("Cmd".to_string());
     }
     if ev.mods.alt {
         parts.push("Alt".to_string());
@@ -2857,7 +2921,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
     let app = App::new(spec)
         .color_scheme(ColorScheme::Dark)
-        .titlebar(Titlebar::new(34.0).controls(false))
+        .titlebar(Titlebar::new(34.0).controls(MAC))
         .on_key_capture(handle_key_capture);
     let handle = app.handle();
     let ready_handle = handle.clone();

@@ -8,15 +8,18 @@ use std::sync::OnceLock;
 
 static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
 
+/// File name of the ONNX Runtime library next to the voice activity model.
+pub const RUNTIME_LIBRARY: &str = if cfg!(windows) { "onnxruntime.dll" } else { "libonnxruntime.dylib" };
+
 fn find_onnxruntime_dll(model: &Path) -> Option<PathBuf> {
-    let local_app_data = std::env::var("LOCALAPPDATA")
-        .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
     let candidates = [
-        model.with_file_name("onnxruntime.dll"),
-        PathBuf::from(r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll"),
-        PathBuf::from(format!(r"{local_app_data}\Handy\onnxruntime.dll")),
+        Some(model.with_file_name(RUNTIME_LIBRARY)),
+        #[cfg(windows)]
+        Some(PathBuf::from(r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll")),
+        #[cfg(windows)]
+        std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Handy").join(RUNTIME_LIBRARY)),
     ];
-    candidates.into_iter().find(|p| p.is_file())
+    candidates.into_iter().flatten().find(|p| p.is_file())
 }
 
 fn ensure_ort_env(model: &Path) -> Result<Environment> {

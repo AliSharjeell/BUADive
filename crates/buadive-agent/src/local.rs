@@ -199,7 +199,7 @@ fn switch_target_action(
             | "previous"
             | "before"
     ) {
-        return is_final.then(|| ("hotkey", json!({"keys": "alt+left"})));
+        return is_final.then(|| ("hotkey", json!({"keys": buadive_cursor::native_shortcut("alt+left")})));
     }
 
     let mut target = raw_target;
@@ -468,13 +468,13 @@ fn instant_scroll(cmd: &str) -> Option<(&'static str, Value)> {
 /// Instant <20ms local fast-path for standard browser/desktop navigation hotkeys.
 fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
     match cmd {
-        "go back" | "navigate back" => Some(("hotkey", json!({"keys": "alt+left"}))),
-        "go forward" | "navigate forward" => Some(("hotkey", json!({"keys": "alt+right"}))),
+        "go back" | "navigate back" => Some(("hotkey", json!({"keys": buadive_cursor::native_shortcut("alt+left")}))),
+        "go forward" | "navigate forward" => Some(("hotkey", json!({"keys": buadive_cursor::native_shortcut("alt+right")}))),
         "refresh" | "reload" | "refresh page" | "reload page" | "refresh this page" | "reload this page" => {
-            Some(("hotkey", json!({"keys": "ctrl+r"})))
+            Some(("hotkey", json!({"keys": buadive_cursor::native_shortcut("ctrl+r")})))
         }
-        "close tab" | "close this tab" => Some(("hotkey", json!({"keys": "ctrl+w"}))),
-        "new tab" | "open new tab" | "open a new tab" => Some(("hotkey", json!({"keys": "ctrl+t"}))),
+        "close tab" | "close this tab" => Some(("hotkey", json!({"keys": buadive_cursor::native_shortcut("ctrl+w")}))),
+        "new tab" | "open new tab" | "open a new tab" => Some(("hotkey", json!({"keys": buadive_cursor::native_shortcut("ctrl+t")}))),
         _ => None,
     }
 }
@@ -925,7 +925,7 @@ mod tests {
 
         let back = early_launch(&final_ev("Go back"), None).unwrap();
         assert_eq!(back.tool, "hotkey");
-        assert_eq!(back.args["keys"], "alt+left");
+        assert_eq!(back.args["keys"], buadive_cursor::native_shortcut("alt+left"));
 
         let browser_q = early_launch(&final_ev("Can you open Krillian on my browser?"), None).unwrap();
         assert_eq!(browser_q.tool, "open_url");
@@ -981,10 +981,10 @@ mod tests {
         // Finalized pure "Now go back." or "Go back to the previous page" DOES use alt+left
         let hist = early_launch(&final_ev("Now go back."), None).unwrap();
         assert_eq!(hist.tool, "hotkey");
-        assert_eq!(hist.args["keys"], "alt+left");
+        assert_eq!(hist.args["keys"], buadive_cursor::native_shortcut("alt+left"));
         let prev_pg = early_launch(&final_ev("Go back to the previous page"), None).unwrap();
         assert_eq!(prev_pg.tool, "hotkey");
-        assert_eq!(prev_pg.args["keys"], "alt+left");
+        assert_eq!(prev_pg.args["keys"], buadive_cursor::native_shortcut("alt+left"));
 
         // "Now go back to WhatsApp." MUST route to switch_tab (never alt+left, never blind duplicate open_url!)
         let wa = early_launch(&final_ev("Now go back to WhatsApp."), None).unwrap();

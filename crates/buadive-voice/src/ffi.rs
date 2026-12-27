@@ -162,6 +162,8 @@ type FnStreamReset = unsafe extern "C" fn(*mut c_void);
 enum SttModelFamily {
     MoonshineStreaming,
     ParakeetNemotron,
+    /// Accurate models without a streaming decoder. They re-read the whole utterance.
+    Offline,
     Generic,
 }
 
@@ -182,6 +184,10 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
             "Moonshine Streaming"
         };
         (SttModelFamily::MoonshineStreaming, label.to_string())
+    } else if lower.contains("cohere") {
+        (SttModelFamily::Offline, "Cohere Transcribe".to_string())
+    } else if lower.contains("parakeet-unified") || lower.contains("parakeet-ultra") || lower.contains("parakeet-tdt") {
+        (SttModelFamily::Offline, "Parakeet".to_string())
     } else if lower.contains("nemotron") {
         (
             SttModelFamily::ParakeetNemotron,
@@ -285,13 +291,14 @@ unsafe impl Send for TranscribeEngine {}
 impl TranscribeEngine {
     pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
         if !dll_path.is_file() {
-            return Err(anyhow!("transcribe.dll not found at {}", dll_path.display()));
+            return Err(anyhow!("Speech library not found at {}", dll_path.display()));
         }
         if !model_path.is_file() {
             return Err(anyhow!("STT model not found at {}", model_path.display()));
         }
 
         // Ensure sibling DLLs (ggml.dll, ggml-cpu-*.dll, ggml-vulkan.dll) next to transcribe.dll resolve cleanly
+        #[cfg(windows)]
         if let Some(dir) = dll_path.parent() {
             let current_path = std::env::var("PATH").unwrap_or_default();
             let dir_str = dir.to_string_lossy();
@@ -364,7 +371,9 @@ impl TranscribeEngine {
 
             let mut load_params = std::mem::zeroed::<TranscribeModelLoadParams>();
             fn_load_init(&mut load_params);
-            load_params.backend = if use_vulkan {
+            load_params.backend = if use_vulkan && cfg!(target_os = "macos") {
+                TRANSCRIBE_BACKEND_AUTO
+            } else if use_vulkan {
                 TRANSCRIBE_BACKEND_VULKAN
             } else {
                 TRANSCRIBE_BACKEND_CPU
@@ -426,7 +435,7 @@ impl TranscribeEngine {
     }
 
     fn uses_windowed_run(&self) -> bool {
-        self.model_family == SttModelFamily::MoonshineStreaming
+        matches!(self.model_family, SttModelFamily::MoonshineStreaming | SttModelFamily::Offline)
             && self.fn_run.is_some()
             && self.fn_full_text.is_some()
     }
@@ -506,7 +515,7 @@ impl TranscribeEngine {
                         stream_params.family = &pk_ext.ext as *const TranscribeExt;
                     }
                 }
-                SttModelFamily::Generic => {}
+                SttModelFamily::Offline | SttModelFamily::Generic => {}
             }
 
             let rc = (self.fn_stream_begin)(self.session, &run_params, &stream_params);
@@ -590,9 +599,11 @@ impl TranscribeEngine {
             // - >=224ms dip after >=3.2s of audio, OR
             // - >=128ms dip once window >=6.0s (eagerly seeks the nearest word boundary), OR
             // - hard cap at 12.0s if speaking nonstop without any pause.
-            let pause_commit = (cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
-                || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048);
-            let hard_commit = cur_len >= 192_000;
+            // Offline models are most accurate on the whole sentence, so only the hard cap splits it.
+            let offline = self.model_family == SttModelFamily::Offline;
+            let pause_commit = !offline && ((cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
+                || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048));
+            let hard_commit = cur_len >= if offline { 448_000 } else { 192_000 };
             if pause_commit || hard_commit {
                 let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
                 let decoded = self.run_oneshot(&pcm)?;

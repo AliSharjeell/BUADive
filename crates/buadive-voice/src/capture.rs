@@ -70,8 +70,39 @@ fn select_input_device(preferred: Option<&str>) -> Result<cpal::Device> {
             target
         );
     }
-    host.default_input_device()
-        .ok_or_else(|| anyhow!("no default microphone found"))
+    let default = host.default_input_device()
+        .ok_or_else(|| anyhow!("no default microphone found"))?;
+    #[cfg(target_os = "macos")]
+    if preferred.is_none_or(|p| p.trim().is_empty()) && default_input_is_bluetooth() {
+        // Headset microphones drop to call quality, which nearly doubles recognition errors.
+        let built_in = host.input_devices().ok().and_then(|mut all| all.find(|d|
+            d.name().is_ok_and(|n| n.starts_with("MacBook") || n == "Built-in Microphone")));
+        if let Some(mic) = built_in {
+            return Ok(mic);
+        }
+    }
+    Ok(default)
+}
+
+#[cfg(target_os = "macos")]
+fn default_input_is_bluetooth() -> bool {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Address { selector: u32, scope: u32, element: u32 }
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyData(id: u32, address: *const Address, qualifier_size: u32,
+            qualifier: *const c_void, size: *mut u32, data: *mut u32) -> i32;
+    }
+    let read = |id: u32, selector: &[u8; 4]| {
+        let address = Address { selector: u32::from_be_bytes(*selector), scope: u32::from_be_bytes(*b"glob"), element: 0 };
+        let (mut value, mut size) = (0u32, 4u32);
+        let status = unsafe { AudioObjectGetPropertyData(id, &address, 0, std::ptr::null(), &mut size, &mut value) };
+        (status == 0).then_some(value)
+    };
+    // 1 is the system audio object, then the default input device and how it is connected.
+    let transport = read(1, b"dIn ").and_then(|device| read(device, b"tran"));
+    transport.is_some_and(|t| t == u32::from_be_bytes(*b"blue") || t == u32::from_be_bytes(*b"blea"))
 }
 
 /// Manages true always-listening local WASAPI microphone capture, anti-aliased 16 kHz resampling,
@@ -191,7 +222,7 @@ fn run_with_config(
                 tracing::warn!("Local STT unavailable (text steering still active): {e:#}");
                 let mut st = ui.write();
                 st.ready = false;
-                st.backend_label = "Text mode (local STT model/DLL unavailable)".into();
+                st.backend_label = "Text mode (local speech model unavailable)".into();
                 st.last_error = Some(format!("{e:#}"));
             }
         }
@@ -203,7 +234,7 @@ fn run_with_config(
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
     let mut vad = VadEngine::load_or_fallback(
         Path::new(&cfg.vad_model_path),
-        cfg.vad_silence_ms.clamp(380, 1100),
+        if cfg.act_while_speaking { cfg.vad_silence_ms.clamp(380, 1100) } else { UNFINISHED_PAUSE_MS },
         32,
     );
 
@@ -239,6 +270,7 @@ fn run_with_config(
                 &listening_flag,
                 &cmd_rx,
                 &mut selected_device,
+                cfg,
             );
 
             stt.reset();
@@ -395,6 +427,7 @@ fn run_continuous_listening(
     listening_flag: &Arc<AtomicBool>,
     cmd_rx: &mpsc::Receiver<VoiceCmd>,
     selected_device: &mut Option<String>,
+    cfg: &VoiceConfig,
 ) -> Result<ListenExit> {
     let device = select_input_device(selected_device.as_deref())?;
     let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
@@ -521,7 +554,7 @@ fn run_continuous_listening(
                         hub.request_cancel();
                     } else if speech_epoch != hub.cancel_epoch() {
                         // Discard the rest of an utterance interrupted by Stop.
-                    } else {
+                    } else if cfg.act_while_speaking {
                         while let SteerDecision::EmitPartial {
                             full,
                             delta,
@@ -544,7 +577,9 @@ fn run_continuous_listening(
 
             // Wall-clock gaps between recognizer updates are not pauses. On a
             // loaded CPU, several voiced frames can share the same transcript.
-            let vad_done = ended || quiet_frames >= silence_limit;
+            let finished = !cfg.act_while_speaking && quiet_frames as u64 * 32 >= FINISHED_PAUSE_MS
+                && !sounds_unfinished(&last_partial);
+            let vad_done = ended || quiet_frames >= silence_limit || finished;
             let max_len = speech_frames >= 900;
             if vad_done || max_len {
                 let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
@@ -592,6 +627,20 @@ fn run_continuous_listening(
     Ok(exit_reason)
 }
 
+/// Pause that ends a complete-sounding command, and one that trails off ("open Chrome in").
+const FINISHED_PAUSE_MS: u64 = 700;
+const UNFINISHED_PAUSE_MS: u64 = 1500;
+
+fn sounds_unfinished(text: &str) -> bool {
+    let words: Vec<String> = text.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| !w.is_empty()).collect();
+    let Some(last) = words.last() else { return true };
+    matches!(last.as_str(), "a" | "an" | "the" | "to" | "in" | "on" | "at" | "of" | "for" | "from" | "with" | "into"
+        | "and" | "or" | "but" | "then" | "so" | "my" | "your" | "his" | "her" | "their" | "our" | "is" | "are" | "can"
+        | "could" | "please" | "um" | "uh" | "open" | "search" | "type" | "write" | "draw" | "click" | "find" | "me")
+}
+
 fn is_cancel_command(text: &str) -> bool {
     let clean: String = text
         .chars()
@@ -599,12 +648,34 @@ fn is_cancel_command(text: &str) -> bool {
         .collect::<String>()
         .trim()
         .to_ascii_lowercase();
-    matches!(clean.as_str(), "stop" | "cancel" | "abort" | "stop now" | "cancel that")
+    let mut command = clean.as_str();
+    while let Some(rest) = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].iter().find_map(|p| command.strip_prefix(p)) {
+        command = rest.trim_start();
+    }
+    let command = command.strip_suffix(" please").unwrap_or(command);
+    matches!(command, "stop" | "cancel" | "abort" | "stop now" | "cancel that" | "stop it" | "stop that" | "stop this"
+        | "stop stop" | "stop stop stop" | "stop drawing" | "stop typing" | "stop clicking" | "cancel it" | "cancel this")
 }
 
 fn same_transcript(a: &str, b: &str) -> bool {
     let normalized = |s: &str| s.trim().trim_end_matches(['.', '?', '!', ',']).to_lowercase();
     normalized(a) == normalized(b)
+}
+
+#[test]
+fn waits_longer_for_unfinished_speech_and_hears_natural_stops() {
+    for text in ["Open Chrome in", "and open the", "Can you open?", ""] {
+        assert!(sounds_unfinished(text), "{text}");
+    }
+    for text in ["Open Chrome.", "Minimize everything", "Open YouTube in Chrome."] {
+        assert!(!sounds_unfinished(text), "{text}");
+    }
+    for text in ["Stop.", "Okay, stop.", "No, wait, stop it!", "Stop please", "stop drawing"] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    for text in ["Stop the music", "Don't stop", "Open the bus stop page"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
 }
 
 #[test]
@@ -626,10 +697,7 @@ fn is_filler_noise(text: &str) -> bool {
 /// resamples to 16 kHz, and reports device info, sample count, ambient/peak RMS, and Silero neural VAD probabilities.
 pub fn probe_microphone(duration_ms: u64) -> Result<String> {
     let cfg = buadive_core::VoiceConfig::default();
-    let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or_else(|| anyhow!("no default microphone found"))?;
+    let device = select_input_device(None)?;
     let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
     let (stream_cfg, sample_fmt) = open_default_input_config(&device)?;
     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(256);
