@@ -775,7 +775,7 @@ fn render_and_present(hwnd: Window) {
         st.font_reg,
         st.font_bold,
     ) {
-        present(hwnd, &frame);
+        present(hwnd, &frame, st.scale);
     }
 }
 

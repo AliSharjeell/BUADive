@@ -286,7 +286,7 @@ fn install_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()];
     let Some(home) = buadive_core::paths::home_dir() else { return dirs };
     dirs.extend(
-        [".local/bin", ".grok/bin", ".opencode/bin", ".bun/bin", ".volta/bin", ".npm-global/bin"]
+        [".gemini/bin", ".local/bin", ".grok/bin", ".opencode/bin", ".bun/bin", ".volta/bin", ".npm-global/bin"]
             .map(|dir| home.join(dir)),
     );
     let nvm = std::fs::read_dir(home.join(".nvm/versions/node"));
@@ -754,6 +754,13 @@ mod tests {
         assert_eq!(resolve_winget_package("agy", &root), Some(agy));
         assert_eq!(resolve_winget_package("claude", &root), None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn install_dirs_includes_antigravity_bin() {
+        let Some(home) = buadive_core::paths::home_dir() else { return };
+        assert!(install_dirs().contains(&home.join(".gemini/bin")));
     }
 
     #[test]
