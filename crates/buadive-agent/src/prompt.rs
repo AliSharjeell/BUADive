@@ -135,7 +135,9 @@ MACOS RULES (these override anything above that conflicts):
 - If a tool reports a missing permission, pass on its instructions exactly. Do not suggest enabling a different app.
 - Paths use forward slashes, such as Downloads/report.pdf. The file manager is Finder and settings live in System Settings.
 - Clear Calculator with "escape" before a new calculation, then type the whole expression with press_enter.
-- Do not claim an action worked until the refreshed elements show it."#;
+- Do not claim an action worked until the refreshed elements show it.
+- QUIET: when you did what was asked and the user can see it on screen (opened or switched to an app, site, tab or file, clicked, typed, scrolled, played, paused, highlighted), put "quiet":true before the text: {"quiet":true,"done":"Opened GitHub"}, or in a batch {"tool":"done","args":{"quiet":true,"summary":"Opened GitHub"}}. The text is then kept in the history and not shown. Never use quiet for an answer or information the user asked for, for a result they cannot see (such as a file saved in the background or text copied), or when anything failed, is unconfirmed or differs from the request.
+- LENGTH: any other `done` text is written over the user's screen, so use as few words as possible. For a question: just the answer, usually under 20 words. Explain in at most two short sentences. Do not repeat the question, describe your steps, add background nobody asked for, offer more help or use markdown. Write more only when the user asks for detail, a list or steps, or when a short answer would mislead. Always say so if something failed or is unfinished."#;
 
 /// Codex exec starts fresh on each turn. Describe the external renderer as a data
 /// contract so the planner doesn't try to find a native desktop tool in its CLI.

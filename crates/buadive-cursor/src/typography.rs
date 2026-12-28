@@ -107,3 +107,30 @@ pub fn draw_text(
         pen_x += advance(metrics.advance_width, px);
     }
 }
+
+/// Text for any background: a contrasting outline keeps it readable without a box behind it.
+/// Position and size are in points.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_outlined(pixmap: &mut Pixmap, font: &Font, text: &str, px: f32, scale: f32, x: f32, baseline: f32, face: (u8, u8, u8), edge: (u8, u8, u8)) {
+    let (x, y) = ((x * scale) as i32, (baseline * scale) as i32);
+    let radius = (1.6 * scale).round() as i32;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            if (dx, dy) != (0, 0) && dx * dx + dy * dy <= radius * radius + 1 {
+                draw_text(pixmap, font, text, px * scale, x + dx, y + dy, edge);
+            }
+        }
+    }
+    draw_text(pixmap, font, text, px * scale, x, y, face);
+}
+
+#[test]
+fn outlined_text_has_a_light_face_and_dark_edge_but_no_box() {
+    let mut pixmap = Pixmap::new(200, 60).unwrap();
+    draw_outlined(&mut pixmap, inter(true).unwrap(), "Save", 15., 2., 10., 20., (255, 255, 255), (14, 14, 16));
+    let pixels = pixmap.pixels();
+    assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() > 240));
+    assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() < 30));
+    let clear = pixels.iter().filter(|p| p.alpha() == 0).count();
+    assert!(clear * 2 > pixels.len(), "only the letters should be drawn");
+}

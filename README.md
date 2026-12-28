@@ -183,6 +183,7 @@ Enable **BUA Dive** under **System Settings → Privacy & Security** for **Acces
 
 - On a MacBook with a camera housing, the notch sits around it and opens below it.
 - Click the menu bar icon to toggle the microphone. Right-click it to open the companion app.
+- Answers are written word by word on the emptiest part of the screen instead of in the notch, and are kept short unless you ask for detail. Actions you can see happen, such as opening a site, are not announced. Press **Esc** to hide one.
 - Hold **Esc** to stop a run. Keystrokes go to the focused app, so avoid switching windows while a task types.
 - Voice needs Apple silicon. Install the voice pack (362 MB) from the setup screen or **Settings → Voice**.
 - Commands start when you stop talking. Turn on **Act while I'm speaking** for the faster Windows behaviour. A new instruction stops queued actions.

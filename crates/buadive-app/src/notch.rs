@@ -18,6 +18,9 @@ mod platform;
 use platform::Host;
 pub use platform::{rebind, registered, release_shortcut, wake};
 
+/// On a Mac, answers are written on the screen instead of holding it open.
+const ANSWERS_ON_SCREEN: bool = cfg!(target_os = "macos");
+
 /// Sleek, compact MacBook-Pro–style Dynamic Notch dimensions (logical px, DPI-scaled cleanly).
 const IDLE_W: i32 = 166;
 const IDLE_H: i32 = 26;
@@ -93,6 +96,10 @@ struct NotchWindowState {
     wave: [f32; 16],
     timer_running: bool,
     stop_flash_until: Option<Instant>,
+    /// When the answer last written on the screen was published.
+    caption: Option<Instant>,
+    /// How much of an unfinished answer has been sent to the screen.
+    drafted: usize,
 }
 
 static NOTCH_STATE: OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> = OnceLock::new();
@@ -143,6 +150,8 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         wave: [0.0; 16],
         timer_running: false,
         stop_flash_until: None,
+        caption: None,
+        drafted: 0,
     });
 
     std::thread::Builder::new()
@@ -327,6 +336,30 @@ fn target_extra_height(
     EXPAND_PAD_TOP + n * EXPAND_LINE_H + EXPAND_PAD_BOT
 }
 
+/// Writes each reply on the screen as it arrives, and clears it when the next task starts.
+fn update_caption(st: &mut NotchWindowState, live: &buadive_agent::LiveStatus) {
+    let draft = live.draft_text.trim();
+    if !draft.is_empty() {
+        if draft.len() != st.drafted {
+            st.drafted = draft.len();
+            buadive_cursor::stream_caption(draft);
+        }
+        return;
+    }
+    let text = live.output_text.trim();
+    let latest = live.output_updated_at.filter(|at| !text.is_empty() && !live.output_quiet && st.dismissed_output_at != Some(*at));
+    if latest == st.caption && st.drafted == 0 {
+        return;
+    }
+    // A draft that ends without a new reply was withdrawn, so it is cleared.
+    let new = latest.filter(|_| latest != st.caption);
+    (st.caption, st.drafted) = (latest, 0);
+    match new {
+        Some(_) => buadive_cursor::show_caption(text, buadive_cursor::reading_time(text)),
+        None => buadive_cursor::clear_caption(),
+    }
+}
+
 fn tick_notch_animation(host: Host) {
     {
         let mut guard = state_slot().lock();
@@ -347,8 +380,12 @@ fn tick_notch_animation(host: Host) {
                 && !live.output_text.trim().is_empty()
                 && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
         });
+        let output_fresh = output_fresh && !ANSWERS_ON_SCREEN;
         st.expanded = listening || live.running || output_fresh || st.expanded_row.is_some();
         let target = if st.expanded { 1.0 } else { 0.0 };
+        if ANSWERS_ON_SCREEN {
+            update_caption(st, &live);
+        }
 
         // Critically damped spring for width/base expansion
         let diff = st.anim_progress - target;

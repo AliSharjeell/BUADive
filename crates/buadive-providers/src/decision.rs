@@ -18,6 +18,8 @@ pub enum AgentDecision {
     Done {
         thought: Option<String>,
         summary: String,
+        /// It only confirms something the user can already see.
+        quiet: bool,
     },
 }
 
@@ -195,16 +197,23 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let is_quiet = |v: Option<&Value>| v.and_then(|v| v.get("quiet")).and_then(|v| v.as_bool()) == Some(true);
+    let quiet = is_quiet(Some(val)) || is_quiet(obj.get("args"));
+
     // Batch multi-action steps: {"steps": [{"tool": "...", "args": {...}}, ...]}
     if let Some(arr) = obj.get("steps").or_else(|| obj.get("actions")).and_then(|v| v.as_array()) {
         let mut steps = Vec::new();
         for item in arr {
             if let Some(sobj) = item.as_object() {
                 if let Some(tool) = sobj.get("tool").and_then(|v| v.as_str()) {
-                    let args = sobj
+                    let mut args = sobj
                         .get("args")
                         .cloned()
                         .unwrap_or_else(|| Value::Object(Default::default()));
+                    // The flag may sit beside the steps or the args instead of inside the args.
+                    if tool.trim() == "done" && (quiet || is_quiet(Some(item))) {
+                        if let Some(args) = args.as_object_mut() { args.insert("quiet".into(), Value::Bool(true)); }
+                    }
                     steps.push(PlannedStep {
                         tool: tool.trim().to_string(),
                         args,
@@ -221,7 +230,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Done")
                     .to_string();
-                return Some(AgentDecision::Done { thought, summary });
+                return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(Some(&steps[0].args)) });
             }
             return Some(AgentDecision::Steps { thought, steps });
         }
@@ -239,7 +248,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("Task completed.")
                 .to_string();
-            return Some(AgentDecision::Done { thought, summary });
+            return Some(AgentDecision::Done { thought, summary, quiet });
         }
         let args = obj
             .get("args")
@@ -264,6 +273,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
         return Some(AgentDecision::Done {
             thought,
             summary: summary.trim().to_string(),
+            quiet,
         });
     }
 
@@ -273,6 +283,23 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_can_be_marked_as_already_visible() {
+        for (raw, expected) in [
+            (r#"{"quiet":true,"done":"Opened GitHub"}"#, true),
+            (r#"{"tool":"done","args":{"quiet":true,"summary":"Opened GitHub"}}"#, true),
+            (r#"{"steps":[{"tool":"done","args":{"quiet":true,"summary":"Opened GitHub"}}]}"#, true),
+            (r#"{"done":"It is 42"}"#, false),
+            (r#"{"quiet":false,"done":"It is 42"}"#, false),
+        ] {
+            assert!(matches!(extract_decision(raw).unwrap(), AgentDecision::Done { quiet, .. } if quiet == expected), "{raw}");
+        }
+        let batch = r#"{"quiet":true,"steps":[{"tool":"click","args":{"id":"e1"}},{"tool":"done","args":{"summary":"Paused"}}]}"#;
+        let AgentDecision::Steps { steps, .. } = extract_decision(batch).unwrap() else { panic!() };
+        assert_eq!(steps[1].args["quiet"], true);
+        assert!(steps[0].args.get("quiet").is_none());
+    }
 
     #[test]
     fn parses_single_batch_and_fenced_decisions() {

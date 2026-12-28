@@ -47,6 +47,10 @@ pub struct LiveStatus {
     pub output_text: String,
     /// Timestamp when `output_text` was last updated (keeps notch gently open to read responses)
     pub output_updated_at: Option<Instant>,
+    /// `output_text` only confirms something the user can already see.
+    pub output_quiet: bool,
+    /// The answer so far, while the model is still writing it. Not yet accepted as the reply.
+    pub draft_text: String,
 }
 
 impl LiveStatus {
@@ -54,6 +58,8 @@ impl LiveStatus {
         self.output_text = text.to_owned();
         self.output_clock = chrono::Local::now().format("%H:%M:%S").to_string();
         self.output_updated_at = Some(Instant::now());
+        self.draft_text.clear();
+        self.output_quiet = false;
     }
 
     fn begin_tool(&mut self, tool: &str, args: &serde_json::Value) {
@@ -175,6 +181,7 @@ impl AgentHarness {
             status.running = true;
             status.activity = Activity::Reading;
             status.output_text.clear();
+            status.draft_text.clear();
             status.output_clock.clear();
             status.action_flash = None;
             status.output_updated_at = None;
@@ -189,6 +196,7 @@ impl AgentHarness {
             fn drop(&mut self) {
                 let mut st = self.live_status.write();
                 st.running = false;
+                st.draft_text.clear();
                 st.activity = Activity::Idle;
                 if let Some(ref flag) = self.dom_watch_flag {
                     flag.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -272,6 +280,7 @@ impl AgentHarness {
         let mut verify_passes = 0usize;
         const MAX_VISUAL_VERIFY_PASSES: usize = 2;
         let mut final_success = false;
+        let mut final_quiet = false;
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
         let mut committed_prefix = String::new();
@@ -776,6 +785,8 @@ impl AgentHarness {
                                 continue;
                             }
                             final_success = true;
+                            // Opening, switching and highlighting are visible.
+                            final_quiet = true;
                             final_summary = std::mem::take(&mut last_action_report);
                             if !pending.is_empty() {
                                 transition = Some(Change::Finished);
@@ -853,6 +864,7 @@ impl AgentHarness {
                             last_snap = Some(fresh);
                             if let Some(won) = end {
                                 final_success = won;
+                                final_quiet = false;
                                 final_summary = if won {format!("Checkmate verified after {label}.")}
                                     else {"Game ended without a verified checkmate by our side.".into()};
                                 if won && !pending.is_empty() {
@@ -1143,15 +1155,23 @@ impl AgentHarness {
             provider_turns_in_session += 1;
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let status_arc = Arc::clone(&self.live_status);
+            status_arc.write().draft_text.clear();
+            // Only stream answers that will not be held back for more speech or a game still in play.
+            let stream_answer = input.is_final && !continuous_mode
+                && !last_snap.as_ref().is_some_and(|s| should_reject_premature_chess_done(s, &input.text));
             let stream_watcher = tokio::spawn(async move {
                 let mut json = String::new();
+                let mut planned = false;
                 while let Some(d) = delta_rx.recv().await {
                     if let TurnDelta::Text(t) = d {
-                        if json.len() > 4096 { continue; }
+                        if json.len() > 16_384 { continue; }
                         json.push_str(&t);
-                        if let Some(plan) = public_plan(&json) {
+                        if !planned && let Some(plan) = public_plan(&json) {
                             status_arc.write().thinking_text = plan;
-                            break;
+                            planned = true;
+                        }
+                        if stream_answer && let Some(answer) = partial_answer(&json) {
+                            status_arc.write().draft_text = answer;
                         }
                     }
                 }
@@ -1362,7 +1382,7 @@ impl AgentHarness {
                 continue;
             }
             match decision {
-                AgentDecision::Done { thought, summary } => {
+                AgentDecision::Done { thought, summary, quiet } => {
                     if let Some(th) = thought {
                         self.traces.push_event(
                             &run_id,
@@ -1531,6 +1551,7 @@ impl AgentHarness {
                         }
                     }
                     final_success = !is_clarification_or_incomplete(&summary);
+                    final_quiet = quiet;
                     final_summary = summary;
                     if final_success && !pending.is_empty() {
                         transition = Some(Change::Finished);
@@ -1791,6 +1812,7 @@ impl AgentHarness {
                                 .unwrap_or("Completed.")
                                 .to_string();
                             final_success = !is_clarification_or_incomplete(&final_summary);
+                            final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true);
                             if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
                                 transition = Some(Change::Finished);
                                 continue 'planning;
@@ -2070,6 +2092,8 @@ impl AgentHarness {
             st.activity = Activity::Idle;
             if !final_success { st.action_flash = None; }
             st.publish_reply(&final_summary);
+            let stopped = matches!(final_summary.as_str(), "Cancelled by user." | "Stopped by user.");
+            st.output_quiet = stopped || (final_success && final_quiet && !mentions_problem(&final_summary));
             st.status_text = if final_success {
                 format!("Done ({}ms): {}", total_ms, final_summary)
             } else {
@@ -2964,6 +2988,38 @@ fn public_plan(raw: &str) -> Option<String> {
     (!plan.trim().is_empty()).then(|| plan.trim().chars().take(240).collect())
 }
 
+/// The text of a top-level `"done"` answer, as far as it has arrived. A `done` step inside a batch
+/// doesn't count: the steps before it haven't run yet.
+fn partial_answer(raw: &str) -> Option<String> {
+    let mut rest = raw[raw.find('{')? + 1..].trim_start();
+    loop {
+        let mut key = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let name = key.next()?.ok()?;
+        rest = rest[key.byte_offset()..].trim_start().strip_prefix(':')?.trim_start();
+        if name == "done" { break; }
+        let mut value = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+        // A confirmation of something visible is never written out.
+        if value.next()?.ok()? == true && name == "quiet" { return None; }
+        rest = rest[value.byte_offset()..].trim_start().strip_prefix(',')?.trim_start();
+    }
+    let text = rest.strip_prefix('"')?;
+    let mut escaped = false;
+    let end = text.find(|c| {
+        let closes = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        closes
+    });
+    let mut text = &text[..end.unwrap_or(text.len())];
+    // An escape cut in half, or half of a surrogate pair, waits for the rest.
+    for _ in 0..3 {
+        if let Ok(answer) = serde_json::from_str::<String>(&format!("\"{text}\"")) {
+            return (!is_placeholder_done(&answer)).then_some(answer);
+        }
+        text = &text[..text.rfind('\\')?];
+    }
+    None
+}
+
 fn ready_reply(raw: &str) -> bool {
     raw.trim().eq_ignore_ascii_case("READY") ||
         matches!(extract_decision(raw), Ok(AgentDecision::Done { summary, .. }) if summary.trim().eq_ignore_ascii_case("READY"))
@@ -3035,6 +3091,15 @@ fn missing_draw_tool(summary: &str) -> bool {
         .iter().any(|phrase| s.contains(phrase))
 }
 
+/// Whether a confirmation also says that something went wrong, so it must be shown.
+fn mentions_problem(summary: &str) -> bool {
+    let low = summary.to_ascii_lowercase().replace('’', "'");
+    low.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|word| {
+        ["n't", "fail", "error", "permission"].iter().any(|part| word.contains(part))
+            || ["not", "no", "cannot", "unable", "missing", "instead", "but", "however", "unconfirmed"].contains(&word)
+    })
+}
+
 fn is_clarification_or_incomplete(summary: &str) -> bool {
     let s = summary.trim();
     let low = s.to_ascii_lowercase();
@@ -3076,6 +3141,51 @@ mod tests {
             "Antigravity quota reached. Resets in 1h13m56s. Switch providers or retry later.");
         assert!(super::provider_limit("HTTP 429 Too Many Requests", "API").is_some());
         assert!(super::provider_limit("invalid JSON", "API").is_none());
+    }
+
+    #[test]
+    fn answers_can_be_read_while_they_arrive() {
+        let part = super::partial_answer;
+        assert_eq!(part(r#"{"done":"Red, gre"#).as_deref(), Some("Red, gre"));
+        assert_eq!(part("```json\n{ \"thought\": \"Say \\\"done\\\"\", \"done\" : \"Red").as_deref(), Some("Red"));
+        assert_eq!(part(r#"{"done":"Say \"hi\" now"}"#).as_deref(), Some("Say \"hi\" now"));
+        // Escapes cut in half.
+        assert_eq!(part(r#"{"done":"One line\"#).as_deref(), Some("One line"));
+        assert_eq!(part(r#"{"done":"Smile \ud83d\ude"#).as_deref(), Some("Smile "));
+        // No answer yet, or a claim about steps that have not run.
+        for raw in [r#"{"quiet":true,"done":"Opened GitHub"}"#, "", "{", r#"{"do"#, r#"{"done":"#, r#"{"done":""#, r#"{"done":"..."#, r#"{"thought":"The done"#,
+            r#"{"tool":"click","args":{"done":"x"}}"#,
+            r#"{"steps":[{"tool":"done","args":{"summary":"Opened it"}}]}"#] {
+            assert_eq!(part(raw), None, "{raw}");
+        }
+        // Every prefix of a full answer only ever adds to what is on screen.
+        let full = r#"{"thought":"x","done":"Caf\u00e9 \ud83d\ude00 costs \"5\"\nBye"}"#;
+        let mut last = String::new();
+        for (i, _) in full.char_indices() {
+            if let Some(now) = part(&full[..i]) {
+                assert!(now.starts_with(&last), "{last:?} -> {now:?}");
+                last = now;
+            }
+        }
+        assert_eq!(last, "Café 😀 costs \"5\"\nBye");
+
+        let mut live = super::LiveStatus { draft_text: last, ..Default::default() };
+        live.publish_reply("Done");
+        assert!(live.draft_text.is_empty());
+    }
+
+    #[test]
+    fn confirmations_that_mention_a_problem_are_shown() {
+        for text in ["Opened GitHub", "Switched to Notes.", "Opened https://github.com", "Paused the video"] {
+            assert!(!super::mentions_problem(text), "{text}");
+        }
+        for text in ["Opened Chrome, but the page is blank", "Chrome launched, but I can’t confirm the window",
+            "Opened Safari instead", "Accessibility permission missing", "Opened it; sign-in failed", "Page not found"] {
+            assert!(super::mentions_problem(text), "{text}");
+        }
+        let mut live = super::LiveStatus { output_quiet: true, ..Default::default() };
+        live.publish_reply("42");
+        assert!(!live.output_quiet, "a new reply is shown unless marked");
     }
 
     #[test]

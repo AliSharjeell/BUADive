@@ -1,6 +1,8 @@
 pub mod annotate;
 pub mod annotation;
 pub mod apps;
+mod caption;
+mod placement;
 #[cfg(target_os = "macos")]
 mod capture_macos;
 #[cfg(windows)]
@@ -17,6 +19,7 @@ pub mod screenshot;
 mod surface;
 pub mod typography;
 
+pub use caption::{clear_caption, reading_time, show_caption, stream_caption};
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 pub use clipboard::{
