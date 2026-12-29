@@ -6789,9 +6789,9 @@ struct Progress {
     goal: String,
     idle: usize,
     recent: std::collections::VecDeque<u64>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     framing_granted: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     recovery_granted: bool,
     #[cfg(target_os = "linux")]
     input_since_capture: bool,
@@ -6877,14 +6877,14 @@ impl Progress {
         action.args.hash(&mut h);
         let key = h.finish();
         let passive = matches!(action.tool.as_str(), "wait" | "watch_dom" | "inspect" | "screenshot" | "snippet");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if changed {
             self.framing_granted = false;
             self.recovery_granted = false;
         } else if self.idle == 3 && !self.framing_granted && !self.recovery_granted
             && matches!(action.tool.as_str(), "screenshot" | "snippet") && !self.recent.contains(&key)
         {
-            // A new crop at the idle limit gets one chance to inform an input.
+            // Give a distinct final crop one planning turn to verify or act.
             self.framing_granted = true;
             self.idle -= 1;
         }
@@ -6909,6 +6909,45 @@ fn productive_tasks_continue_beyond_24_but_idle_plans_stop() {
     }
     assert!(progress.stalled("organize"));
     assert!(!progress.stalled("new request"));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_progress_tests {
+    use super::*;
+
+    fn step(tool: &str, args: serde_json::Value) -> PlannedStep {
+        PlannedStep { tool: tool.into(), args }
+    }
+
+    #[test]
+    fn fresh_verification_crop_at_idle_limit_gets_one_turn() {
+        let mut progress = Progress::default();
+        let inspect = step("inspect", serde_json::json!({}));
+        let first = step("snippet", serde_json::json!({"resolution":"360p"}));
+        let sharper = step("snippet", serde_json::json!({"resolution":"480p"}));
+        assert!(!progress.stalled("verify image"));
+        progress.observe(&inspect, false);
+        assert!(!progress.stalled("verify image"));
+        progress.observe(&first, false);
+        assert!(!progress.stalled("verify image"));
+        progress.observe(&sharper, false);
+        // The fresh final frame must reach one planning turn, without allowing
+        // passive captures to keep an unchanged task running indefinitely.
+        assert!(!progress.stalled("verify image"));
+        progress.observe(&step("snippet", serde_json::json!({"resolution":"720p"})), false);
+        assert!(progress.stalled("verify image"));
+    }
+
+    #[test]
+    fn repeated_verification_crop_does_not_extend_the_limit() {
+        let mut progress = Progress::default();
+        let crop = step("snippet", serde_json::json!({"resolution":"360p"}));
+        for _ in 0..3 {
+            assert!(!progress.stalled("verify image"));
+            progress.observe(&crop, false);
+        }
+        assert!(progress.stalled("verify image"));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
