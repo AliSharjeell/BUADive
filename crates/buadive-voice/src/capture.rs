@@ -265,10 +265,20 @@ fn run_with_config(
         cfg.speaker_threshold,
         profile,
     );
+    let custom_backend = cfg.stt_backend == SttBackend::CustomApi;
     let mut engine: Option<TranscribeEngine> = None;
     let mut active_backend_label = String::new();
     let mut unloaded_for_idle = false;
-    if cfg.enabled {
+    if cfg.enabled && custom_backend {
+        let label = format!("Custom STT API · {}", cfg.custom_stt_api.model);
+        active_backend_label = label.clone();
+        let mut st = ui.write();
+        st.ready = true;
+        st.unloaded_idle = false;
+        st.reloading = false;
+        st.backend_label = label;
+        st.last_error = None;
+    } else if cfg.enabled {
         match TranscribeEngine::load_for_voice(cfg) {
             Ok(eng) => {
                 let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
@@ -319,7 +329,7 @@ fn run_with_config(
     }
 
     // Auto-start true always-listening mode as soon as local STT is ready!
-    if engine.is_some() && cfg.always_listening {
+    if (engine.is_some() || custom_backend) && cfg.always_listening {
         listening_flag.store(true, Ordering::SeqCst);
     }
 
@@ -364,10 +374,10 @@ fn run_with_config(
                 }
             }
 
-            let Some(ref mut stt) = engine else {
+            if !custom_backend && engine.is_none() {
                 listening_flag.store(false, Ordering::SeqCst);
                 continue;
-            };
+            }
             let vad_ref = vad.get_or_insert_with(|| {
                 VadEngine::load_or_fallback(
                     Path::new(&cfg.vad_model_path),
@@ -385,28 +395,50 @@ fn run_with_config(
                 st.last_error = None;
             }
 
-            let res = run_continuous_listening(
-                stt,
-                &mut steerer,
-                vad_ref,
-                &hub,
-                &ui,
-                &listening_flag,
-                &confirm_intercept,
-                &confirm_transcript,
-                &cmd_rx,
-                &mut selected_device,
-                cfg.contextual_correction,
-                corrector,
-                &speaker_verifier,
-                speech_guard,
-                #[cfg(target_os = "linux")]
-                user_activated,
-                #[cfg(target_os = "macos")]
-                &mut quiet_mic,
-            );
+            let res = if custom_backend {
+                run_custom_continuous_listening(
+                    &cfg.custom_stt_api,
+                    vad_ref,
+                    &hub,
+                    &ui,
+                    &listening_flag,
+                    &confirm_intercept,
+                    &confirm_transcript,
+                    &cmd_rx,
+                    &mut selected_device,
+                    cfg,
+                    corrector,
+                    &speaker_verifier,
+                    speech_guard,
+                )
+            } else if let Some(stt) = engine.as_mut() {
+                let result = run_continuous_listening(
+                    stt,
+                    &mut steerer,
+                    vad_ref,
+                    &hub,
+                    &ui,
+                    &listening_flag,
+                    &confirm_intercept,
+                    &confirm_transcript,
+                    &cmd_rx,
+                    &mut selected_device,
+                    cfg.contextual_correction,
+                    corrector,
+                    &speaker_verifier,
+                    speech_guard,
+                    #[cfg(target_os = "linux")]
+                    user_activated,
+                    #[cfg(target_os = "macos")]
+                    &mut quiet_mic,
+                );
+                stt.reset();
+                result
+            } else {
+                listening_flag.store(false, Ordering::SeqCst);
+                continue;
+            };
 
-            stt.reset();
             idle_since = Instant::now();
             match res {
                 Ok(ListenExit::Reload(cfg)) => return Some(cfg),
@@ -488,7 +520,7 @@ fn run_with_config(
                 }
             }
             Ok(VoiceCmd::StartListening) => {
-                if engine.is_some() || (unloaded_for_idle && cfg.enabled) {
+                if custom_backend || engine.is_some() || (unloaded_for_idle && cfg.enabled) {
                     #[cfg(target_os = "linux")]
                     { *user_activated = true; }
                     listening_flag.store(true, Ordering::SeqCst);
