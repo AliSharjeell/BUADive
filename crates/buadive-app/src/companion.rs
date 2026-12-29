@@ -2980,9 +2980,9 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                     .child(field_label("Set the API key as an environment variable. The key is not stored in BUADive settings. Remote recognition sends audio to the configured provider and transcribes after each pause; live partial steering is unavailable in this mode."))
             }))
             .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
-            .child(speech_options(s, k, "seg-speech-model", stack))
-            .child(legacy_speech)
-            .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
+            .children((s.cfg_snapshot.voice.stt_backend == SttBackend::Local).then(|| speech_options(s, k, "seg-speech-model", stack)))
+            .children((s.cfg_snapshot.voice.stt_backend == SttBackend::Local).then(|| legacy_speech))
+            .children((s.cfg_snapshot.voice.stt_backend == SttBackend::Local && s.speech_model == SpeechModel::Cohere2Nano).then(|| {
                 toggle_row(
                     "Vietnamese speech (Tiếng Việt)",
                     "Use Vietnamese for speech recognition. Turn off to detect the language automatically.",
