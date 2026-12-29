@@ -10,7 +10,7 @@
 
 Speak while it works. Change your mind mid-task. See every move.
 
-[Windows](#install-on-windows-x64) · [macOS](#install-on-macos) · [Linux](#install-on-linux) · [Model Guide](MODELS.md) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks) · [Dive 5 Roadmap](DIVE5.md)
+[Windows](#install-on-windows-x64) · [macOS](#install-on-macos) · [Linux](#install-on-linux) · [Model Guide](MODELS.md) · [Custom STT API](docs/custom-stt-api.md) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks) · [Dive 5 Roadmap](DIVE5.md)
 
 <img src="assets/bua-dive-demo.gif" width="880" alt="BUA Dive performing desktop tasks in real time with Gemini Pro Helium Low">
 
@@ -28,7 +28,7 @@ Press **Alt+Shift+Space** to talk, or type in the companion app. **Esc** or the 
 
 Already signed in to a supported CLI? Choose it under **Settings → Providers** and use the model access you already have. BUA Dive connects to **ChatGPT via Codex, Claude Code, Antigravity, Cursor, OpenCode, Grok, Kiro and Pi**. You can switch providers without buying a separate BUA Dive plan.
 
-Your provider’s model access, quotas and charges still apply. If you choose an OpenAI, Anthropic or Gemini API key instead, your provider bills that usage separately. Speech recognition and local desktop shortcuts run on your PC.
+Your provider’s model access, quotas and charges still apply. If you choose an OpenAI, Anthropic or Gemini API key instead, your provider bills that usage separately. Speech recognition runs locally by default. You can optionally configure a remote OpenAI-compatible STT endpoint in Settings → Voice; in that mode, microphone audio is sent to the endpoint you choose. Desktop shortcuts still run on your PC.
 
 ### Codex Fast mode
 
@@ -67,7 +67,7 @@ BUA Dive saves time by deciding which work Windows can do locally and which deci
 
 ### Three words at a time
 
-The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn.
+With local STT selected, the [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts and roughly every three words sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn. Custom STT API mode transcribes after the VAD pause instead of streaming partials; see the [setup guide](docs/custom-stt-api.md).
 
 ### Interrupt a task and come back to it
 
