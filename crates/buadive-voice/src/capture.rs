@@ -6,7 +6,7 @@ use crate::silero::VadEngine;
 use crate::speaker::{SpeakerProfile, SpeakerVerifier};
 use crate::speech_out::SpeechFeedbackGuard;
 use crate::steerer::{IncrementalWordSteerer, SteerDecision, classify_speech_signal};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use buadive_core::{
     CustomSttApiConfig, SteerEvent, SteerSignal, SteeringHub, SttBackend, VoiceConfig,
 };
@@ -779,6 +779,7 @@ fn run_continuous_listening(
     let pcm_rx = pcm_rx.ok_or_else(|| anyhow!("no microphone started"))?;
     ui.write().mic_name = dev_name;
 
+    let session_clock = Instant::now();
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
     let mut ring = AudioRingBuffer::new(48);
