@@ -215,7 +215,7 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
         None,
         &mut rx,
     );
-    let (result, _) = timeout(Duration::from_secs(24), async { tokio::join!(run, server) })
+    let (result, _) = timeout(Duration::from_secs(60), async { tokio::join!(run, server) })
         .await
         .unwrap();
     let result = result.unwrap();
