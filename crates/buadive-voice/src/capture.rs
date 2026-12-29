@@ -1198,7 +1198,9 @@ fn run_custom_continuous_listening(
     let worker = std::thread::Builder::new()
         .name("buadive-remote-stt".into())
         .spawn(move || {
-            while let Ok((session, utterance, sample_offset, active_at_onset, samples)) = job_rx.recv() {
+            while let Ok((session, utterance, sample_offset, active_at_onset, samples)) =
+                job_rx.recv()
+            {
                 // Cancel an in-flight HTTP future immediately when the capture session exits.
                 let result = runtime.block_on(async {
                     tokio::select! {
@@ -1212,7 +1214,14 @@ fn run_custom_continuous_listening(
                     break;
                 };
                 if result_tx
-                    .send((session, utterance, sample_offset, active_at_onset, samples, result))
+                    .send((
+                        session,
+                        utterance,
+                        sample_offset,
+                        active_at_onset,
+                        samples,
+                        result,
+                    ))
                     .is_err()
                 {
                     break;
@@ -1267,8 +1276,14 @@ fn run_custom_continuous_listening(
         }
 
         // Consume completed network requests without ever waiting for one.
-        while let Ok((result_session, result_utterance, sample_offset, active_at_onset, samples, result)) =
-            result_rx.try_recv()
+        while let Ok((
+            result_session,
+            result_utterance,
+            sample_offset,
+            active_at_onset,
+            samples,
+            result,
+        )) = result_rx.try_recv()
         {
             handle_custom_transcript(
                 result,
@@ -1342,13 +1357,22 @@ fn run_custom_continuous_listening(
             }
 
             let samples = std::mem::take(&mut utterance_pcm);
-            let job_tx = worker.sender.as_ref().expect("worker sender is present until session exit");
-            match job_tx.try_send((session, utterance, session_samples_16k, {
+            let job_tx = worker
+                .sender
+                .as_ref()
+                .expect("worker sender is present until session exit");
+            match job_tx.try_send((
+                session,
+                utterance,
+                session_samples_16k,
+                {
                 #[cfg(target_os = "linux")]
                 { active_at_onset }
                 #[cfg(not(target_os = "linux"))]
                 { false }
-            }, samples)) {
+                },
+                samples,
+            )) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full((_, _, _, _, _))) => {
                     ui.write().last_error = Some(
@@ -1371,8 +1395,14 @@ fn run_custom_continuous_listening(
     // Stop queued/in-flight work and join the worker before returning or starting another session.
     drop(worker);
     // Process the final response, if one completed while shutdown was joining.
-    while let Ok((result_session, result_utterance, sample_offset, active_at_onset, samples, result)) =
-        result_rx.try_recv()
+    while let Ok((
+        result_session,
+        result_utterance,
+        sample_offset,
+        active_at_onset,
+        samples,
+        result,
+    )) = result_rx.try_recv()
     {
         handle_custom_transcript(
             result,
