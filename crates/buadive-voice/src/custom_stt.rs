@@ -138,3 +138,11 @@ mod tests {
         assert_eq!(i16::from_le_bytes([wav[46], wav[47]]), i16::MIN);
     }
 }
+
+
+/// Checks endpoint reachability and authentication by submitting a short silent WAV.
+/// Some providers return an empty transcript for silence; that is still a successful check.
+pub async fn test_connection(config: &CustomSttApiConfig) -> Result<()> {
+    let silence = vec![0.0_f32; 4_800];
+    transcribe_pcm16k(config, &silence).await.map(|_| ())
+}
