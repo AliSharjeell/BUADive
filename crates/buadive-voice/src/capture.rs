@@ -763,7 +763,9 @@ fn run_continuous_listening(
                 }
                 VoiceCmd::StartListening => {
                     #[cfg(target_os = "linux")]
-                    { *user_activated = true; }
+                    {
+                        *user_activated = true;
+                    }
                 }
             }
         }
@@ -1332,7 +1334,9 @@ fn run_custom_continuous_listening(
                 speech_guard.cancel_on_barge_in();
                 active = true;
                 #[cfg(target_os = "linux")]
-                { active_at_onset = hub.task_active(); }
+                {
+                    active_at_onset = hub.task_active();
+                }
                 utterance = crate::steerer::next_session();
                 utterance_pcm.clear();
                 speech_frames = 0;
@@ -1366,10 +1370,14 @@ fn run_custom_continuous_listening(
                 utterance,
                 session_samples_16k,
                 {
-                #[cfg(target_os = "linux")]
-                { active_at_onset }
-                #[cfg(not(target_os = "linux"))]
-                { false }
+                    #[cfg(target_os = "linux")]
+                    {
+                        active_at_onset
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        false
+                    }
                 },
                 samples,
             )) {
@@ -1392,7 +1400,8 @@ fn run_custom_continuous_listening(
         }
     }
 
-    // Stop queued/in-flight work and join the worker before returning or starting another session.
+    // Stop queued/in-flight work and join the worker before returning or starting
+    // another session.
     drop(worker);
     // Process the final response, if one completed while shutdown was joining.
     while let Ok((
