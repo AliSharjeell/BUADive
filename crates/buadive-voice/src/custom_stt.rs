@@ -81,15 +81,15 @@ pub async fn transcribe_pcm16k(
     );
     let mut body = Vec::with_capacity(wav.len() + 512);
     let mut add_field = |name: &str, value: &str| {
-        body.extend_from_slice(format!("--{boundary}\\r\\nContent-Disposition: form-data; name=\\\"{name}\\\"\\r\\n\\r\\n{value}\\r\\n").as_bytes());
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
     };
     add_field("model", &config.model);
     if let Some(language) = config.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         add_field("language", language);
     }
-    body.extend_from_slice(format!("--{boundary}\\r\\nContent-Disposition: form-data; name=\\\"file\\\"; filename=\\\"utterance.wav\\\"\\r\\nContent-Type: audio/wav\\r\\n\\r\\n").as_bytes());
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"utterance.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
     body.extend_from_slice(&wav);
-    body.extend_from_slice(format!("\\r\\n--{boundary}--\\r\\n").as_bytes());
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(config.timeout_secs.clamp(1, 600)))
