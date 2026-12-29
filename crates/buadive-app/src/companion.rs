@@ -5,7 +5,7 @@ use buadive_agent::{
     TestMode,
 };
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SttBackend,
     SteerEvent, SteeringHub, TraceEventKind,
 };
 use buadive_providers::{
@@ -187,6 +187,9 @@ pub struct CompanionState {
     gemini_key_edit: TextEdit,
     freebuff_key_edit: TextEdit,
     gemini_url_edit: TextEdit,
+    custom_stt_endpoint_edit: TextEdit,
+    custom_stt_model_edit: TextEdit,
+    custom_stt_key_env_edit: TextEdit,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
 
@@ -266,6 +269,9 @@ impl CompanionState {
             gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
+            custom_stt_endpoint_edit: TextEdit::new(&cfg.voice.custom_stt_api.endpoint),
+            custom_stt_model_edit: TextEdit::new(&cfg.voice.custom_stt_api.model),
+            custom_stt_key_env_edit: TextEdit::new(&cfg.voice.custom_stt_api.api_key_env),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
@@ -411,6 +417,9 @@ impl CompanionState {
             gemini_key_edit: TextEdit::new(""),
             freebuff_key_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
+            custom_stt_endpoint_edit: TextEdit::new(&cfg.voice.custom_stt_api.endpoint),
+            custom_stt_model_edit: TextEdit::new(&cfg.voice.custom_stt_api.model),
+            custom_stt_key_env_edit: TextEdit::new(&cfg.voice.custom_stt_api.api_key_env),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
@@ -766,6 +775,21 @@ impl CompanionState {
         if let Some(path) = path {
             self.cfg_snapshot.voice.stt_model_path = path;
             self.activate_speech_model("active");
+        }
+    }
+
+    fn commit_custom_stt_settings(&mut self) {
+        let api = &mut self.cfg_snapshot.voice.custom_stt_api;
+        api.endpoint = self.custom_stt_endpoint_edit.text.trim().to_string();
+        api.model = self.custom_stt_model_edit.text.trim().to_string();
+        api.api_key_env = self.custom_stt_key_env_edit.text.trim().to_string();
+        if api.api_key_env.is_empty() {
+            api.api_key_env = "BUADIVE_STT_API_KEY".to_string();
+            self.custom_stt_key_env_edit = TextEdit::new(&api.api_key_env);
+        }
+        self.commit_config(true);
+        if let Some(deps) = &self.deps {
+            deps.voice.reload(self.cfg_snapshot.voice.clone());
         }
     }
 
@@ -2913,7 +2937,48 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
         s.choose_speech_model(picked);
     })
     .build(k, overlays);
+    let backend_picker = SegmentedControl::new(
+        &["Local", "Custom API"],
+        Some(if s.cfg_snapshot.voice.stt_backend == SttBackend::CustomApi { 1 } else { 0 }),
+    )
+    .key("seg-stt-backend")
+    .fit()
+    .on_pick(|s: &mut CompanionState, idx: usize, _| {
+        s.cfg_snapshot.voice.stt_backend = if idx == 1 { SttBackend::CustomApi } else { SttBackend::Local };
+        s.commit_config(true);
+        if let Some(deps) = &s.deps {
+            deps.voice.reload(s.cfg_snapshot.voice.clone());
+        }
+    })
+    .build(k);
     let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
+            .child(field_label("Choose local on-device recognition or a remote OpenAI-compatible transcription API."))
+            .child(backend_picker)
+            .children((s.cfg_snapshot.voice.stt_backend == SttBackend::CustomApi).then(|| {
+                col().w_full().gap(10.)
+                    .child(TextInput::new(&s.custom_stt_endpoint_edit)
+                        .width(None)
+                        .placeholder("https://api.openai.com/v1/audio/transcriptions")
+                        .on_edit(|s: &mut CompanionState| &mut s.custom_stt_endpoint_edit)
+                        .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                        .label("Transcription endpoint")
+                        .build(k))
+                    .child(TextInput::new(&s.custom_stt_model_edit)
+                        .width(None)
+                        .placeholder("whisper-1")
+                        .on_edit(|s: &mut CompanionState| &mut s.custom_stt_model_edit)
+                        .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                        .label("Model ID")
+                        .build(k))
+                    .child(TextInput::new(&s.custom_stt_key_env_edit)
+                        .width(None)
+                        .placeholder("BUADIVE_STT_API_KEY")
+                        .on_edit(|s: &mut CompanionState| &mut s.custom_stt_key_env_edit)
+                        .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                        .label("API key environment variable")
+                        .build(k))
+                    .child(field_label("Set the API key as an environment variable. The key is not stored in BUADive settings. Remote recognition sends audio to the configured provider and transcribes after each pause; live partial steering is unavailable in this mode."))
+            }))
             .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
             .child(speech_options(s, k, "seg-speech-model", stack))
             .child(legacy_speech)
