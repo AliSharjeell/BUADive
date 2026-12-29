@@ -3011,7 +3011,7 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                                 .wrap()
                         })))
             }))
-            .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
+            .child(field_label(if s.cfg_snapshot.voice.stt_backend == SttBackend::CustomApi { "Custom API transcribes each utterance remotely after a pause." } else { "Cohere Transcribe 2 Nano is the main local model." }))
             .children((s.cfg_snapshot.voice.stt_backend == SttBackend::Local).then(|| speech_options(s, k, "seg-speech-model", stack)))
             .children((s.cfg_snapshot.voice.stt_backend == SttBackend::Local).then(|| legacy_speech))
             .children((s.cfg_snapshot.voice.stt_backend == SttBackend::Local && s.speech_model == SpeechModel::Cohere2Nano).then(|| {
