@@ -13,6 +13,7 @@ use parking_lot::RwLock;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default)]
@@ -34,6 +35,26 @@ pub struct VoiceUiState {
     pub rms_level: f32,
     pub waveform: [f32; 16],
     pub last_error: Option<String>,
+}
+
+/// Owns the remote transcription worker and guarantees it is stopped and joined
+/// whenever a listening session exits (including early returns for reload/device changes).
+struct RemoteSttWorker<T> {
+    sender: Option<mpsc::SyncSender<T>>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl<T> Drop for RemoteSttWorker<T> {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.sender.take();
+        if let Some(handle) = self.handle.take() {
+            if handle.join().is_err() {
+                tracing::error!("Remote STT worker panicked while shutting down");
+            }
+        }
+    }
 }
 
 enum VoiceCmd {
@@ -1164,26 +1185,22 @@ fn run_custom_continuous_listening(
     let (job_tx, job_rx) = mpsc::sync_channel::<SttJob>(2);
     let (result_tx, result_rx) = mpsc::channel::<SttResult>();
     let api_config = api.clone();
-    let _worker = std::thread::Builder::new()
+    // Build the runtime before spawning so initialization errors are returned to the
+    // capture loop instead of silently killing a detached worker.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize remote STT runtime")?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker_shutdown = Arc::clone(&shutdown);
+    let worker = std::thread::Builder::new()
         .name("buadive-remote-stt".into())
         .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    let _ = result_tx.send((
-                        0,
-                        0,
-                        0,
-                        Vec::new(),
-                        Err(format!("failed to initialize remote STT runtime: {error:#}")),
-                    ));
-                    return;
-                }
-            };
             while let Ok((session, utterance, sample_offset, samples)) = job_rx.recv() {
+                // Do not start queued requests after mute, reload, or device switch.
+                if worker_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 let result = runtime
                     .block_on(crate::custom_stt::transcribe_pcm16k(&api_config, &samples))
                     .map_err(|error| format!("{error:#}"));
@@ -1193,9 +1210,17 @@ fn run_custom_continuous_listening(
                 {
                     break;
                 }
+                if worker_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
             }
         })
         .context("failed to start remote STT worker")?;
+    let worker = RemoteSttWorker {
+        sender: Some(job_tx),
+        shutdown,
+        handle: Some(worker),
+    };
 
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     let mut utterance_pcm: Vec<f32> = Vec::with_capacity(32_000);
@@ -1305,6 +1330,7 @@ fn run_custom_continuous_listening(
             }
 
             let samples = std::mem::take(&mut utterance_pcm);
+            let job_tx = worker.sender.as_ref().expect("worker sender is present until session exit");
             match job_tx.try_send((session, utterance, session_samples_16k, samples)) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full((_, _, _, _))) => {
@@ -1325,9 +1351,10 @@ fn run_custom_continuous_listening(
         }
     }
 
-    // Drop the sender so the worker drains queued jobs and then exits.
-    drop(job_tx);
-    // Drain any already completed results before leaving the listening session.
+    // Stop queued work, wait for the in-flight HTTP request (bounded by the configured
+    // timeout), and join the worker before returning or starting another session.
+    drop(worker);
+    // Process the final response, if one completed while shutdown was joining.
     while let Ok((result_session, result_utterance, sample_offset, samples, result)) =
         result_rx.try_recv()
     {
