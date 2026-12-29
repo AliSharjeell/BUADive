@@ -164,7 +164,20 @@ fn fit_dimensions(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32
     (out_w, out_h)
 }
 
-fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32, i32) {
+type CaptureBounds = (Option<isize>, i32, i32, i32, i32);
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_window(win: Option<buadive_uia::WindowInfo>) -> Result<CaptureBounds> {
+    let win = win.filter(|w| w.hwnd > 0 && w.rect.width() > 40 && w.rect.height() > 40)
+        .ok_or_else(|| anyhow!("No foreground window available for window-scoped capture"))?;
+    Ok((Some(win.hwnd), win.rect.left, win.rect.top, win.rect.width(), win.rect.height()))
+}
+
+fn resolve_scope_bounds(scope: ScreenshotScope) -> Result<CaptureBounds> {
+    #[cfg(target_os = "macos")]
+    if scope == ScreenshotScope::Window {
+        return resolve_macos_window(buadive_uia::foreground_window());
+    }
     // On Linux both foreground_hwnd() and window_rect() enumerate the entire
     // accessibility tree's top-level windows. Bind identity and bounds to one
     // live observation so a focus change cannot mix two different windows.
@@ -173,7 +186,7 @@ fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32
         let win = buadive_uia::foreground_window();
         let bounds = win.as_ref().map(|w| w.rect).filter(|r| !r.is_empty())
             .map(|r| (r.left, r.top, r.width(), r.height())).unwrap_or_else(primary_screen);
-        return (win.map(|w| w.hwnd), bounds.0, bounds.1, bounds.2, bounds.3);
+        return Ok((win.map(|w| w.hwnd), bounds.0, bounds.1, bounds.2, bounds.3));
     }
     let fg = foreground_hwnd();
     let (target, (left, top, width, height)) = match scope {
@@ -190,7 +203,7 @@ fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32
     // the foreground identity for explicit crops and entire displays.
     #[cfg(target_os = "linux")]
     let target = target.or(fg);
-    (target, left, top, width, height)
+    Ok((target, left, top, width, height))
 }
 
 #[derive(Debug, Clone)]
@@ -215,10 +228,10 @@ pub fn capture_raw_bgra_frame(
     #[cfg(target_os = "linux")]
     let (target_hwnd, left, top, width, height) = match scope {
         ScreenshotScope::Region { left, top, width, height } => (None, left, top, width, height),
-        _ => resolve_scope_bounds(scope),
+        _ => resolve_scope_bounds(scope)?,
     };
     #[cfg(not(target_os = "linux"))]
-    let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
+    let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope)?;
     if width <= 0 || height <= 0 {
         return Err(anyhow!("invalid capture dimensions {}x{}", width, height));
     }
@@ -263,7 +276,7 @@ pub fn capture_screenshot_with_som(
     annotate_rects: &[(i32, i32, i32, i32)],
     som_candidates: &[crate::som::SomCandidate],
 ) -> Result<(ScreenshotResult, Vec<crate::som::SomCandidate>)> {
-    let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
+    let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope)?;
 
     if width <= 0 || height <= 0 {
         return Err(anyhow!("invalid capture dimensions {}x{}", width, height));
@@ -394,7 +407,7 @@ pub fn capture_snippet_sized(
     let mut saved_path: Option<String> = None;
 
     if copy_to_clipboard || save_path.is_some() {
-        let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
+        let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope)?;
         let cap_w = max_dim.clamp(200, 1920);
         let cap_h = ((cap_w as u64 * 9) / 16).max(cap_w as u64 * 3 / 4).min(1080) as u32;
         let (hi_w, hi_h) = fit_dimensions(width as u32, height as u32, cap_w, cap_h.max(cap_w));
@@ -580,4 +593,25 @@ pub(crate) fn capture_without(
     oh: i32,
 ) -> Result<Vec<u8>> {
     capture_scaled_bgra(None, x, y, w, h, ow, oh)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_window_scope_tests {
+    use super::*;
+
+    #[test]
+    fn missing_window_never_falls_back_to_a_full_display() {
+        assert!(resolve_macos_window(None).is_err());
+        assert!(resolve_macos_window(Some(buadive_uia::WindowInfo::default())).is_err());
+    }
+
+    #[test]
+    fn window_scope_preserves_secondary_display_global_bounds() {
+        let win = buadive_uia::WindowInfo {
+            hwnd: 123,
+            rect: buadive_uia::Rect { left: -1000, top: 100, right: -500, bottom: 400 },
+            ..Default::default()
+        };
+        assert_eq!(resolve_macos_window(Some(win)).unwrap(), (Some(123), -1000, 100, 500, 300));
+    }
 }

@@ -115,17 +115,7 @@ fn filter_for(display: u32, bounds: Bounds, without: Option<&'static str>) -> Re
     if let Some((.., filter)) = filters.iter().find(|(id, b, w, _)| (*id, *b, *w) == (display, bounds, without)) {
         return Ok(filter.0.clone());
     }
-    let (tx, rx) = mpsc::channel();
-    let done = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
-        let content = unsafe { Retained::retain(content) };
-        let _ = tx.send(Sendable(content.ok_or_else(|| describe(error))));
-    });
-    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&done) };
-    let content = rx
-        .recv_timeout(CAPTURE_TIMEOUT)
-        .map_err(|_| anyhow!("macOS did not list the displays in time"))?
-        .0
-        .map_err(|e| anyhow!("Screen capture failed: {e}"))?;
+    let content = shareable_content()?;
     let shared = unsafe { content.displays() }
         .iter()
         .find(|d| unsafe { d.displayID() } == display)
@@ -150,6 +140,19 @@ fn filter_for(display: u32, bounds: Bounds, without: Option<&'static str>) -> Re
     Ok(filter)
 }
 
+fn shareable_content() -> Result<Retained<SCShareableContent>> {
+    let (tx, rx) = mpsc::channel();
+    let done = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+        let content = unsafe { Retained::retain(content) };
+        let _ = tx.send(Sendable(content.ok_or_else(|| describe(error))));
+    });
+    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&done) };
+    rx.recv_timeout(CAPTURE_TIMEOUT)
+        .map_err(|_| anyhow!("macOS did not list the capture targets in time"))?
+        .0
+        .map_err(|e| anyhow!("Screen capture failed: {e}"))
+}
+
 fn describe(error: *mut NSError) -> String {
     unsafe { error.as_ref() }
         .map_or_else(|| "unknown error".into(), |e| e.localizedDescription().to_string())
@@ -169,10 +172,28 @@ fn visible_part(region: Bounds, display: Bounds, out: (i32, i32)) -> Option<(Bou
     Some(((l - display.0, t - display.1, r - l, b - t), (x, y, w.max(1), h.max(1))))
 }
 
-/// Returns tightly packed top-down BGRA. Anything outside the display stays black.
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureTarget {
+    Display,
+    Window(u32),
+}
+
+fn capture_target(target_hwnd: Option<isize>) -> Result<CaptureTarget> {
+    match target_hwnd {
+        None => Ok(CaptureTarget::Display),
+        Some(id) => {
+            let id = u32::try_from(id).map_err(|_| anyhow!("Invalid macOS window ID"))?;
+            if id == 0 { bail!("Invalid macOS window ID"); }
+            Ok(CaptureTarget::Window(id))
+        }
+    }
+}
+
+/// Returns tightly packed top-down BGRA. An explicit window ID captures only
+/// that window. For display crops, anything outside the display stays black.
 // shortcut: a region across two displays shows only the larger part, composite both when that matters
 pub(crate) fn capture_scaled_bgra(
-    _target_hwnd: Option<isize>,
+    target_hwnd: Option<isize>,
     left: i32,
     top: i32,
     width: i32,
@@ -180,7 +201,47 @@ pub(crate) fn capture_scaled_bgra(
     out_w: i32,
     out_h: i32,
 ) -> Result<Vec<u8>> {
-    capture_without(None, (left, top, width, height), out_w, out_h)
+    match capture_target(target_hwnd)? {
+        CaptureTarget::Display => capture_without(None, (left, top, width, height), out_w, out_h),
+        CaptureTarget::Window(id) => capture_window_bgra(id, (left, top, width, height), out_w, out_h),
+    }
+}
+
+// A window filter is resolved by CGWindowID, not by display coordinates. Do not
+// use a display fallback when the requested window vanished: that could return
+// an unrelated window. Window captures omit shadows so the image matches the
+// window geometry used for subsequent coordinate mapping.
+fn capture_window_bgra(id: u32, bounds: Bounds, out_w: i32, out_h: i32) -> Result<Vec<u8>> {
+    if !can_record_screen() { bail!(RECORDING_HELP); }
+    let filter = window_filter_for(id, bounds)?;
+    let image = capture(&filter, None, out_w, out_h).inspect_err(|_| { *WINDOW_FILTER.lock() = None; })?;
+    image_to_bgra(&image, (0, 0, out_w, out_h), out_w, out_h)
+}
+
+// CV watches repeatedly sample the same window. Cache only the most recent
+// window and observed geometry, and invalidate on capture errors.
+static WINDOW_FILTER: Mutex<Option<(u32, Bounds, Sendable<Retained<SCContentFilter>>)>> = Mutex::new(None);
+
+fn window_filter_for(id: u32, bounds: Bounds) -> Result<Retained<SCContentFilter>> {
+    let mut cached = WINDOW_FILTER.lock();
+    if let Some((prev_id, prev_bounds, filter)) = cached.as_ref() {
+        if *prev_id == id && *prev_bounds == bounds { return Ok(filter.0.clone()); }
+    }
+    let content = shareable_content()?;
+    let window = unsafe { content.windows() }.iter()
+        .find(|window| unsafe { window.windowID() } == id)
+        .ok_or_else(|| anyhow!("The target window is no longer available for capture"))?;
+    let frame = unsafe { window.frame() };
+    let expected = [bounds.0 as f64, bounds.1 as f64, bounds.2 as f64, bounds.3 as f64];
+    let actual = [frame.origin.x, frame.origin.y, frame.size.width, frame.size.height];
+    if actual.iter().zip(expected).any(|(a, b)| (a - b).abs() > 2.0) {
+        bail!("The target window moved or resized before capture; inspect it again");
+    }
+    let filter = unsafe {
+        SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+    };
+    *cached = Some((id, bounds, Sendable(filter.clone())));
+    Ok(filter)
 }
 
 /// Like `capture_scaled_bgra`, leaving out this app's windows with the given title.
@@ -197,8 +258,11 @@ pub(crate) fn capture_without(
         .ok_or_else(|| anyhow!("Capture area is outside every display"))?;
 
     let filter = filter_for(display, bounds, title)?;
-    let image = capture(&filter, source, target.2, target.3).inspect_err(|_| FILTERS.lock().clear())?;
+    let image = capture(&filter, Some(source), target.2, target.3).inspect_err(|_| FILTERS.lock().clear())?;
+    image_to_bgra(&image, target, out_w, out_h)
+}
 
+fn image_to_bgra(image: &CGImage, target: Bounds, out_w: i32, out_h: i32) -> Result<Vec<u8>> {
     let mut pixels = vec![0u8; (out_w * out_h * 4) as usize];
     let space = unsafe { CGColorSpace::with_name(Some(objc2_core_graphics::kCGColorSpaceSRGB)) };
     const BGRA_PREMULTIPLIED: u32 = 2 | (2 << 12);
@@ -211,18 +275,23 @@ pub(crate) fn capture_without(
     .ok_or_else(|| anyhow!("macOS could not allocate the screenshot"))?;
     let at = CGPoint { x: target.0 as f64, y: (out_h - target.1 - target.3) as f64 };
     let size = CGSize { width: target.2 as f64, height: target.3 as f64 };
-    CGContext::draw_image(Some(&context), CGRect { origin: at, size }, Some(&image));
+    CGContext::draw_image(Some(&context), CGRect { origin: at, size }, Some(image));
     drop(context);
     Ok(pixels)
 }
 
-fn capture(filter: &SCContentFilter, source: Bounds, w: i32, h: i32) -> Result<CFRetained<CGImage>> {
+fn capture(filter: &SCContentFilter, source: Option<Bounds>, w: i32, h: i32) -> Result<CFRetained<CGImage>> {
     let config = unsafe { SCStreamConfiguration::new() };
     unsafe {
-        config.setSourceRect(CGRect {
-            origin: CGPoint { x: source.0 as f64, y: source.1 as f64 },
-            size: CGSize { width: source.2 as f64, height: source.3 as f64 },
-        });
+        if let Some(source) = source {
+            config.setSourceRect(CGRect {
+                origin: CGPoint { x: source.0 as f64, y: source.1 as f64 },
+                size: CGSize { width: source.2 as f64, height: source.3 as f64 },
+            });
+        } else {
+            config.setIgnoreShadowsSingleWindow(true);
+            config.setIgnoreGlobalClipSingleWindow(true);
+        }
         config.setWidth(w as usize);
         config.setHeight(h as usize);
         config.setScalesToFit(true);
@@ -245,6 +314,49 @@ fn capture(filter: &SCContentFilter, source: Bounds, w: i32, h: i32) -> Result<C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_window_id_selects_window_capture_not_display_crop() {
+        assert_eq!(capture_target(Some(123)).unwrap(), CaptureTarget::Window(123));
+        assert_eq!(capture_target(None).unwrap(), CaptureTarget::Display);
+    }
+
+    #[test]
+    fn invalid_explicit_window_id_is_not_a_display_fallback() {
+        assert!(capture_target(Some(0)).is_err());
+        assert!(capture_target(Some(-1)).is_err());
+    }
+
+    // Run only with the two synthetic, fully overlapping windows constructed by
+    // scripts/macos-window-capture-fixture.swift. Never capture an arbitrary app.
+    #[test]
+    #[ignore = "requires the synthetic macOS fixture and Screen Recording permission"]
+    fn captures_target_window_even_when_fully_occluded() {
+        let id = |name| std::env::var(name).unwrap().parse::<isize>().unwrap();
+        let target = id("BUADIVE_FIXTURE_TARGET");
+        let overlay = id("BUADIVE_FIXTURE_OVERLAY");
+        let t = buadive_uia::window_info(target).expect("fixture target");
+        let o = buadive_uia::window_info(overlay).expect("fixture overlay");
+        assert_eq!(t.title, "BUADive Capture Fixture Target");
+        assert_eq!(o.title, "BUADive Capture Fixture Overlay");
+        assert_eq!(t.rect, o.rect);
+        let (left, top, width, height) = window_rect(target).unwrap();
+        let (w, h) = (96, 64);
+        let centre = |pixels: &[u8]| {
+            let at = ((h / 2 * w + w / 2) * 4) as usize;
+            (pixels[at], pixels[at + 1], pixels[at + 2]) // BGRA
+        };
+        let display = capture_scaled_bgra(None, left, top, width, height, w, h).unwrap();
+        let (b, g, r) = centre(&display);
+        assert!(b > 170 && g < 90 && r < 90, "fixture must cover target with blue");
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            let window = capture_scaled_bgra(Some(target), left, top, width, height, w, h).unwrap();
+            let (b, g, r) = centre(&window);
+            assert!(r > 170 && g < 90 && b < 90, "target capture must contain red, not blue overlay");
+            eprintln!("fixture window ({left},{top},{width},{height}) captured in {} ms", started.elapsed().as_millis());
+        }
+    }
 
     #[test]
     fn crops_a_window_hanging_off_a_display_to_the_left() {
