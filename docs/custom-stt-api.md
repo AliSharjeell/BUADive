@@ -49,3 +49,9 @@ The endpoint must return a JSON object containing a string `text` field, matchin
 - The configured timeout is clamped to 1–600 seconds.
 - Remote transcription requires network access and may incur provider charges. Audio is transmitted to the endpoint you configure.
 - Local STT remains the default and is unchanged for existing installations.
+
+## Capture behavior and limits
+
+Microphone capture and local VAD continue on the capture thread while remote transcription runs on a dedicated worker. Completed utterances are sent through a bounded queue (two waiting jobs); if the provider is too slow and the queue is full, the newest utterance is dropped and the Voice status reports the condition instead of allowing audio memory to grow without bound.
+
+This endpoint integration is **batch transcription**, not live token/audio streaming. A transcript becomes available after VAD closes the utterance and the provider responds. Providers that expose a separate streaming speech API will need a dedicated streaming adapter; an OpenAI-compatible multipart endpoint alone does not imply streaming support.
