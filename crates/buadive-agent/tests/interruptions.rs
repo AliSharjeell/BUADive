@@ -207,7 +207,9 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
                 eprintln!("[interrupt-test] {scenario:?}: waiting for Tool: wait trace event");
                 while let Ok((_, e)) = trace.recv().await {
                     if e.title == "Tool: wait" {
-                        eprintln!("[interrupt-test] {scenario:?}: saw Tool: wait; sending interruption");
+                        eprintln!(
+                            "[interrupt-test] {scenario:?}: saw Tool: wait; sending interruption"
+                        );
                         hub.send(event(2, "Check the second item"));
                         break;
                     }
