@@ -431,6 +431,8 @@ fn run_with_config(
                     corrector,
                     &speaker_verifier,
                     speech_guard,
+                    #[cfg(target_os = "linux")]
+                    user_activated,
                 )
             } else if let Some(stt) = engine.as_mut() {
                 let result = run_continuous_listening(
@@ -1172,6 +1174,7 @@ fn run_custom_continuous_listening(
     corrector: &ContextSpeechCorrector,
     speaker_verifier: &SpeakerVerifier,
     speech_guard: &SpeechFeedbackGuard,
+    #[cfg(target_os = "linux")] user_activated: &mut bool,
 ) -> Result<ListenExit> {
     let device = select_input_device(selected_device.as_deref())?;
     let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
@@ -1180,8 +1183,8 @@ fn run_custom_continuous_listening(
 
     // Keep microphone capture/VAD independent from network latency. A small bounded
     // queue prevents an unavailable provider from growing memory without limit.
-    type SttJob = (u64, u64, u64, Vec<f32>);
-    type SttResult = (u64, u64, u64, Vec<f32>, Result<String, String>);
+    type SttJob = (u64, u64, u64, bool, Vec<f32>);
+    type SttResult = (u64, u64, u64, bool, Vec<f32>, Result<String, String>);
     let (job_tx, job_rx) = mpsc::sync_channel::<SttJob>(2);
     let (result_tx, result_rx) = mpsc::channel::<SttResult>();
     let api_config = api.clone();
@@ -1195,7 +1198,7 @@ fn run_custom_continuous_listening(
     let worker = std::thread::Builder::new()
         .name("buadive-remote-stt".into())
         .spawn(move || {
-            while let Ok((session, utterance, sample_offset, samples)) = job_rx.recv() {
+            while let Ok((session, utterance, sample_offset, active_at_onset, samples)) = job_rx.recv() {
                 // Cancel an in-flight HTTP future immediately when the capture session exits.
                 let result = runtime.block_on(async {
                     tokio::select! {
@@ -1209,7 +1212,7 @@ fn run_custom_continuous_listening(
                     break;
                 };
                 if result_tx
-                    .send((session, utterance, sample_offset, samples, result))
+                    .send((session, utterance, sample_offset, active_at_onset, samples, result))
                     .is_err()
                 {
                     break;
@@ -1234,6 +1237,8 @@ fn run_custom_continuous_listening(
     let session = crate::steerer::next_session();
     let mut utterance = session;
     let mut session_samples_16k = 0u64;
+    #[cfg(target_os = "linux")]
+    let mut active_at_onset = false;
 
     while listening_flag.load(Ordering::SeqCst) {
         while let Ok(command) = cmd_rx.try_recv() {
@@ -1251,7 +1256,10 @@ fn run_custom_continuous_listening(
                     *selected_device = next;
                     return Ok(ListenExit::SwitchDevice);
                 }
-                VoiceCmd::StartListening => {}
+                VoiceCmd::StartListening => {
+                    #[cfg(target_os = "linux")]
+                    { *user_activated = true; }
+                }
             }
         }
         if !listening_flag.load(Ordering::SeqCst) {
@@ -1259,7 +1267,7 @@ fn run_custom_continuous_listening(
         }
 
         // Consume completed network requests without ever waiting for one.
-        while let Ok((result_session, result_utterance, sample_offset, samples, result)) =
+        while let Ok((result_session, result_utterance, sample_offset, active_at_onset, samples, result)) =
             result_rx.try_recv()
         {
             handle_custom_transcript(
@@ -1268,6 +1276,7 @@ fn run_custom_continuous_listening(
                 result_session,
                 result_utterance,
                 sample_offset,
+                active_at_onset,
                 hub,
                 ui,
                 confirm_intercept,
@@ -1307,6 +1316,8 @@ fn run_custom_continuous_listening(
             if !active && voiced {
                 speech_guard.cancel_on_barge_in();
                 active = true;
+                #[cfg(target_os = "linux")]
+                { active_at_onset = hub.task_active(); }
                 utterance = crate::steerer::next_session();
                 utterance_pcm.clear();
                 speech_frames = 0;
@@ -1332,14 +1343,19 @@ fn run_custom_continuous_listening(
 
             let samples = std::mem::take(&mut utterance_pcm);
             let job_tx = worker.sender.as_ref().expect("worker sender is present until session exit");
-            match job_tx.try_send((session, utterance, session_samples_16k, samples)) {
+            match job_tx.try_send((session, utterance, session_samples_16k, {
+                #[cfg(target_os = "linux")]
+                { active_at_onset }
+                #[cfg(not(target_os = "linux"))]
+                { false }
+            }, samples)) {
                 Ok(()) => {}
-                Err(mpsc::TrySendError::Full((_, _, _, _))) => {
+                Err(mpsc::TrySendError::Full((_, _, _, _, _))) => {
                     ui.write().last_error = Some(
                         "Remote STT queue is full; this utterance was dropped.".into(),
                     );
                 }
-                Err(mpsc::TrySendError::Disconnected((_, _, _, _))) => {
+                Err(mpsc::TrySendError::Disconnected((_, _, _, _, _))) => {
                     ui.write().last_error =
                         Some("Remote STT worker stopped unexpectedly.".into());
                 }
@@ -1352,11 +1368,10 @@ fn run_custom_continuous_listening(
         }
     }
 
-    // Stop queued work, wait for the in-flight HTTP request (bounded by the configured
-    // timeout), and join the worker before returning or starting another session.
+    // Stop queued/in-flight work and join the worker before returning or starting another session.
     drop(worker);
     // Process the final response, if one completed while shutdown was joining.
-    while let Ok((result_session, result_utterance, sample_offset, samples, result)) =
+    while let Ok((result_session, result_utterance, sample_offset, active_at_onset, samples, result)) =
         result_rx.try_recv()
     {
         handle_custom_transcript(
@@ -1365,6 +1380,7 @@ fn run_custom_continuous_listening(
             result_session,
             result_utterance,
             sample_offset,
+            active_at_onset,
             hub,
             ui,
             confirm_intercept,
@@ -1385,6 +1401,7 @@ fn handle_custom_transcript(
     session: u64,
     utterance: u64,
     session_samples_16k: u64,
+    active_at_onset: bool,
     hub: &SteeringHub,
     ui: &Arc<RwLock<VoiceUiState>>,
     confirm_intercept: &Arc<AtomicBool>,
@@ -1417,6 +1434,10 @@ fn handle_custom_transcript(
     }
 
     let is_stop = is_cancel_command(&raw);
+    #[cfg(target_os = "linux")]
+    let in_audience = crate::audience::accept_final(&raw, active_at_onset || hub.task_active());
+    #[cfg(not(target_os = "linux"))]
+    let in_audience = true;
     let speaker = speaker_verifier.verify(&utterance_pcm, is_stop);
     let echo = speech_guard.is_likely_self_echo(&raw, is_stop);
     let corrected = if cfg.contextual_correction {
@@ -1437,7 +1458,7 @@ fn handle_custom_transcript(
     }
     if is_stop {
         hub.request_cancel();
-    } else if !echo && speaker.should_accept_for_capture() {
+    } else if in_audience && !echo && speaker.should_accept_for_capture() {
         if let Some(commands) = buadive_core::app_command::parse(&raw) {
             hub.send_app_commands(&commands);
         } else if let Some(finalized) = {
