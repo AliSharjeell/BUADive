@@ -30,7 +30,7 @@ fn event(n: u64, goal: &str) -> SteerEvent {
         .in_utterance(n)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Scenario {
     Nested,
     #[cfg(target_os = "linux")]
@@ -87,7 +87,9 @@ async fn resume_discard_and_stop_during_interruptions() {
         Scenario::Quota,
         Scenario::Malformed,
     ] {
+        eprintln!("[interrupt-test] starting {scenario:?}");
         exercise_interrupt(hwnd, scenario).await;
+        eprintln!("[interrupt-test] completed {scenario:?}");
     }
 }
 
@@ -118,8 +120,11 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
             Scenario::Stop | Scenario::Malformed => 2,
             Scenario::Quota => 1,
         };
+        eprintln!("[interrupt-test] {scenario:?}: server expects {requests} provider requests");
         for n in 0..requests {
+            eprintln!("[interrupt-test] {scenario:?}: waiting for provider request {n}");
             let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            eprintln!("[interrupt-test] {scenario:?}: accepted provider request {n}");
             let mut length = 0;
             loop {
                 let mut line = String::new();
@@ -199,14 +204,17 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
                 .await
                 .unwrap();
             if n == 0 && !matches!(scenario, Scenario::Quota | Scenario::Malformed) {
+                eprintln!("[interrupt-test] {scenario:?}: waiting for Tool: wait trace event");
                 while let Ok((_, e)) = trace.recv().await {
                     if e.title == "Tool: wait" {
+                        eprintln!("[interrupt-test] {scenario:?}: saw Tool: wait; sending interruption");
                         hub.send(event(2, "Check the second item"));
                         break;
                     }
                 }
             }
         }
+        eprintln!("[interrupt-test] {scenario:?}: server finished");
     };
     let run = harness.run_with_events(
         event(1, "Check the first item"),
@@ -217,7 +225,7 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
     );
     let (result, _) = timeout(Duration::from_secs(60), async { tokio::join!(run, server) })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("interruption scenario {scenario:?} timed out"));
     let result = result.unwrap();
     let run = harness.traces.latest_run().unwrap();
     if matches!(scenario, Scenario::Quota | Scenario::Malformed) {
