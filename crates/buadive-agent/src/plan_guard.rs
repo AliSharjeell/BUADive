@@ -341,7 +341,7 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
         if !matches!(node.role.as_str(), "tab" | "link" | "menu") {
             return false;
         }
-        let low = node.name.trim().to_ascii_lowercase();
+        let low = buadive_core::romanian::fold(node.name.trim());
         const HELD_ACCOUNT_OR_COMMIT: &[&str] = &[
             "sign out",
             "log out",
@@ -359,6 +359,20 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
             "pay",
             "checkout",
             "disconnect",
+            // Romanian, without diacritics
+            "deconect",
+            "iesi din cont",
+            "schimba contul",
+            "conecteaza",
+            "trimite",
+            "sterge",
+            "elimina",
+            "publica",
+            "posteaza",
+            "confirma",
+            "cumpara",
+            "plateste",
+            "finalizeaza",
         ];
         if HELD_ACCOUNT_OR_COMMIT.iter().any(|kw| low.contains(kw)) || is_consequential_label(&node.name) {
             return false;
@@ -493,6 +507,37 @@ pub fn guess_first_press(task: &str, snap: &UiSnapshot) -> Option<FirstPressPref
     })
 }
 
+/// True when the user asked ONLY to highlight/annotate/point out an element without clicking/opening it.
+pub fn goal_is_highlight_only(goal: &str) -> bool {
+    let low = goal.trim().to_ascii_lowercase().replace('’', "'");
+    let wants_highlight = [
+        "highlight",
+        "annotate",
+        "point out",
+        "point to",
+        "show me where",
+        "circle the",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+    if !wants_highlight {
+        return false;
+    }
+    ![
+        "click ",
+        "press ",
+        "open ",
+        "go to ",
+        "search ",
+        "type ",
+        "select ",
+        "star it",
+        "unstar",
+    ]
+    .iter()
+    .any(|v| low.contains(v))
+}
+
 /// Blocks accidental `click` tool calls when the user asked ONLY to highlight/show/point out
 /// an element, explicitly said `"not click"` / `"don't click"`, or asked to highlight a social
 /// counter (e.g. GitHub `"highlight how many stars it has"`) and the model tries to click the
@@ -506,22 +551,125 @@ pub fn blocks_click_for_highlight_goal(
         return None;
     }
     let low = goal.trim().to_ascii_lowercase().replace('’', "'");
-    let forbids_click = [
-        "not click",
-        "don't click",
-        "do not click",
-        "without clicking",
-        "never click",
-        "no click",
+    let has_nav_or_other_action = [
+        "open ",
+        "go to ",
+        "navigate ",
+        "switch ",
+        "search ",
+        "scroll ",
+        "sort ",
+        "filter ",
+        "type ",
+        "write ",
+        "select ",
     ]
     .iter()
-    .any(|p| low.contains(p));
-    if forbids_click {
-        return Some(
-            "[BLOCKED CLICK]: The user explicitly asked NOT to click. Use `annotate_screen` to highlight the target without clicking it!".into(),
-        );
+    .any(|v| low.contains(v));
+
+    let matched_node = {
+        let id = step.args.get("id").and_then(|v| v.as_str());
+        let name = step.args.get("name").and_then(|v| v.as_str());
+        snap.and_then(|s| s.find_node(id, name))
+    };
+    let target_name = step
+        .args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| matched_node.map(|n| n.name.clone()))
+        .unwrap_or_default();
+    let tlow = target_name.trim().to_ascii_lowercase();
+
+    let is_social_toggle = [
+        "unstar",
+        "star ",
+        "starred",
+        "unsubscribe",
+        "subscribe",
+        "unfollow",
+        "follow ",
+        "unlike",
+        "like ",
+    ]
+    .iter()
+    .any(|kw| tlow == kw.trim() || tlow.starts_with(kw) || tlow.contains(&format!(" {kw}")));
+
+    const FORBID_PHRASES: &[&str] = &[
+        "without clicking",
+        "do not click",
+        "don't click",
+        "not click",
+        "never click",
+        "no click",
+    ];
+    if let Some(phrase) = FORBID_PHRASES.iter().find(|p| low.contains(**p)) {
+        if !has_nav_or_other_action {
+            return Some(
+                "[BLOCKED CLICK]: The user explicitly asked NOT to click. Use `annotate_screen` to highlight the target without clicking it!".into(),
+            );
+        }
+        // Compound goal like "open the BUADive repository and highlight how many stars it has
+        // without clicking the Star button" or "sort by Popular and highlight the top video
+        // without clicking it": allow navigation/filter clicks, block ONLY the forbidden target!
+        let tail = low
+            .split_once(phrase)
+            .map(|(_, r)| r)
+            .unwrap_or("")
+            .split(['.', ',', ';', '\n'])
+            .next()
+            .unwrap_or("");
+        let forbidden_words: Vec<&str> = tail
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| {
+                w.len() >= 2
+                    && !matches!(
+                        *w,
+                        "the" | "a" | "an" | "on" | "it" | "them" | "that" | "this"
+                            | "button" | "btn" | "icon" | "element" | "item" | "control"
+                            | "actually" | "anything" | "into" | "onto"
+                    )
+            })
+            .collect();
+
+        if is_social_toggle {
+            return Some(format!(
+                "[BLOCKED CLICK]: The user asked NOT to click \"{}\". Use `annotate_screen` to highlight it without clicking!",
+                target_name
+            ));
+        }
+        if !forbidden_words.is_empty() {
+            let hits_forbidden = forbidden_words.iter().any(|w| tlow.contains(w));
+            if hits_forbidden {
+                return Some(format!(
+                    "[BLOCKED CLICK]: The user explicitly asked NOT to click \"{}\". Use `annotate_screen` instead!",
+                    target_name
+                ));
+            }
+        } else {
+            // Pronoun-scoped prohibition ("highlight the top video without clicking it"):
+            // block clicking a video watch link when highlighting a video, while allowing
+            // navigation/filter buttons like "Popular" or "Videos".
+            let is_video_watch_link = matched_node.is_some_and(|n| {
+                n.role == "link"
+                    && n.value
+                        .as_deref()
+                        .is_some_and(|v| v.contains("/watch?") || v.contains("/shorts/"))
+            });
+            if is_video_watch_link && low.contains("video") {
+                return Some(format!(
+                    "[BLOCKED CLICK]: The user asked to highlight the video WITHOUT clicking it! Call `annotate_screen` on \"{}\" instead.",
+                    target_name
+                ));
+            }
+        }
     }
 
+    if goal_is_highlight_only(goal) {
+        return Some(
+            "[BLOCKED CLICK ON HIGHLIGHT GOAL]: The user asked ONLY to highlight/show this item — NEVER click it! Call `annotate_screen` (or `screenshot(resolution=\"480p\")` first if the count/text isn't in UIA) instead.".into(),
+        );
+    }
     let wants_highlight = [
         "highlight",
         "annotate",
@@ -536,52 +684,9 @@ pub fn blocks_click_for_highlight_goal(
         return None;
     }
 
-    let has_explicit_action_verb = [
-        "click ",
-        "press ",
-        "open ",
-        "go to ",
-        "search ",
-        "type ",
-        "select ",
-        "star it",
-        "unstar",
-    ]
-    .iter()
-    .any(|v| low.contains(v));
-    if !has_explicit_action_verb {
-        return Some(
-            "[BLOCKED CLICK ON HIGHLIGHT GOAL]: The user asked ONLY to highlight/show this item — NEVER click it! Call `annotate_screen` (or `screenshot(resolution=\"480p\")` first if the count/text isn't in UIA) instead.".into(),
-        );
-    }
-
     // Even in a compound goal like "open my recent repo and highlight how many stars it has",
     // NEVER click a state-mutating Star/Unstar/Subscribe/Follow/Like toggle button unless
     // the user explicitly asked to click/toggle that social button!
-    let target_name = step
-        .args
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| {
-            let id = step.args.get("id").and_then(|v| v.as_str());
-            snap.and_then(|s| s.find_node(id, None)).map(|n| n.name.clone())
-        })
-        .unwrap_or_default();
-    let tlow = target_name.trim().to_ascii_lowercase();
-    let is_social_toggle = [
-        "unstar",
-        "star ",
-        "starred",
-        "unsubscribe",
-        "subscribe",
-        "unfollow",
-        "follow ",
-        "unlike",
-        "like ",
-    ]
-    .iter()
-    .any(|kw| tlow == kw.trim() || tlow.starts_with(kw) || tlow.contains(&format!(" {kw}")));
     let asks_to_toggle_social = [
         "click the star",
         "click star",
@@ -784,6 +889,36 @@ mod tests {
         let compound = "go to my repos and click on my recent repo and highlight how many stars it has";
         assert!(blocks_click_for_highlight_goal(compound, &click_repo, Some(&snap)).is_none());
         assert!(blocks_click_for_highlight_goal(compound, &click_unstar, Some(&snap)).is_some());
+        // Compound goal with "without clicking the Star button" allows clicking the repo link
+        // while STILL blocking clicks on Star / Unstar!
+        let compound_forbid = "Open my GitHub profile, open the BUADive repository, and highlight how many stars it has without clicking the Star button.";
+        assert!(blocks_click_for_highlight_goal(compound_forbid, &click_repo, Some(&snap)).is_none());
+        assert!(blocks_click_for_highlight_goal(compound_forbid, &click_unstar, Some(&snap)).is_some());
+        assert!(blocks_click_for_highlight_goal(compound_forbid, &click_unstar_id, Some(&snap)).is_some());
+
+        // Compound goal "sort by Popular and highlight the top video without clicking it":
+        // allows clicking "Popular" filter while blocking clicking a YouTube watch link!
+        let mut yt_snap = mk_snap(
+            vec![
+                btn("e10", "Popular", None),
+                UiNode {
+                    id: "e11".into(),
+                    role: "link".into(),
+                    name: "$456,000 Squid Game In Real Life!".into(),
+                    value: Some("https://www.youtube.com/watch?v=0e3GPea1Tyg".into()),
+                    is_enabled: true,
+                    ..Default::default()
+                },
+            ],
+            "MrBeast - YouTube",
+        );
+        yt_snap.window.process_name = "Dia.exe".into();
+        let yt_goal = "Open YouTube, sort by Popular, and highlight the top video without clicking it.";
+        let click_popular = PlannedStep { tool: "click".into(), args: json!({"id": "e10"}) };
+        let click_video = PlannedStep { tool: "click".into(), args: json!({"id": "e11"}) };
+        assert!(blocks_click_for_highlight_goal(yt_goal, &click_popular, Some(&yt_snap)).is_none());
+        assert!(blocks_click_for_highlight_goal(yt_goal, &click_video, Some(&yt_snap)).is_some());
+
         // Explicit request to click the star button is allowed
         assert!(blocks_click_for_highlight_goal("Can you please click the star button?", &click_unstar_id, Some(&snap)).is_none());
     }

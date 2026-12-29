@@ -519,7 +519,10 @@ impl NodeFilter {
             || matches!(node.role.as_str(), "edit" | "combo" | "doc")
             || (node.role == "btn" && is_primary_action_name(&node.name));
         let is_high_priority = is_compose_or_primary
-            || matches!(node.role.as_str(), "btn" | "link" | "chk" | "rad" | "slider");
+            || matches!(
+                node.role.as_str(),
+                "btn" | "link" | "tab" | "menu" | "chk" | "rad" | "slider"
+            );
 
         // Reserve the final slots for focused/compose/download/primary controls so browser
         // chrome NEVER crowds out downloadable document links, Download buttons, or composers!
@@ -846,6 +849,40 @@ mod tests {
         )));
         assert!(is_document_or_download_node(&make_node("btn", "Download", None)));
         assert!(!is_document_or_download_node(&make_node("btn", "Snooze thread", None)));
+    }
+
+    #[test]
+    fn node_filter_preserves_tabs_and_menus_past_general_cap() {
+        let mut filter = NodeFilter::new(90);
+        let mut nodes: Vec<UiNode> = (0..58)
+            .map(|i| UiNode {
+                id: format!("e{}", i + 1),
+                role: "text".into(),
+                name: format!("Label {i}"),
+                is_enabled: true,
+                rect: Rect { left: 10, top: (i as i32) * 20, right: 120, bottom: (i as i32) * 20 + 18 },
+                ..Default::default()
+            })
+            .collect();
+        let popular_tab = UiNode {
+            id: "e59".into(),
+            role: "tab".into(),
+            name: "Popular".into(),
+            is_enabled: true,
+            rect: Rect { left: 200, top: 200, right: 280, bottom: 230 },
+            ..Default::default()
+        };
+        assert!(filter.admit(&popular_tab, &nodes), "tab 'Popular' must survive past general_cap!");
+        nodes.push(popular_tab);
+        let menu_item = UiNode {
+            id: "e60".into(),
+            role: "menu".into(),
+            name: "Sort".into(),
+            is_enabled: true,
+            rect: Rect { left: 300, top: 200, right: 360, bottom: 230 },
+            ..Default::default()
+        };
+        assert!(filter.admit(&menu_item, &nodes), "menu item must survive past general_cap!");
     }
 }
 

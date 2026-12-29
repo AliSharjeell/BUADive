@@ -407,6 +407,36 @@ pub fn mouse_drag_drop_tracked(
     Ok(())
 }
 
+/// Multi-item drag-and-drop without clipboard: Cmd+clicks items 2..N, then drags the selection.
+pub fn mouse_multi_drag_drop_tracked(
+    src_hwnd: isize,
+    points: &[(i32, i32)],
+    dst_hwnd: Option<isize>,
+    tx: i32,
+    ty: i32,
+    cursor: Option<&crate::CursorAnimator>,
+) -> Result<()> {
+    let Some(&(first_x, first_y)) = points.first() else {
+        anyhow::bail!("drag_drop requires at least one source item");
+    };
+    if points.len() == 1 {
+        return mouse_drag_drop_tracked(src_hwnd, first_x, first_y, dst_hwnd, tx, ty, cursor);
+    }
+    check_target(src_hwnd, first_x, first_y)?;
+    focus_if_given(src_hwnd);
+    mouse_click(src_hwnd, first_x, first_y, false, false)?;
+    pause(40);
+    for &(px, py) in &points[1..] {
+        check_target(src_hwnd, px, py)?;
+        let held = Held::press(MouseButton::Left, px, py, vec![Key::Command])?;
+        pause(20);
+        drop(held);
+        pause(35);
+    }
+    let &(drag_x, drag_y) = points.last().unwrap();
+    mouse_drag_drop_tracked(src_hwnd, drag_x, drag_y, dst_hwnd, tx, ty, cursor)
+}
+
 pub fn draw_paced(
     window: isize,
     strokes: &[Vec<(i32, i32)>],

@@ -45,6 +45,7 @@ The installer adds a per-user desktop entry and icon. A packaged binary can also
 | Session | Capture and input | Navigation |
 | --- | --- | --- |
 | Hyprland | Install grim and gtk-layer-shell. Uses Wayland virtual pointer and keyboard protocols. | hyprctl provides window geometry, focus, tiling, move, resize, workspace and monitor dispatch. Minimize parks the window on `special:buadive`. Restore brings it to the active workspace. |
+| Niri | grim, gtk-layer-shell and virtual input protocols | niri msg provides window focus, close, column/window move, swap, resize, floating, workspace and monitor dispatch |
 | Sway | grim, gtk-layer-shell and virtual input protocols | swaymsg for workspace, tile, floating and resize actions |
 | Plasma Wayland | KDE portal, PipeWire, GStreamer and gtk-layer-shell | KWin global actions for available workspace and window operations. Alt+F1 opens the launcher where configured. |
 | GNOME Wayland | GNOME portal, PipeWire, GStreamer and XWayland for overlays | Shell shortcuts including Super+A, workspace bindings and directional snapping. A tray host needs an extension on some desktops. |

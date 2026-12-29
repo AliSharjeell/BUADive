@@ -139,7 +139,19 @@ impl AppCatalog {
 
     pub fn open_url(url: &str) -> Result<String> {
         let trimmed = url.trim();
-        let normalized = if trimmed.contains("://") || trimmed.starts_with("mailto:") || trimmed.starts_with("ms-") {
+        let normalized = if trimmed.contains("://") || trimmed.contains(':') && !trimmed.starts_with('/') {
+            let low = trimmed.to_ascii_lowercase();
+            // Strict scheme allowlist (#62): block file://, javascript:, ms-msdt:, search-ms:, cmd:, etc.
+            let allowed = low.starts_with("https://")
+                || low.starts_with("http://")
+                || low.starts_with("mailto:")
+                || low.starts_with("ms-settings:");
+            if !allowed {
+                return Err(anyhow!(
+                    "Blocked unsafe URL scheme in '{}' (only http/https/mailto/ms-settings allowed)",
+                    trimmed
+                ));
+            }
             trimmed.to_string()
         } else {
             format!("https://{}", trimmed)
@@ -352,5 +364,9 @@ mod tests {
         assert!(is_self_app_name("BUA Dive"));
         assert!(is_self_app_name("buadive.exe"));
         assert!(cat.launch_app("BUA Dive", None).is_err());
+        // Unsafe URI schemes MUST be rejected by open_url (#62)
+        for bad in ["file:///C:/Windows/win.ini", "javascript:alert(1)", "ms-msdt:/id", "search-ms:query=pass"] {
+            assert!(AppCatalog::open_url(bad).is_err(), "expected open_url to reject {bad}");
+        }
     }
 }

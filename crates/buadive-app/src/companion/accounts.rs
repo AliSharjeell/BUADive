@@ -147,7 +147,7 @@ pub(super) fn controls(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: 
     if p.kind.is_byok() || p.signed_in != Some(true) || s.connecting.as_ref() == Some(&kind) {
         actions = actions.child(provider_button(s, p, k, prefix));
     }
-    if p.installed && !kind.is_byok() && p.signed_in != Some(false) && s.connecting.is_none() {
+    if p.installed && p.outdated.is_none() && !kind.is_byok() && p.signed_in != Some(false) && s.connecting.is_none() {
         if confirm {
             actions = actions.child(
                 Button::new("Cancel")

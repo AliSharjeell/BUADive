@@ -13,7 +13,7 @@ use buadive_cursor::{
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
-use buadive_cursor::input::{mouse_drag_drop_tracked, draw_paced};
+use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
 use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
 use serde_json::Value;
@@ -338,7 +338,8 @@ impl ToolExecutor {
         // or if GPU readback is slow (>85ms, e.g. 4K OpenGL Blender).
         let native_workspace_check = cfg!(target_os = "linux") && tool == "window_control"
             && args.get("action").and_then(Value::as_str) == Some("workspace")
-            && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty());
+            && (std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty())
+                || std::env::var_os("NIRI_SOCKET").is_some_and(|s| !s.is_empty()));
         let cv_baseline = if observe_after && !native_workspace_check && !frame_follows_keys
             && !has_dom_watch_args
             && matches!(
@@ -518,9 +519,7 @@ impl ToolExecutor {
                     // 2. Check open non-self desktop windows (e.g. Paint, Blender, File Explorer, T3 Code)
                     let wins = self.uia.list_windows().await.unwrap_or_default();
                     let matched_win = wins.iter().find(|w| {
-                        !buadive_uia::is_self_window(w)
-                            && (w.title.to_ascii_lowercase().contains(&target_low)
-                                || w.process_name.to_ascii_lowercase().contains(&target_low))
+                        !buadive_uia::is_self_window(w) && window_matches_query(w, &target_low)
                     });
                     if let Some(win) = matched_win {
                         manage_window_hwnd(win.hwnd, WindowAction::Focus)?;
@@ -760,7 +759,12 @@ impl ToolExecutor {
                 summary = format!("Desktop {}", args["action"].as_str().unwrap_or_default());
                 need_dom_refresh = true;
                 if native_workspace_check {
-                    output = format!("Hyprland confirmed workspace {} is active.", args["workspace"]);
+                    let compositor = if std::env::var_os("NIRI_SOCKET").is_some_and(|s| !s.is_empty()) {
+                        "Niri"
+                    } else {
+                        "Hyprland"
+                    };
+                    output = format!("{compositor} confirmed workspace {} is active.", args["workspace"]);
                     settle_ms = 0;
                 } else {
                     output = format!("{summary} requested. Verify the new desktop state.");
@@ -806,9 +810,7 @@ impl ToolExecutor {
                     best_browser_window(wins)
                 } else {
                     wins.into_iter().find(|w| {
-                        !buadive_uia::is_self_window(w)
-                            && (w.title.to_ascii_lowercase().contains(&title_q)
-                                || w.process_name.to_ascii_lowercase().contains(&title_q))
+                        !buadive_uia::is_self_window(w) && window_matches_query(w, &title_q)
                     })
                 };
 
@@ -827,6 +829,41 @@ impl ToolExecutor {
                         "close" => WindowAction::Close,
                         _ => WindowAction::Focus,
                     };
+                    // Guard against accidentally closing an entire multi-tab browser window on an
+                    // ambiguous ASR typo (e.g. "close main" misheard from "close paint" matching
+                    // Dia's "Main: ..." title!). Require an explicit browser name when >1 tab is open.
+                    if matches!(action, WindowAction::Close)
+                        && buadive_uia::is_browser_process(&target.process_name)
+                        && !title_q.is_empty()
+                    {
+                        let proc_stem = target
+                            .process_name
+                            .trim_end_matches(".exe")
+                            .to_ascii_lowercase();
+                        let explicit_browser = is_generic_browser
+                            || [
+                                "dia", "chrome", "edge", "firefox", "brave", "opera", "vivaldi",
+                                "arc", "browser", "window",
+                            ]
+                            .iter()
+                            .any(|b| title_q.contains(b))
+                            || (!proc_stem.is_empty() && title_q.contains(&proc_stem));
+                        if !explicit_browser {
+                            let tab_count = self
+                                .uia
+                                .list_browser_tabs(target.hwnd)
+                                .await
+                                .map(|t| t.len())
+                                .unwrap_or(0);
+                            if tab_count > 1 {
+                                return Err(anyhow!(
+                                    "Blocked closing multi-tab browser '{}' ({tab_count} open tabs) on ambiguous query '{}'. Name the browser explicitly or close a specific tab/app instead.",
+                                    target.title,
+                                    title_q
+                                ));
+                            }
+                        }
+                    }
                     cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
                         action_label(tool), false)?;
                     manage_window_hwnd(target.hwnd, action)?;
@@ -946,9 +983,42 @@ impl ToolExecutor {
                                 live_center = center;
                             }
                             buadive_uia::TargetVerification::StaleTarget { reason } => {
-                                return Err(anyhow!(
-                                    "stale_target: {reason}; refresh controls before clicking"
-                                ));
+                                // Chromium/Dia popup menus (e.g. YouTube "Switch account") often
+                                // rebuild transient UIA element handles on minor ticks while the
+                                // exact control is still visible in the same window. Attempt one
+                                // fast live exact-(role,name) re-resolution before failing!
+                                let mut rescued = None;
+                                if !linux_independent && !node.name.trim().is_empty() {
+                                    if let Ok(fresh) = self.uia.snapshot_foreground(80).await {
+                                        let same_win = last_snap.map_or(true, |s| {
+                                            s.window.hwnd == fresh.window.hwnd
+                                                || s.window.process_name.eq_ignore_ascii_case(&fresh.window.process_name)
+                                        });
+                                        if same_win {
+                                            let matches: Vec<&buadive_uia::UiNode> = fresh
+                                                .nodes
+                                                .iter()
+                                                .filter(|n| {
+                                                    n.is_enabled
+                                                        && n.role == node.role
+                                                        && n.name.eq_ignore_ascii_case(&node.name)
+                                                        && !n.is_protected
+                                                        && !n.rect.is_empty()
+                                                })
+                                                .collect();
+                                            if matches.len() == 1 {
+                                                rescued = Some(matches[0].center());
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(center) = rescued {
+                                    live_center = center;
+                                } else {
+                                    return Err(anyhow!(
+                                        "stale_target: {reason}; refresh controls before clicking"
+                                    ));
+                                }
                             }
                             buadive_uia::TargetVerification::ProtectedField { name } => {
                                 return Err(anyhow!(
@@ -964,8 +1034,13 @@ impl ToolExecutor {
                     // that report S_OK without firing React onClick — use hardware mouse_click!
                     #[cfg(target_os = "linux")]
                     check_cancel()?;
+                    let is_explorer_file_item = last_snap.is_some_and(|s| {
+                        s.window.process_name.eq_ignore_ascii_case("explorer.exe")
+                            && matches!(node.role.as_str(), "item" | "edit" | "group")
+                    });
                     let prefer_hw_click = double
                         || right
+                        || (!linux_independent && is_explorer_file_item)
                         || !linux_independent && last_snap.is_some_and(|s| {
                             is_chromium_or_browser(&s.window.process_name)
                                 && !matches!(
@@ -1024,6 +1099,25 @@ impl ToolExecutor {
                         }
                         output = format!("Sent independent touch at ({cx},{cy}). Verify the result visually.");
                     } else {
+                        // Safety guard (multi-monitor sign-drop protection): block raw `(x, y)`
+                        // coordinate clicks that fall far outside the active window bounds (e.g.
+                        // dropping a minus sign `y=+1085` when active window is on an upper monitor
+                        // at `y=-2171..-61`, which would otherwise click the desktop and select files!).
+                        if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
+                            let margin = 120;
+                            let dropped_y_sign = win.bottom < 0 && cy > 0;
+                            let dropped_x_sign = win.right < 0 && cx > 0;
+                            let way_outside = cx < win.left - margin
+                                || cx > win.right + margin
+                                || cy < win.top - margin
+                                || cy > win.bottom + margin;
+                            if dropped_y_sign || dropped_x_sign || way_outside {
+                                return Err(anyhow!(
+                                    "Blocked off-window click at ({cx},{cy}): active window is [{},{}..{},{}] — check coordinate signs (upper/left monitors use negative coords!) and stay inside WIN bounds!",
+                                    win.left, win.top, win.right, win.bottom
+                                ));
+                            }
+                        }
                         ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "coordinate click")?;
                         mouse_click(window, cx, cy, right, double)?;
                         output = format!("Sent click to ({},{})", cx, cy);
@@ -1074,7 +1168,12 @@ impl ToolExecutor {
                         }
                     }
                     if !aborted_by_user {
-                        if clear && node.role == "edit" && !press_enter {
+                        // NEVER use UIA `ValuePattern::SetValue` on Chromium/Electron/browser editors
+                        // (WhatsApp Web Lexical, Slack, Discord, Docs, Gmail) — Chromium returns S_OK
+                        // without firing React/Lexical input events, leaving the box visually blank!
+                        let is_browser_editor = last_snap
+                            .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
+                        if clear && node.role == "edit" && !press_enter && !is_browser_editor {
                             value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
                         }
                         if !value_set {
@@ -1284,7 +1383,8 @@ impl ToolExecutor {
                     .get("direction")
                     .and_then(|v| v.as_str())
                     .unwrap_or("down");
-                let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(6) as i32;
+                let raw_amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+                let amount = normalize_scroll_ticks(raw_amount);
                 let id = args.get("id").and_then(|v| v.as_str());
                 let name = args.get("name").and_then(|v| v.as_str());
                 let explicit_xy = args
@@ -1458,20 +1558,63 @@ impl ToolExecutor {
 
             "drag_drop" => {
                 ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "drag_drop")?;
-                let from_id = args.get("from_id").or_else(|| args.get("id")).and_then(|v| v.as_str());
-                let from_name = args.get("from_name").or_else(|| args.get("name")).and_then(|v| v.as_str());
-                let from_node = last_snap.and_then(|s| s.find_node(from_id, from_name));
-                let (fx, fy) = if let Some(n) = from_node {
-                    n.center()
-                } else {
-                    let x = args.get("from_x").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        anyhow!("drag_drop requires from_id/from_name or from_x/from_y")
-                    })? as i32;
-                    let y = args.get("from_y").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        anyhow!("drag_drop requires from_id/from_name or from_x/from_y")
-                    })? as i32;
-                    (x, y)
-                };
+                // Support dragging ONE OR MULTIPLE files/items natively without copy/paste!
+                let mut src_points: Vec<(i32, i32)> = Vec::new();
+                let mut src_labels: Vec<String> = Vec::new();
+                if let Some(arr) = args.get("from_ids").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(id) = v.as_str() {
+                            if let Some(n) = last_snap.and_then(|s| s.find_node(Some(id), None)) {
+                                src_points.push(n.center());
+                                src_labels.push(short_label(&n.name, 14));
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = args.get("from_names").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(nm) = v.as_str() {
+                            if let Some(n) = last_snap.and_then(|s| s.find_node(None, Some(nm))) {
+                                let pt = n.center();
+                                if !src_points.contains(&pt) {
+                                    src_points.push(pt);
+                                    src_labels.push(short_label(&n.name, 14));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = args.get("from_points").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(pair) = v.as_array() {
+                            if let (Some(x), Some(y)) = (
+                                pair.first().and_then(|n| n.as_i64()),
+                                pair.get(1).and_then(|n| n.as_i64()),
+                            ) {
+                                src_points.push((x as i32, y as i32));
+                            }
+                        }
+                    }
+                }
+                if src_points.is_empty() {
+                    let from_id = args.get("from_id").or_else(|| args.get("id")).and_then(|v| v.as_str());
+                    let from_name = args.get("from_name").or_else(|| args.get("name")).and_then(|v| v.as_str());
+                    let from_node = last_snap.and_then(|s| s.find_node(from_id, from_name));
+                    let (fx, fy) = if let Some(n) = from_node {
+                        src_labels.push(short_label(&n.name, 16));
+                        n.center()
+                    } else {
+                        let x = args.get("from_x").and_then(|v| v.as_i64()).ok_or_else(|| {
+                            anyhow!("drag_drop requires from_id/from_ids/from_name/from_names or from_x/from_y")
+                        })? as i32;
+                        let y = args.get("from_y").and_then(|v| v.as_i64()).ok_or_else(|| {
+                            anyhow!("drag_drop requires from_id/from_ids/from_name/from_names or from_x/from_y")
+                        })? as i32;
+                        (x, y)
+                    };
+                    src_points.push((fx, fy));
+                }
+                let (fx, fy) = src_points[0];
 
                 let to_window_q = args
                     .get("to_window")
@@ -1482,32 +1625,44 @@ impl ToolExecutor {
                 let (dst_hwnd, default_dst_xy) = if let Some(ref q) = to_window_q {
                     let wins = self.uia.list_windows().await?;
                     let is_generic_browser = matches!(q.as_str(), "browser" | "my browser" | "web browser");
-                    let target_win = wins
+                    let other_win = wins
                         .iter()
                         .find(|w| {
                             w.hwnd != window
                                 && (if is_generic_browser {
                                     is_chromium_or_browser(&w.process_name)
                                 } else {
-                                    w.title.to_ascii_lowercase().contains(q)
-                                        || w.process_name.to_ascii_lowercase().contains(q)
+                                    window_matches_query(w, q)
                                 })
                         })
-                        .cloned()
-                        .ok_or_else(|| {
-                            let open_list: Vec<String> = wins
-                                .iter()
-                                .filter(|w| w.hwnd != window && !w.title.is_empty())
-                                .take(6)
-                                .map(|w| format!("\"{}\"", short_label(&w.title, 28)))
-                                .collect();
-                            anyhow!(
-                                "no destination window matching '{}' (open windows: {})",
-                                q,
-                                open_list.join(", ")
-                            )
-                        })?;
-                    (Some(target_win.hwnd), Some(target_win.rect.center()))
+                        .cloned();
+                    if let Some(target_win) = other_win {
+                        (Some(target_win.hwnd), Some(target_win.rect.center()))
+                    } else if wins.iter().any(|w| {
+                        w.hwnd == window
+                            && (if is_generic_browser {
+                                is_chromium_or_browser(&w.process_name)
+                            } else {
+                                window_matches_query(w, q)
+                            })
+                    }) {
+                        // Model passed `to_window` naming the CURRENT active window (same-window
+                        // drag, e.g. dragging files into a folder inside the same File Explorer
+                        // window) — treat cleanly as same-window drag!
+                        (None, None)
+                    } else {
+                        let open_list: Vec<String> = wins
+                            .iter()
+                            .filter(|w| w.hwnd != window && !w.title.is_empty())
+                            .take(6)
+                            .map(|w| format!("\"{}\"", short_label(&w.title, 28)))
+                            .collect();
+                        return Err(anyhow!(
+                            "no destination window matching '{}' (open windows: {})",
+                            q,
+                            open_list.join(", ")
+                        ));
+                    }
                 } else {
                     (None, None)
                 };
@@ -1530,9 +1685,14 @@ impl ToolExecutor {
                     ));
                 };
 
-                let src_label = from_node
-                    .map(|n| short_label(&n.name, 16))
-                    .unwrap_or_else(|| format!("({fx},{fy})"));
+                let src_label = if src_points.len() > 1 {
+                    format!("{} items", src_points.len())
+                } else {
+                    src_labels
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| format!("({fx},{fy})"))
+                };
                 let dst_label = to_window_q
                     .as_deref()
                     .map(|q| short_label(q, 16))
@@ -1540,11 +1700,19 @@ impl ToolExecutor {
                     .unwrap_or_else(|| format!("({tx},{ty})"));
                 summary = format!("Dropping {} -> {}", src_label, dst_label);
                 cue(Some((fx, fy)), "Dragging to destination", false)?;
-                mouse_drag_drop_tracked(window, fx, fy, dst_hwnd, tx, ty, cursor)?;
-                output = format!(
-                    "Dragged {} from ({},{}) and dropped onto {} at ({},{}).",
-                    src_label, fx, fy, dst_label, tx, ty
-                );
+                if src_points.len() > 1 {
+                    mouse_multi_drag_drop_tracked(window, &src_points, dst_hwnd, tx, ty, cursor)?;
+                    output = format!(
+                        "Multi-selected {} item(s) and dragged them directly onto {} at ({},{}) without copy/paste.",
+                        src_points.len(), dst_label, tx, ty
+                    );
+                } else {
+                    mouse_drag_drop_tracked(window, fx, fy, dst_hwnd, tx, ty, cursor)?;
+                    output = format!(
+                        "Dragged {} from ({},{}) and dropped onto {} at ({},{}).",
+                        src_label, fx, fy, dst_label, tx, ty
+                    );
+                }
                 need_dom_refresh = true;
                 settle_ms = 60;
             }
@@ -2628,12 +2796,42 @@ impl ToolExecutor {
             }
         }
 
-        // Pass 2: Memory-recalled tab titles (e.g. "youtube" -> "(39) lofi music" from recent-tabs.json)
+        // Pass 2: Memory-recalled tab titles (e.g. "youtube" -> "(39) lofi music" from recent-tabs.json).
+        // Require EXACT normalized key match (never loose substring like "Ali Sharjeel" matching
+        // GitHub tab "AliSharjeell (Ali Sharjeel)") AND skip any tab whose latest recorded host
+        // explicitly belongs to a DIFFERENT site brand!
+        let mut matched_via_memory = false;
+        let requested_brand = buadive_core::memory::detect_known_site_brand(query)
+            .or_else(|| url_hint.and_then(buadive_core::memory::detect_known_site_brand));
         if best.is_none() && !memory_candidates.is_empty() {
+            let mem_keys: Vec<String> = memory_candidates
+                .iter()
+                .map(|m| buadive_core::memory::normalize_tab_match_key(m))
+                .filter(|k| k.len() >= 2)
+                .collect();
             for (win, tab) in &all_tabs {
-                let score = buadive_uia::score_browser_tab_match(&tab.title, &memory_candidates);
-                if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
-                    best = Some((score, win.clone(), tab.clone()));
+                let tab_key = buadive_core::memory::normalize_tab_match_key(&tab.title);
+                if tab_key.len() < 2 {
+                    continue;
+                }
+                if let Some(req_brand) = requested_brand {
+                    if let Some(tab_brand) = buadive_core::memory::detect_known_site_brand(&tab.title)
+                        .or_else(|| {
+                            self.memory
+                                .host_for_tab_title(&tab.title)
+                                .as_deref()
+                                .and_then(buadive_core::memory::detect_known_site_brand)
+                        })
+                    {
+                        if tab_brand != req_brand {
+                            continue;
+                        }
+                    }
+                }
+                if mem_keys.iter().any(|mk| mk == &tab_key) {
+                    best = Some((60, win.clone(), tab.clone()));
+                    matched_via_memory = true;
+                    break;
                 }
             }
         }
@@ -2676,8 +2874,12 @@ impl ToolExecutor {
             .map(|w| w.title)
             .filter(|t| t != &win.title || tab.is_selected)
             .unwrap_or_else(|| tab.title.clone());
-        self.memory
-            .record_visit(url_hint, &tab.title, &fresh_win_title, &win.process_name);
+        self.memory.record_visit(
+            if matched_via_memory { None } else { url_hint },
+            &tab.title,
+            &fresh_win_title,
+            &win.process_name,
+        );
         Some((win, tab))
     }
 
@@ -2749,6 +2951,21 @@ fn short_label(s: &str, max_chars: usize) -> String {
         t.to_string()
     } else {
         format!("{}…", t.chars().take(max_chars.saturating_sub(1)).collect::<String>())
+    }
+}
+
+/// Normalizes LLM `scroll.amount` into natural mouse-wheel notches (`1..=8`):
+/// - Models frequently pass pixel distances (`300`, `500`, `650`) instead of notches; convert
+///   values `>= 30` at ~150 px/notch so a 600px request scrolls ~4 notches (~half page) rather
+///   than slamming 100 notches (10+ full pages!).
+/// - Standard notch counts (`1..=29`) clamp cleanly to `1..=8` (~2=little, 3=normal, 6=a lot).
+pub(crate) fn normalize_scroll_ticks(raw: i32) -> i32 {
+    if raw <= 0 {
+        3
+    } else if raw >= 30 {
+        ((raw + 75) / 150).clamp(1, 8)
+    } else {
+        raw.clamp(1, 8)
     }
 }
 
@@ -2918,6 +3135,43 @@ fn best_browser_window(windows: Vec<WindowInfo>) -> Option<WindowInfo> {
             && (w.is_minimized || (w.rect.width() >= 240 && w.rect.height() >= 160))
     }).max_by_key(|w| (w.is_foreground, !w.is_minimized,
         i64::from(w.rect.width()) * i64::from(w.rect.height())))
+}
+
+/// Matches a window query against a live `WindowInfo`, handling both plain titles/process names
+/// AND the `"Title (process)"` format printed in the compact DOM's `OPEN:` list
+/// (e.g. `"Untitled - Paint (mspaint)"`, `"Remote Desktop Connection (mstsc)"`).
+fn window_matches_query(w: &WindowInfo, query_low: &str) -> bool {
+    let q = query_low.trim();
+    if q.is_empty() {
+        return false;
+    }
+    let title = w.title.to_ascii_lowercase();
+    let proc = w.process_name.to_ascii_lowercase();
+    let proc_stem = proc.trim_end_matches(".exe");
+    if title.contains(q) || proc.contains(q) {
+        return true;
+    }
+    if !proc_stem.is_empty() {
+        let formatted = format!("{title} ({proc_stem})");
+        if formatted.contains(q) {
+            return true;
+        }
+    }
+    if let Some(open) = q.rfind('(') {
+        if q.ends_with(')') {
+            let base = q[..open].trim();
+            let paren = q[open + 1..q.len() - 1].trim().trim_end_matches(".exe");
+            let base_ok = !base.is_empty() && (title.contains(base) || proc.contains(base));
+            let paren_ok = paren.is_empty() || proc.contains(paren) || proc_stem == paren;
+            if base_ok && paren_ok {
+                return true;
+            }
+            if base.is_empty() && !paren.is_empty() && (proc.contains(paren) || proc_stem == paren) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_chromium_or_browser(process_name: &str) -> bool {
@@ -3382,15 +3636,26 @@ fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<Sc
     None
 }
 
-fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Option<Vec<AnnotationItem>> {
-    let color = obj.get("color").and_then(|v| v.as_str()).map(|s| s.to_string());
+fn parse_single_annotation(
+    obj: &Value,
+    last_snap: Option<&UiSnapshot>,
+    default_color: Option<&str>,
+    default_label: Option<&str>,
+) -> Option<Vec<AnnotationItem>> {
+    let color = obj
+        .get("color")
+        .and_then(|v| v.as_str())
+        .or(default_color)
+        .map(|s| s.to_string());
     let label = obj
         .get("label")
         .or_else(|| obj.get("text"))
         .and_then(|v| v.as_str())
+        .or(default_label)
         .map(|s| s.to_string());
     let kind = obj
         .get("type")
+        .or_else(|| obj.get("shape"))
         .and_then(|v| v.as_str())
         .unwrap_or("box")
         .to_ascii_lowercase();
@@ -3478,13 +3743,45 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
             color,
         }]),
         _ => {
+            // Also accept `[x1, y1, x2, y2]` under `rect` / `bbox` / `bounds` (common on Gemini models!)
+            if let Some(rect_arr) = obj
+                .get("rect")
+                .or_else(|| obj.get("bbox"))
+                .or_else(|| obj.get("bounds"))
+                .and_then(|v| v.as_array())
+                .filter(|a| a.len() == 4)
+            {
+                let x1 = rect_arr[0].as_i64()? as i32;
+                let y1 = rect_arr[1].as_i64()? as i32;
+                let x2 = rect_arr[2].as_i64()? as i32;
+                let y2 = rect_arr[3].as_i64()? as i32;
+                return Some(vec![AnnotationItem::Box {
+                    x: x1.min(x2),
+                    y: y1.min(y2),
+                    width: (x2 - x1).abs().max(12),
+                    height: (y2 - y1).abs().max(12),
+                    color,
+                    label,
+                    fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
+                }]);
+            }
             let x = obj.get("x")?.as_i64()? as i32;
             let y = obj.get("y")?.as_i64()? as i32;
-            let w = obj.get("width").or_else(|| obj.get("w"))?.as_i64()? as i32;
-            let h = obj.get("height").or_else(|| obj.get("h"))?.as_i64()? as i32;
+            let (bx, by, w, h) = match (
+                obj.get("width").or_else(|| obj.get("w")).and_then(|v| v.as_i64()),
+                obj.get("height").or_else(|| obj.get("h")).and_then(|v| v.as_i64()),
+            ) {
+                (Some(w), Some(h)) => (x, y, (w as i32).max(12), (h as i32).max(12)),
+                _ => {
+                    // Graceful point-highlight default when model passes `{x, y, label}` without w/h
+                    let dw = 110;
+                    let dh = 42;
+                    (x - dw / 2, y - dh / 2, dw, dh)
+                }
+            };
             Some(vec![AnnotationItem::Box {
-                x,
-                y,
+                x: bx,
+                y: by,
                 width: w,
                 height: h,
                 color,
@@ -3497,19 +3794,55 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
 
 fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Vec<AnnotationItem>> {
     let mut out = Vec::new();
+    let explicit_coords_used = args.get("id").is_none() && args.get("name").is_none();
+    let top_color = args.get("color").and_then(|v| v.as_str());
+    let top_label = args
+        .get("label")
+        .or_else(|| args.get("text"))
+        .and_then(|v| v.as_str());
     if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
         for item in items {
-            if let Some(parsed) = parse_single_annotation(item, last_snap) {
+            if let Some(parsed) = parse_single_annotation(item, last_snap, top_color, top_label) {
                 out.extend(parsed);
             }
         }
-    } else if let Some(parsed) = parse_single_annotation(args, last_snap) {
+    } else if let Some(parsed) = parse_single_annotation(args, last_snap, None, None) {
         out.extend(parsed);
     }
     if out.is_empty() {
         return Err(anyhow!(
             "annotate_screen requires 'id'/'name' (UIA target), explicit box/circle/arrow/line/label args, or 'items' array"
         ));
+    }
+    // Catch unconverted 480p/360p screenshot pixel coords on multi-monitor setups (e.g. y=55 when
+    // active window is on an upper monitor at y=-2171..-61) so highlights ALWAYS land on the target!
+    if explicit_coords_used {
+        if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
+            let margin = 140;
+            for item in &out {
+                let pt = match item {
+                    AnnotationItem::Box { x, y, width, height, .. } => (*x + *width / 2, *y + *height / 2),
+                    AnnotationItem::Circle { cx, cy, .. } => (*cx, *cy),
+                    AnnotationItem::Label { x, y, .. } => (*x, *y),
+                    AnnotationItem::Arrow { to_x, to_y, .. } => (*to_x, *to_y),
+                    AnnotationItem::Line { points, .. } => points.first().copied().unwrap_or((win.left, win.top)),
+                };
+                let dropped_y_sign = win.bottom < 0 && pt.1 > 0;
+                let dropped_x_sign = win.right < 0 && pt.0 > 0;
+                if dropped_y_sign
+                    || dropped_x_sign
+                    || pt.0 < win.left - margin
+                    || pt.0 > win.right + margin
+                    || pt.1 < win.top - margin
+                    || pt.1 > win.bottom + margin
+                {
+                    return Err(anyhow!(
+                        "annotate_screen coord ({},{}) is outside active window [{},{}..{},{}] — convert screenshot (ix,iy) pixels to real screen coords using the screenshot formula (or pass UIA id/name)!",
+                        pt.0, pt.1, win.left, win.top, win.right, win.bottom
+                    ));
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -4026,13 +4359,34 @@ pub(crate) fn resolve_scroll_target_detailed(
         return Ok((best.center(), "scrollable_panel", best.rect));
     }
 
+    // 2b. Focused floating popup/group/dialog container (e.g. YouTube's "Accounts" switcher
+    //     exposed as `group "Back Accounts ..." *FOCUS*` whose items are mostly `text` nodes
+    //     rather than >=4 `menu`/`link` rows — MUST beat unfocused sidebars like YouTube's Guide!).
+    let top_chrome_cutoff = win.top + 92;
+    let max_popup_w = ((win_w * 35) / 100).clamp(460, 720);
+    if let Some(foc_popup) = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.has_focus
+                && !n.rect.is_empty()
+                && !in_rail(n)
+                && matches!(n.role.as_str(), "group" | "dialog" | "menu" | "list" | "pane")
+                && n.rect.top >= top_chrome_cutoff
+                && n.rect.width() >= 180
+                && n.rect.width() <= max_popup_w + 120
+                && n.rect.height() >= 180
+        })
+        .min_by_key(|n| (n.rect.width() as i64) * (n.rect.height() as i64))
+    {
+        return Ok((foc_popup.center(), "focused_popup", foc_popup.rect));
+    }
+
     // 3. Narrow floating vertical popup column (e.g. YouTube's "Accounts" channel switcher where
     //    Chromium exposes stacked `menu`/`item`/`link`/`btn` rows without advertising `UiLayer::Menu`
     //    or `ScrollPattern`).
     //    D4.3 CRITICAL: Keep `has_focus` STRICTLY above `menu_role` and `count` so a focused popup
     //    ALWAYS beats a denser inset sidebar regardless of left/right monitor layout!
-    let top_chrome_cutoff = win.top + 92;
-    let max_popup_w = ((win_w * 35) / 100).clamp(460, 720);
     let popup_rows: Vec<&buadive_uia::UiNode> = snap
         .nodes
         .iter()
@@ -4457,6 +4811,28 @@ fn browser_focus_filters_drag_helpers_and_process_substrings() {
 }
 
 #[test]
+fn window_matches_query_handles_open_list_process_suffixes() {
+    let paint = WindowInfo {
+        hwnd: 10,
+        title: "Untitled - Paint".into(),
+        process_name: "mspaint.exe".into(),
+        ..Default::default()
+    };
+    let rdp = WindowInfo {
+        hwnd: 11,
+        title: "Remote Desktop Connection".into(),
+        process_name: "mstsc.exe".into(),
+        ..Default::default()
+    };
+    assert!(window_matches_query(&paint, "untitled - paint (mspaint)"));
+    assert!(window_matches_query(&paint, "paint (mspaint.exe)"));
+    assert!(window_matches_query(&paint, "paint"));
+    assert!(!window_matches_query(&paint, "untitled - paint (chrome)"));
+    assert!(window_matches_query(&rdp, "remote desktop connection (mstsc)"));
+    assert!(window_matches_query(&rdp, "mstsc"));
+}
+
+#[test]
 fn studio_rail_is_not_a_popup_and_document_center_avoids_chart() {
     use buadive_uia::{Rect, UiLayer};
     let mut s = UiSnapshot::default();
@@ -4472,6 +4848,53 @@ fn studio_rail_is_not_a_popup_and_document_center_avoids_chart() {
         assert!(x > 2900 && x < 3072);
     }
     assert!(resolve_scroll_target_detailed(&s,None,None,None,true,None).is_err());
+}
+
+#[test]
+fn scroll_ticks_normalize_pixel_values_and_clamp_overshooting_notches() {
+    assert_eq!(normalize_scroll_ticks(0), 3);
+    assert_eq!(normalize_scroll_ticks(2), 2);
+    assert_eq!(normalize_scroll_ticks(3), 3);
+    assert_eq!(normalize_scroll_ticks(6), 6);
+    assert_eq!(normalize_scroll_ticks(15), 8);
+    // Pixel-style LLM amounts (>= 30) convert smoothly (~150px/notch) instead of scrolling 10 pages!
+    assert_eq!(normalize_scroll_ticks(300), 2);
+    assert_eq!(normalize_scroll_ticks(500), 3);
+    assert_eq!(normalize_scroll_ticks(650), 4);
+    assert_eq!(normalize_scroll_ticks(2000), 8);
+}
+
+#[test]
+fn annotate_screen_parses_rect_arrays_inherits_top_color_and_blocks_wrong_monitor_coords() {
+    let mut upper_win = UiSnapshot::default();
+    upper_win.window.rect = buadive_uia::Rect {
+        left: -381,
+        top: -2171,
+        right: 3481,
+        bottom: -61,
+    };
+
+    // Gemini-style `rect: [x1, y1, x2, y2]` with top-level color inheritance
+    let args = serde_json::json!({
+        "color": "#ffaa00",
+        "items": [{"label": "Releases (6)", "rect": [2210, -960, 2620, -760]}]
+    });
+    let parsed = parse_annotation_args(&args, Some(&upper_win)).unwrap();
+    assert_eq!(parsed.len(), 1);
+    match &parsed[0] {
+        AnnotationItem::Box { x, y, width, height, color, label, .. } => {
+            assert_eq!((*x, *y, *width, *height), (2210, -960, 410, 200));
+            assert_eq!(color.as_deref(), Some("#ffaa00"));
+            assert_eq!(label.as_deref(), Some("Releases (6)"));
+        }
+        other => panic!("expected Box, got {other:?}"),
+    }
+
+    // Wrong-monitor unconverted positive coords on upper monitor MUST be rejected
+    let oob = serde_json::json!({
+        "items": [{"label": "1 star", "x": 608, "y": 55, "width": 61, "height": 17}]
+    });
+    assert!(parse_annotation_args(&oob, Some(&upper_win)).is_err());
 }
 
 #[cfg(target_os = "linux")]

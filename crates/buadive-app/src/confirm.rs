@@ -19,6 +19,7 @@ use buadive_voice::VoiceEngine;
 use parking_lot::Mutex;
 #[cfg(windows)]
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 #[cfg(windows)]
 use windows::core::w;
@@ -98,6 +99,10 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
     if let Some(approved) = buadive_core::indonesian::answer(transcript) {
         return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
     }
+    // There is no Romanian phrase for turning confirmations off. That needs the button or the English one.
+    if let Some(approved) = buadive_core::romanian::answer(transcript) {
+        return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
+    }
     let norm: String = transcript
         .to_ascii_lowercase()
         .replace('’', "'")
@@ -159,6 +164,33 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
     None
 }
 
+/// The transcript grows while the person is still speaking, so "Da" may be the start of "Dar nu trimite".
+/// A refusal counts at once. An approval counts once the words have stayed the same for a moment.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[derive(Default)]
+struct SpokenAnswer {
+    words: String,
+    since: Option<Instant>,
+}
+
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+impl SpokenAnswer {
+    /// Longer than the gap between two live updates on a laptop CPU.
+    const SETTLED: Duration = Duration::from_millis(900);
+
+    fn update(&mut self, heard: &str, now: Instant) -> Option<ConfirmOutcome> {
+        // The final transcript often differs only in punctuation, which must not restart the wait.
+        let words: String = heard.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+        if words != self.words {
+            self.words = words;
+            self.since = Some(now);
+        }
+        let outcome = classify_voice_approval(heard)?;
+        let settled = self.since.is_some_and(|t| now.duration_since(t) >= Self::SETTLED);
+        (outcome == ConfirmOutcome::Denied || settled).then_some(outcome)
+    }
+}
+
 #[cfg(windows)]
 struct ActiveConfirm {
     req: ConfirmRequest,
@@ -167,6 +199,7 @@ struct ActiveConfirm {
     outcome: Option<ConfirmOutcome>,
     voice_listening: bool,
     heard: String,
+    answer: SpokenAnswer,
     voice: Option<VoiceEngine>,
     hub: Option<SteeringHub>,
 }
@@ -676,7 +709,7 @@ unsafe extern "system" fn confirm_wnd_proc(
                             st.heard = heard.clone();
                             needs_redraw = true;
                         }
-                        if let Some(dec) = classify_voice_approval(&heard) {
+                        if let Some(dec) = st.answer.update(&heard, Instant::now()) {
                             st.outcome = Some(dec);
                             should_close = true;
                         }
@@ -820,6 +853,7 @@ pub fn request_human_confirmation_live(
             outcome: None,
             voice_listening,
             heard: String::new(),
+            answer: SpokenAnswer::default(),
             voice,
             hub,
         });
@@ -877,6 +911,48 @@ mod tests {
         }
         assert_eq!(classify_voice_approval("Ya, lanjutkan"), Some(ConfirmOutcome::Approved));
         assert_eq!(classify_voice_approval("Itu apa ya?"), None);
+    }
+
+    #[test]
+    fn romanian_refusals_win_and_only_a_clear_yes_approves() {
+        for no in [
+            "Nu", "Nu, mersi", "Okay, nu", "Da, nu trimite", "Anulează", "Oprește", "Nu mă mai întreba",
+            // How Parakeet Ultra writes a lone "Nu", "Stai" or "Oprește".
+            "No.", "Non.", "Ну.", "Стай.", "Стоп.", "Obrešte.",
+        ] {
+            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        }
+        for yes in ["Da", "Да.", "Da, te rog", "Da, trimite-l", "Sigur", "De acord"] {
+            assert_eq!(classify_voice_approval(yes), Some(ConfirmOutcome::Approved), "{yes}");
+        }
+        for unclear in ["Da ce face asta?", "Trimite un mesaj", "Ce este asta"] {
+            assert_eq!(classify_voice_approval(unclear), None, "{unclear}");
+        }
+    }
+
+    #[test]
+    fn a_spoken_yes_waits_for_the_rest_of_the_sentence() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        let mut answer = SpokenAnswer::default();
+        assert_eq!(answer.update("", at(0)), None);
+        assert_eq!(answer.update("Да", at(500)), None);
+        assert_eq!(answer.update("Dar nu", at(950)), Some(ConfirmOutcome::Denied), "a refusal counts at once");
+
+        let mut answer = SpokenAnswer::default();
+        assert_eq!(answer.update("Da", at(500)), None);
+        assert_eq!(answer.update("Da ce face", at(950)), None);
+        assert_eq!(answer.update("Da ce face", at(5_000)), None, "a question is not an approval");
+
+        let mut answer = SpokenAnswer::default();
+        assert_eq!(answer.update("Da", at(500)), None);
+        assert_eq!(answer.update("Da.", at(1_300)), None);
+        assert_eq!(answer.update("Da.", at(1_400)), Some(ConfirmOutcome::Approved), "punctuation does not restart the wait");
+
+        let mut answer = SpokenAnswer::default();
+        assert_eq!(answer.update("always allow", at(0)), None);
+        assert_eq!(answer.update("always allow", at(900)), Some(ConfirmOutcome::BypassAll));
     }
 
     #[cfg(target_os = "macos")]
@@ -958,6 +1034,7 @@ sys.exit(answer if answer in (11, 12) else 10)
             .take()
             .unwrap()
             .write_all(req.format_body().as_bytes())?;
+        let mut answer = SpokenAnswer::default();
         loop {
             if hub.as_ref().is_some_and(|h| h.is_cancelled()) {
                 let _ = child.kill();
@@ -966,7 +1043,7 @@ sys.exit(answer if answer in (11, 12) else 10)
             }
             if let Some(choice) = voice
                 .as_ref()
-                .and_then(|v| classify_voice_approval(&v.confirm_transcript()))
+                .and_then(|v| answer.update(&v.confirm_transcript(), Instant::now()))
             {
                 let _ = child.kill();
                 let _ = child.wait();

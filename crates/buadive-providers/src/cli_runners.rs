@@ -450,7 +450,7 @@ pub async fn run_byok_turn(
             let body = json!({
                 "system_instruction": { "parts": [{ "text": req.system_prompt }] },
                 "contents": [{ "role": "user", "parts": parts }],
-                "generationConfig": { "temperature": 0.1 }
+                "generationConfig": crate::byok::gemini_generation_config(&req.model, req.effort)
             });
             let url = format!(
                 "{}/v1beta/models/{}:generateContent",
@@ -612,6 +612,33 @@ pub async fn test_byok_connection(
             if status.is_success() {
                 let json: Value = resp.json().await.unwrap_or(Value::Null);
                 let count = json.get("models").and_then(|d| d.as_array()).map_or(0, |a| a.len());
+                // The list can include models that this key can't use, so ask the selected one.
+                let model = model.trim();
+                if !model.is_empty() {
+                    let asked = Instant::now();
+                    let resp = http
+                        .post(format!("{url}/{model}:generateContent"))
+                        // Busy models can take most of a minute.
+                        .timeout(Duration::from_secs(60))
+                        .header("x-goog-api-key", key)
+                        .json(&json!({
+                            "contents": [{ "role": "user", "parts": [{ "text": "Reply with OK." }] }],
+                            "generationConfig": crate::byok::gemini_generation_config(model, ReasoningEffort::Low)
+                        }))
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            if e.is_timeout() {
+                                anyhow!("The key works, but {model} gave no answer in 60 seconds. Try again later or pick another model.")
+                            } else {
+                                anyhow!("The key works, but {model} did not answer: {e:#}")
+                            }
+                        })?;
+                    crate::byok::ensure_success(resp, key)
+                        .await
+                        .with_context(|| format!("The key works, but {model} did not answer"))?;
+                    return Ok(format!("Connected · {model} answered in {}ms", asked.elapsed().as_millis()));
+                }
                 return Ok(format!(
                     "Connected · {}ms ({} models visible)",
                     started.elapsed().as_millis(),

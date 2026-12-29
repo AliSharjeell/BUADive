@@ -194,15 +194,40 @@ impl IncrementalWordSteerer {
         loop {
             let before = command;
             for filler in [
-                "please ", "okay ", "ok ", "alright ", "uh ", "um ", "so ", "no ", "bro ",
+                "please", "okay", "ok", "alright", "oh", "well", "uh", "um", "so", "no", "bro",
             ] {
                 if let Some(rest) = command.strip_prefix(filler) {
-                    command = rest.trim_start_matches([' ', ',']);
+                    if rest.starts_with([' ', ',']) {
+                        command = rest.trim_start_matches([' ', ',']);
+                    }
                 }
             }
             if command == before {
                 break;
             }
+        }
+        // Hold mid-sentence conversational correction/complaint partials ("No, I said...",
+        // "No, I told you...", "No, this is...", "No, not...", "No way...") until final silence
+        // so one spoken correction never fires 5-7 wasted cloud turns while the user is speaking!
+        if [
+            "no, i said",
+            "no i said",
+            "no, i told",
+            "no i told",
+            "no, this is",
+            "no this is",
+            "no, that's",
+            "no that's",
+            "no, not ",
+            "no not ",
+            "no way",
+            "no, switch ",
+            "no switch ",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        {
+            return SteerDecision::None;
         }
         if !self.has_started
             && [
@@ -402,7 +427,8 @@ fn has_actionable_starter(words: &[String]) -> bool {
     }
     if meaningful.len() == 1
         && (buadive_core::russian::is_bare_verb(&meaningful[0])
-            || buadive_core::arabic::is_bare_verb(&meaningful[0]))
+            || buadive_core::arabic::is_bare_verb(&meaningful[0])
+            || buadive_core::romanian::is_bare_verb(&meaningful[0]))
     {
         return false;
     }
@@ -530,6 +556,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     if is_complete_two_word_local(text)
         && !buadive_core::russian::may_continue(raw)
         && !buadive_core::arabic::may_continue(raw)
+        && !buadive_core::romanian::may_continue(raw)
     {
         return SteerSignal::DirectLocal;
     }
@@ -588,6 +615,7 @@ pub(crate) fn has_actionable_content(words: &[String]) -> bool {
 fn is_filler_word(clean: &str) -> bool {
     buadive_core::russian::is_filler(clean)
         || buadive_core::arabic::is_filler(clean)
+        || buadive_core::romanian::is_filler(clean)
         || matches!(
         clean,
         "uh" | "um"
@@ -953,6 +981,34 @@ mod tests {
     }
 
     #[test]
+    fn romanian_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("Oprește.", SteerSignal::Stop),
+            ("Oprește-te!", SteerSignal::Stop),
+            ("Așteaptă puțin", SteerSignal::Hold),
+            ("Stai, nu asta", SteerSignal::Hold),
+            ("Și apoi deschide WhatsApp", SteerSignal::AppendDependency),
+            ("Cât se încarcă, deschide Spotify", SteerSignal::ParallelPrep),
+            ("Păi, poți să", SteerSignal::PrepareSession),
+            ("Deschide", SteerSignal::PrepareSession),
+            ("Deschide calculatorul.", SteerSignal::DirectLocal),
+            ("Derulează în jos.", SteerSignal::DirectLocal),
+            ("Deschide setările.", SteerSignal::Speech),
+            ("Desenează o casă", SteerSignal::Speech),
+            ("Oprește muzica", SteerSignal::Speech),
+            ("Search AI", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("Uită de sarcina anterioară, ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("Nu închide fereastra asta ", false), SteerDecision::None);
+        // The model still gets the original words.
+        assert!(matches!(s.on_partial("Desenează o casă cu acoperiș ", false),
+            SteerDecision::EmitPartial { full, .. } if full == "Desenează o casă"));
+    }
+
+    #[test]
     fn typing_mode_waits_for_word_boundary() {
         let mut s = IncrementalWordSteerer::new(3);
         // "open youtube an" has only 2 complete words until space is pressed
@@ -1093,5 +1149,28 @@ mod tests {
         let (d2, sig2) = s.on_partial_adaptive("Scroll down", false);
         assert_eq!(sig2, SteerSignal::DirectLocal);
         assert!(matches!(d2, SteerDecision::EmitPartial { ref full, .. } if full == "Scroll down"));
+    }
+
+    #[test]
+    fn holds_oh_scratch_and_mid_sentence_corrections_until_final_silence() {
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("Oh, scratch a ", false), SteerDecision::None);
+        assert_eq!(s.on_partial("Oh, scratch everything ", false), SteerDecision::None);
+        let fin = s
+            .finalize_utterance("Oh, scratch everything. Go to notifications.")
+            .unwrap();
+        assert_eq!(fin.full, "Oh, scratch everything. Go to notifications.");
+
+        let mut s2 = IncrementalWordSteerer::new(3);
+        assert_eq!(s2.on_partial("No, I said ", false), SteerDecision::None);
+        assert_eq!(
+            s2.on_partial("No, I said switch the account to ", false),
+            SteerDecision::None
+        );
+        let fin2 = s2
+            .finalize_utterance("No, I said switch the account to GameSome.")
+            .unwrap();
+        assert_eq!(fin2.full, "No, I said switch the account to GameSome.");
+        assert!(fin2.text_changed);
     }
 }

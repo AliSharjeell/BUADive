@@ -442,6 +442,11 @@ impl ProviderEngine {
         Ok(None)
     }
 
+    /// Why another Gemini model took the last turn, if one did.
+    pub fn take_handover(&self) -> Option<String> {
+        self.warm_byok.take_handover()
+    }
+
     pub async fn send_turn(
         &self,
         kind: &ProviderKind,

@@ -6,7 +6,7 @@ use buadive_core::ProviderKind;
 use buadive_cursor::AppCatalog;
 use buadive_providers::{
     discovery::{account_env, command_for_provider, login_command_for_provider, signed_in},
-    resolve_executable,
+    CliVersion, check_version, resolve_executable,
 };
 
 #[cfg(windows)]
@@ -145,6 +145,33 @@ pub async fn speech_runtime() -> Result<()> {
     Ok(())
 }
 
+/// Ensures `llama-server` (`ggml.llamacpp` / Homebrew `llama.cpp`) is installed for local Dive Vision models.
+pub async fn ensure_llama_server() -> Result<()> {
+    if buadive_providers::discover_dive_vision().server_exe.is_some()
+        || buadive_providers::discover_local_reflex().server_exe.is_some()
+    {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        install_package("ggml.llamacpp").await?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        install_package("--formula llama.cpp").await?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        anyhow::bail!("Install llama.cpp (`llama-server`) with your system package manager, then retry.");
+    }
+    ensure!(
+        buadive_providers::discover_dive_vision().server_exe.is_some()
+            || resolve_executable("llama-server").is_some(),
+        "llama.cpp installed. Restart BUA Dive to finish loading it."
+    );
+    Ok(())
+}
+
 pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core::Uuid>, logout: bool) -> Result<String> {
     ensure!(installed || !logout, "Provider not installed.");
     let command = command_for_provider(kind);
@@ -165,6 +192,10 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
     }
     let path = resolve_executable(command)
         .context("Provider missing. Refresh models and install it again.")?;
+    // Check first: an old CLI may treat `login` as a prompt.
+    if let CliVersion::Outdated(old) = check_version(kind, &path).await {
+        anyhow::bail!(old.message(kind.short_name()));
+    }
     if !logout && signed_in(kind, &path, id).await == Some(true) {
         return Ok(format!("{} is signed in.", kind.short_name()));
     }
@@ -173,9 +204,9 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
     // tokens in the UI, command line, trace, or the parent process environment.
     let mut window = tokio::spawn(account_window(path.clone(), args, account_env(kind, id)?));
     // OAuth may have completed while the CLI is still waiting for its terminal to close.
-    let finished = loop {
+    let exit = loop {
         tokio::select! {
-            finished = &mut window => break finished??,
+            exit = &mut window => break exit??,
             _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if *kind == ProviderKind::Antigravity => {
                 if signed_in(kind, &path, id).await == Some(!logout) {
                     return Ok(if logout {"Signed out."} else {"Signed in."}.into());
@@ -184,8 +215,7 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
         }
     };
     let confirmed = signed_in(kind, &path, id).await;
-    ensure!(confirmed.map_or(finished, |yes| yes != logout),
-        "Account change unfinished. Try again or refresh models.");
+    ensure!(confirmed.map_or(exit == Some(0), |yes| yes != logout), unfinished(kind, logout, exit));
     let label = match (logout, confirmed) {
         (_, None) => "account window closed. Check your provider to confirm.",
         (true, _) => "signed out.",
@@ -194,23 +224,36 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
     Ok(format!("{} {label}", kind.short_name()))
 }
 
-/// Runs the vendor's command in its own console and reports whether it succeeded.
+/// The vendor's own error is only visible in its window, so say what failed and where to look.
+fn unfinished(kind: &ProviderKind, logout: bool, exit: Option<i32>) -> String {
+    let (name, action) = (kind.short_name(), if logout { "sign-out" } else { "sign-in" });
+    match exit {
+        Some(code) if code != 0 => {
+            let look = if cfg!(target_os = "macos") { " The Terminal window shows why." } else { "" };
+            format!("{name} {action} failed (exit code {code}).{look} Fix that, then try again.")
+        }
+        Some(_) => format!("The {name} window closed, but the {action} did not go through. Try again."),
+        None => format!("{name} {action} timed out. Try again."),
+    }
+}
+
+/// Runs the vendor's command in its own console and returns its exit code.
 #[cfg(windows)]
 async fn account_window(
     path: std::path::PathBuf, args: Vec<&'static str>, env: std::collections::HashMap<String, String>,
-) -> Result<bool> {
+) -> Result<Option<i32>> {
     let mut cmd = buadive_providers::discovery::spawn_cli_command(&path, &args);
     cmd.current_dir(std::env::temp_dir()).env_clear().envs(env)
         .creation_flags(0x00000010); // CREATE_NEW_CONSOLE
     let mut child = cmd.spawn().context("Could not open the provider window")?;
-    Ok(child.wait().await?.success())
+    Ok(child.wait().await?.code())
 }
 
-/// Runs the vendor's command in Terminal and reports whether it succeeded.
+/// Runs the vendor's command in a terminal and returns its exit code, or `None` after 15 minutes.
 #[cfg(unix)]
 async fn account_window(
     path: std::path::PathBuf, args: Vec<&'static str>, env: HashMap<String, String>,
-) -> Result<bool> {
+) -> Result<Option<i32>> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let dir = std::env::temp_dir().join(format!("buadive-account-{}", buadive_core::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -255,7 +298,7 @@ async fn account_window(
         if code.ends_with('\n') || started.elapsed().as_secs() > 15 * 60 { break code; }
     };
     let _ = std::fs::remove_dir_all(dir);
-    Ok(code.trim() == "0")
+    Ok(code.trim().parse().ok())
 }
 
 /// Starts from an empty environment like the other provider calls. Only values this app changed
@@ -335,6 +378,40 @@ fn auth_commands_use_the_vendor_entrypoint() {
         assert_eq!(auth_args(&kind, false).unwrap(), ["auth", "login"]);
     }
     assert!(auth_args(&OpenAiByok, true).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn outdated_cli_is_never_asked_to_sign_in() {
+    use std::os::unix::fs::PermissionsExt;
+    const ROOT: &str = "BUADIVE_OUTDATED_TEST";
+    if std::env::var_os(ROOT).is_some() {
+        let err = tokio::runtime::Runtime::new().unwrap()
+            .block_on(setup(&ProviderKind::Codex, true, None, false)).unwrap_err().to_string();
+        assert!(err.contains("0.1.2504161551 is too old") && err.contains("npm install -g"), "{err}");
+        return;
+    }
+    // Use a new process so no other tests inherit the fixture PATH.
+    let root = std::env::temp_dir().join(format!("buadive-outdated-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let (cli, calls) = (root.join("codex"), root.join("calls"));
+    std::fs::write(&cli, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho 0.1.2504161551\n", calls.display())).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "dependencies::outdated_cli_is_never_asked_to_sign_in"])
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display())).env("HOME", &root).env(ROOT, "1")
+        .status().unwrap();
+    assert!(status.success());
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "--version\n");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unfinished_sign_in_says_what_failed() {
+    let failed = unfinished(&ProviderKind::Antigravity, false, Some(2));
+    assert!(failed.starts_with("Antigravity sign-in failed (exit code 2)."), "{failed}");
+    assert!(unfinished(&ProviderKind::Codex, true, Some(0)).contains("sign-out did not go through"));
+    assert!(unfinished(&ProviderKind::Codex, false, None).contains("timed out"));
 }
 
 #[cfg(windows)]

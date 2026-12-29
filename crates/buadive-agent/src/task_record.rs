@@ -379,6 +379,7 @@ impl TaskRecord {
             low.as_str(),
             "stop" | "cancel" | "wait" | "pause" | "pause it" | "wait, pause it" | "what's left" | "whats left" | "scratch that" | "never mind"
         ) || buadive_core::indonesian::command(body).is_some()
+            || buadive_core::romanian::is_control(body)
         {
             return false;
         }

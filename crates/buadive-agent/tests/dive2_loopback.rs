@@ -304,6 +304,16 @@ async fn warm_mini_actions_execute_locally_with_zero_model_calls_and_fast_latenc
         );
     }
 
+    // With a Gemini key, a local command runs without asking the model first. This one can't be reached.
+    let mut gemini = cfg.clone();
+    gemini.provider = ProviderKind::GeminiByok;
+    gemini.byok.gemini_base_url = "http://127.0.0.1:1".into();
+    gemini.byok.gemini_api_key = "test-key".into();
+    gemini.byok.gemini_free_key = true;
+    let out = harness.run_task("Press escape", gemini, None).await.unwrap();
+    assert!(out.success, "{}", out.summary);
+    assert_eq!(traces.get_run(&out.run_id).unwrap().metrics.model_calls, 0);
+
     // Verified local scroll dispatches locally first (and honestly escalates only if the
     // arbitrary foreground window did not move visible UIA rows).
     let scroll_out = harness.run_task("Scroll down", cfg.clone(), None).await.unwrap();

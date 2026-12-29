@@ -896,7 +896,7 @@ async fn run_uia_dump(max_nodes: usize) -> Result<()> {
 
 async fn run_providers_probe(discover: bool) -> Result<()> {
     println!("Probing BYOS subscription CLIs (live_discover={})...", discover);
-    let list = probe_all_providers(discover).await;
+    let list = probe_all_providers(discover, &[]).await;
     for p in list {
         println!(
             "- {:22} | installed={:<5} | signed_in={:?} | protocol={:<18} | models={:<2} ({}) | {}",
@@ -908,6 +908,9 @@ async fn run_providers_probe(discover: bool) -> Result<()> {
             p.source,
             p.executable_path.as_deref().unwrap_or(&p.login_command)
         );
+        if let Some(old) = p.needs_update() {
+            println!("    {}", old.message(p.kind.short_name()));
+        }
         if discover && p.installed {
             let preview: Vec<&str> = p.models.iter().take(6).map(|m| m.id.as_str()).collect();
             println!("    sample models: {}", preview.join(", "));

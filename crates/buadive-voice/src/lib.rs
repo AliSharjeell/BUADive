@@ -6,6 +6,8 @@ pub mod custom_stt;
 #[cfg(target_os = "macos")]
 mod echo;
 pub mod ffi;
+#[cfg(windows)]
+pub mod raw_mic;
 pub mod resampler;
 pub mod ring;
 pub mod silero;

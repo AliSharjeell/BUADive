@@ -3,7 +3,7 @@ use buadive_agent::{AgentHarness, harness::{Activity, LiveStatus}};
 use buadive_core::{AppConfig, NotchMode, SteeringHub};
 use buadive_voice::VoiceEngine;
 use fontdue::Font;
-use buadive_cursor::typography::{inter, advance, draw_text};
+use buadive_cursor::typography::{inter, char_advance, draw_text};
 use keyframe::ease;
 use keyframe::functions::{EaseInOutCubic, EaseInOutQuart, EaseInOutQuad, EaseOutCubic};
 use parking_lot::RwLock;
@@ -1669,7 +1669,7 @@ fn paint_notch(
             frame.fill_path(&cover, &paint, FillRule::Winding, transform, None);
             let size = 19. * scale;
             let title = truncate_head(text, f, size, (lw - 50.) * scale);
-            let width: f32 = title.chars().map(|c| advance(f.metrics(c, size).advance_width, size)).sum();
+            let width: f32 = buadive_cursor::typography::measure_text(&title, size, Some(f));
             let mut layer = Pixmap::new(w as u32, (36. * scale).ceil() as u32)?;
             draw_text(&mut layer, f, &title, size, ((w - width) * 0.5) as i32,
                 (24. * scale) as i32, (246, 246, 248));
@@ -1804,7 +1804,7 @@ fn truncate_tail(text: &str, f: &Font, size: f32, max_w: f32) -> String {
     let mut width = 0.0;
     let mut start = 0usize;
     for (idx, ch) in text.char_indices().rev() {
-        width += advance(f.metrics(ch, size).advance_width, size);
+        width += char_advance(f, ch, size);
         if width > max_w {
             start = idx + ch.len_utf8();
             if let Some(boundary) = text[start..].find(char::is_whitespace) {
@@ -1835,6 +1835,18 @@ fn wrap_text_lines(
 ) -> Vec<String> {
     let measure = |s: &str| buadive_cursor::typography::measure_text(s, size, font);
     let mut out: Vec<String> = Vec::new();
+    let push_capped = |out: &mut Vec<String>, s: String| -> bool {
+        out.push(s);
+        if out.len() >= max_lines {
+            if let Some(last) = out.last_mut() {
+                if !last.ends_with('…') {
+                    last.push('…');
+                }
+            }
+            return true;
+        }
+        false
+    };
     for para in text.lines() {
         let words: Vec<&str> = para.split_whitespace().collect();
         if words.is_empty() {
@@ -1847,19 +1859,28 @@ fn wrap_text_lines(
             } else {
                 format!("{} {}", line, word)
             };
-            if measure(&candidate) <= max_w || line.is_empty() {
+            if measure(&candidate) <= max_w {
                 line = candidate;
             } else {
-                out.push(line);
-                if out.len() >= max_lines {
-                    if let Some(last) = out.last_mut() {
-                        if !last.ends_with('…') {
-                            last.push('…');
-                        }
+                if !line.is_empty() {
+                    if push_capped(&mut out, std::mem::take(&mut line)) {
+                        return out;
                     }
-                    return out;
                 }
-                line = word.to_string();
+                if measure(word) <= max_w {
+                    line = word.to_string();
+                } else {
+                    for ch in word.chars() {
+                        let mut next = line.clone();
+                        next.push(ch);
+                        if !line.is_empty() && measure(&next) > max_w {
+                            if push_capped(&mut out, std::mem::take(&mut line)) {
+                                return out;
+                            }
+                        }
+                        line.push(ch);
+                    }
+                }
             }
         }
         if !line.is_empty() {

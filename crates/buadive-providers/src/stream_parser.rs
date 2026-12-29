@@ -111,14 +111,31 @@ impl StreamingActionParser {
             }
             return Vec::new();
         }
-        if self.buffer.len() + chunk.len() > MAX_STREAM_RECORD_BYTES * 4 {
+        if self.buffer.len() - self.scan_pos + chunk.len() > MAX_STREAM_RECORD_BYTES * 4 {
             self.failed = true;
             return vec![StreamParseEvent::Rejected {
                 reason: "stream buffer exceeded safety size limit".into(),
             }];
         }
         self.buffer.push_str(chunk);
-        self.drain_available(false)
+        let out = self.drain_available(false);
+        self.compact_consumed();
+        out
+    }
+
+    /// Drop the consumed prefix so the size cap bounds in-flight bytes,
+    /// not the cumulative stream. Thought extraction reads from the buffer
+    /// start, so only compact once it has been emitted (or in JsonLines
+    /// mode, where no envelope thought is pending).
+    fn compact_consumed(&mut self) {
+        if self.scan_pos == 0 {
+            return;
+        }
+        if !self.thought_emitted && self.mode != StreamMode::JsonLines {
+            return;
+        }
+        self.buffer.drain(..self.scan_pos);
+        self.scan_pos = 0;
     }
 
     /// Flushes any final buffered line/object when the provider stream finishes cleanly.
@@ -695,6 +712,11 @@ const CONSEQUENTIAL_LABELS: &[&str] = &[
     // Polish
     "wyślij", "opublikuj", "skomentuj", "kup", "kupuję i płacę", "zamawiam", "złóż zamówienie", "zapłać",
     "usuń", "skasuj",
+    // Romanian, without diacritics
+    "trimite", "trimiteti", "expediaza", "publica", "publicati", "posteaza", "postati", "comenteaza", "distribuie acum",
+    "cumpara", "cumparati", "plateste", "platiti", "comanda", "comanda acum", "trimite comanda", "plaseaza comanda",
+    "plasati comanda", "finalizeaza comanda", "finalizati comanda", "confirma comanda", "confirma plata",
+    "autorizeaza", "transfera", "sterge", "stergeti", "elimina", "eliminati",
 ];
 
 /// The same for labels that go on: "Send message", "Kup teraz".
@@ -702,15 +724,22 @@ const CONSEQUENTIAL_PREFIXES: &[&str] = &[
     "send ", "delete ", "buy ", "pay ",
     // Polish
     "wyślij ", "opublikuj ", "kup ", "zamawiam ", "zapłać ", "usuń ", "skasuj ",
+    // Romanian, without diacritics
+    "trimite ", "trimiteti ", "publica ", "posteaza ", "cumpara ", "cumparati ", "plateste ", "platiti ",
+    "sterge ", "stergeti ", "elimina ", "eliminati ",
 ];
 
 /// Whether a control with this label sends, publishes, buys or deletes something.
 pub fn is_consequential_label(label: &str) -> bool {
-    let low = label.to_lowercase();
+    // Romanian labels appear with and without diacritics. Other languages keep theirs.
+    let low = buadive_core::romanian::fold(label);
     // "Delete…" and "🗑 Delete"
     let low = low.trim_matches(|c: char| !c.is_alphanumeric());
     // These reorder shapes in drawing apps.
-    if low.starts_with("send to back") || low.starts_with("send backward") {
+    if ["send to back", "send backward", "trimite in spate", "trimite mai in spate", "trimite in plan"]
+        .iter()
+        .any(|p| low.starts_with(p))
+    {
         return false;
     }
     CONSEQUENTIAL_LABELS.contains(&low) || CONSEQUENTIAL_PREFIXES.iter().any(|p| low.starts_with(p))
@@ -718,9 +747,10 @@ pub fn is_consequential_label(label: &str) -> bool {
 
 /// Whether Enter in a text box with this label sends a message or comment.
 pub fn is_message_field(label: &str) -> bool {
-    let low = label.to_lowercase();
-    ["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied"].iter().any(|w| low.contains(w))
-        && !["search", "szukaj"].iter().any(|w| low.contains(w))
+    let low = buadive_core::romanian::fold(label);
+    ["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied", "mesaj", "comentari", "raspun"]
+        .iter().any(|w| low.contains(w))
+        && !["search", "szukaj", "cauta"].iter().any(|w| low.contains(w))
 }
 
 /// Identifies actions that transmit, publish, purchase, or permanently delete so the ExecutionGate
@@ -1007,6 +1037,29 @@ mod tests {
     }
 
     #[test]
+    fn romanian_labels_need_authorization_with_and_without_diacritics() {
+        for label in [
+            "Trimite", "TRIMITE", "Trimiteți", "Trimite mesajul", "Șterge", "Şterge", "Sterge", "Ștergeți definitiv",
+            "🗑 Șterge", "Elimină din coș", "Plătește", "Plateste 120 lei", "Cumpără acum", "Finalizează comanda",
+            "Publică", "Postează", "Comandă",
+        ] {
+            assert!(is_consequential_label(label), "{label}");
+        }
+        for label in [
+            "Anulează", "Trimise", "Mesaje trimise", "Trimite în spate", "Plăți", "Publicații", "Comenzile mele", "Coș",
+            "Răspunde", "Salvează",
+        ] {
+            assert!(!is_consequential_label(label), "{label}");
+        }
+        for label in ["Scrie un mesaj", "Adaugă un comentariu…", "Răspunde-i Anei"] {
+            assert!(is_message_field(label), "{label}");
+        }
+        for label in ["Caută în mesaje", "Căutați mesaje", "Titlu"] {
+            assert!(!is_message_field(label), "{label}");
+        }
+    }
+
+    #[test]
     fn mac_send_and_delete_shortcuts_need_authorization() {
         for keys in ["cmd+enter", "Cmd+Return", "cmd+option+delete", "ctrl+enter"] {
             assert!(is_consequential_step("hotkey", &serde_json::json!({"keys": keys})), "{keys}");
@@ -1055,5 +1108,31 @@ mod tests {
         assert!(p.has_failed());
         // Already-validated seq 1 is still accounted for via last_seq() so caller discards ONLY unexecuted steps!
         assert_eq!(p.last_seq(), 1);
+    }
+
+    #[test]
+    fn long_stream_of_small_records_is_not_rejected_by_cumulative_size() {
+        // Regression: the 256 KiB cap used to bound total stream bytes
+        // because the consumed prefix was never drained, so many small
+        // valid records were rejected mid-stream.
+        let mut p = StreamingActionParser::new();
+        let filler = "x".repeat(1024);
+        let mut actions = 0usize;
+        for seq in 1..=400u64 {
+            let line = format!(
+                "{{\"seq\":{seq},\"op\":\"type_text\",\"text\":\"{filler}\"}}\n"
+            );
+            for event in p.push_chunk(&line) {
+                assert!(
+                    !matches!(event, StreamParseEvent::Rejected { .. }),
+                    "rejected at seq {seq}"
+                );
+                if matches!(event, StreamParseEvent::Action(_)) {
+                    actions += 1;
+                }
+            }
+        }
+        assert_eq!(actions, 400);
+        assert!(!p.has_failed());
     }
 }

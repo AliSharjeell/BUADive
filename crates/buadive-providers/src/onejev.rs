@@ -275,7 +275,8 @@ impl OneJevClient {
         let threads = std::thread::available_parallelism()
             .map(|n| (n.get() / 2).clamp(2, 8))
             .unwrap_or(4);
-        let ngl = std::env::var("BUADIVE_LOCAL_NGL").unwrap_or_else(|_| "0".into());
+        let ngl = std::env::var("BUADIVE_LOCAL_NGL").unwrap_or_else(|_| "99".into());
+        let max_img_tokens = if status.is_unified_vision { "384" } else { "1024" };
 
         let mut args = vec![
             "-m".to_string(),
@@ -302,7 +303,7 @@ impl OneJevClient {
             args.push("--image-min-tokens".into());
             args.push("64".into());
             args.push("--image-max-tokens".into());
-            args.push("1024".into());
+            args.push(max_img_tokens.into());
             true
         } else {
             false
@@ -598,9 +599,25 @@ impl OneJevClient {
         self.post_ril_completion(port, body, started, Some(target_rect)).await
     }
 
-    /// Pre-warms the shared server so the first voice/reflex/vision turn skips model cold-load.
+    /// Pre-warms the shared server and pins the DOM system prompt into KV cache slot 0
+    /// so the very first voice/reflex turn avoids cold-load and system-prompt prefill latency.
     pub async fn warm_up(&self) -> Result<()> {
-        let _ = self.ensure_running().await?;
+        let (port, _, _) = self.ensure_running().await?;
+        let sys_prefix = format!(
+            "<|im_start|>system\n{}<|im_end|>\n",
+            crate::ril::DIVE_VISION_DOM_SYSTEM
+        );
+        let _ = self
+            .http
+            .post(format!("http://127.0.0.1:{port}/completion"))
+            .json(&json!({
+                "prompt": sys_prefix,
+                "n_predict": 0,
+                "cache_prompt": true,
+                "id_slot": 0
+            }))
+            .send()
+            .await;
         Ok(())
     }
 
