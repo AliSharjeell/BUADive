@@ -5,14 +5,16 @@ use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
 use crate::speaker::{SpeakerProfile, SpeakerVerifier};
 use crate::speech_out::SpeechFeedbackGuard;
-use crate::steerer::{classify_speech_signal, IncrementalWordSteerer, SteerDecision};
-use anyhow::{anyhow, Result};
-use buadive_core::{CustomSttApiConfig, SteerEvent, SteerSignal, SteeringHub, SttBackend, VoiceConfig};
+use crate::steerer::{IncrementalWordSteerer, SteerDecision, classify_speech_signal};
+use anyhow::{Result, anyhow};
+use buadive_core::{
+    CustomSttApiConfig, SteerEvent, SteerSignal, SteeringHub, SttBackend, VoiceConfig,
+};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::RwLock;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -68,9 +70,7 @@ enum VoiceCmd {
 /// Enumerates all Windows WASAPI input microphones (deduplicated, with the system default listed first).
 pub fn list_input_devices() -> Vec<String> {
     let host = cpal::default_host();
-    let default_name = host
-        .default_input_device()
-        .and_then(|d| d.name().ok());
+    let default_name = host.default_input_device().and_then(|d| d.name().ok());
     let mut names = Vec::new();
     if let Some(ref def) = default_name {
         names.push(def.clone());
@@ -281,11 +281,8 @@ fn run_with_config(
 ) -> Option<VoiceConfig> {
     speech_guard.set_mode(cfg.feedback_mode);
     let profile = SpeakerProfile::load(&SpeakerProfile::default_path());
-    let speaker_verifier = SpeakerVerifier::new(
-        cfg.speaker_filter_enabled,
-        cfg.speaker_threshold,
-        profile,
-    );
+    let speaker_verifier =
+        SpeakerVerifier::new(cfg.speaker_filter_enabled, cfg.speaker_threshold, profile);
     let custom_backend = cfg.enabled && cfg.stt_backend == SttBackend::CustomApi;
     let mut engine: Option<TranscribeEngine> = None;
     let mut active_backend_label = String::new();
@@ -344,7 +341,9 @@ fn run_with_config(
     let mut quiet_mic = None;
     #[cfg(target_os = "macos")]
     if engine.is_some() && crate::echo::microphone_allowed() {
-        if let Ok(name) = select_input_device(selected_device.as_deref()).and_then(|d| Ok(d.name()?)) {
+        if let Ok(name) =
+            select_input_device(selected_device.as_deref()).and_then(|d| Ok(d.name()?))
+        {
             prepare_quiet_mic(&mut quiet_mic, &name);
         }
     }
@@ -366,7 +365,8 @@ fn run_with_config(
                 }
                 match TranscribeEngine::load_for_voice(cfg) {
                     Ok(eng) => {
-                        let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                        let label =
+                            format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
                         tracing::info!("Reloaded local STT on shortcut wake: {}", label);
                         active_backend_label = label.clone();
                         engine = Some(eng);
@@ -479,7 +479,9 @@ fn run_with_config(
                 }
                 Ok(ListenExit::Muted) => {
                     #[cfg(target_os = "linux")]
-                    { *user_activated = false; }
+                    {
+                        *user_activated = false;
+                    }
                     let mut st = ui.write();
                     st.listening = false;
                     st.rms_level = 0.0;
@@ -518,7 +520,9 @@ fn run_with_config(
                 cmd_rx.recv_timeout(remaining)
             }
         } else {
-            cmd_rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            cmd_rx
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         };
 
         match cmd_res {
@@ -546,7 +550,9 @@ fn run_with_config(
             Ok(VoiceCmd::StartListening) => {
                 if custom_backend || engine.is_some() || (unloaded_for_idle && cfg.enabled) {
                     #[cfg(target_os = "linux")]
-                    { *user_activated = true; }
+                    {
+                        *user_activated = true;
+                    }
                     listening_flag.store(true, Ordering::SeqCst);
                 } else {
                     listening_flag.store(false, Ordering::SeqCst);
@@ -557,7 +563,9 @@ fn run_with_config(
             }
             Ok(VoiceCmd::StopListening) => {
                 #[cfg(target_os = "linux")]
-                { *user_activated = false; }
+                {
+                    *user_activated = false;
+                }
                 idle_since = Instant::now();
                 listening_flag.store(false, Ordering::SeqCst);
                 let mut st = ui.write();
@@ -576,7 +584,9 @@ fn prepare_quiet_mic(mic: &mut Option<crate::echo::QuietMic>, name: &str) {
     if mic.as_ref().is_none_or(|m| !m.fits(name)) {
         *mic = None;
         *mic = crate::echo::QuietMic::new(name)
-            .inspect_err(|e| tracing::warn!("The Mac's own sound can't be left out of the microphone: {e:#}"))
+            .inspect_err(|e| {
+                tracing::warn!("The Mac's own sound can't be left out of the microphone: {e:#}")
+            })
             .ok();
     }
 }
@@ -663,9 +673,13 @@ fn build_resampled_input_stream(
 
 /// Keeps the microphone on until it is dropped.
 enum OpenMic {
-    Shared { _stream: cpal::Stream },
+    Shared {
+        _stream: cpal::Stream,
+    },
     #[cfg(windows)]
-    Raw { _mic: crate::raw_mic::RawMic },
+    Raw {
+        _mic: crate::raw_mic::RawMic,
+    },
 }
 
 /// Starts the microphone without the driver's effects.
@@ -683,14 +697,20 @@ fn start_raw_mic(dev_name: &str) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> 
     })?;
     tracing::info!(
         "Always-listening mic started without driver effects: {} ({}Hz, {}ch)",
-        dev_name, mic.sample_rate, mic.channels
+        dev_name,
+        mic.sample_rate,
+        mic.channels
     );
     Ok((OpenMic::Raw { _mic: mic }, pcm_rx))
 }
 
 /// Starts the microphone as it is, with whatever it hears.
 #[cfg_attr(not(windows), allow(unused_variables))]
-fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
+fn start_plain_mic(
+    device: &cpal::Device,
+    dev_name: &str,
+    raw: bool,
+) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
     #[cfg(windows)]
     if raw {
         match start_raw_mic(dev_name) {
@@ -746,7 +766,11 @@ fn run_continuous_listening(
         quiet_mic.as_mut().map(|mic| mic.listen()).transpose()?
     };
     #[cfg(target_os = "macos")]
-    let plain = if quiet.is_none() { Some(start_plain_mic(&device, &dev_name, raw_microphone)?) } else { None };
+    let plain = if quiet.is_none() {
+        Some(start_plain_mic(&device, &dev_name, raw_microphone)?)
+    } else {
+        None
+    };
     #[cfg(not(target_os = "macos"))]
     let plain = Some(start_plain_mic(&device, &dev_name, raw_microphone)?);
     let pcm_rx = plain.as_ref().map(|(_, rx)| rx);
@@ -768,7 +792,11 @@ fn run_continuous_listening(
     #[cfg(target_os = "linux")]
     let mut active_at_onset = false;
     #[cfg(target_os = "linux")]
-    let mut partials = PartialCapture { hub, event: None, prepared: false };
+    let mut partials = PartialCapture {
+        hub,
+        event: None,
+        prepared: false,
+    };
     let mut stream_active = false;
     let mut last_partial = String::new();
     let mut speech_frames = 0usize;
@@ -800,7 +828,9 @@ fn run_continuous_listening(
                 }
                 VoiceCmd::StartListening => {
                     #[cfg(target_os = "linux")]
-                    { *user_activated = true; }
+                    {
+                        *user_activated = true;
+                    }
                 }
             }
         }
@@ -849,7 +879,9 @@ fn run_continuous_listening(
             {
                 let mut st = ui.write();
                 #[cfg(target_os = "linux")]
-                if voiced { st.last_voice_frame = Some(Instant::now()); }
+                if voiced {
+                    st.last_voice_frame = Some(Instant::now());
+                }
                 st.rms_level = rms;
                 st.waveform.rotate_left(1);
                 st.waveform[15] = (rms * 32.0).clamp(0.06, 1.0);
@@ -916,24 +948,34 @@ fn run_continuous_listening(
                     let previous = std::mem::take(&mut last_partial);
                     last_partial = trimmed.to_string();
                     #[cfg(not(target_os = "linux"))]
-                    { ui.write().partial_transcript = last_partial.clone(); }
+                    {
+                        ui.write().partial_transcript = last_partial.clone();
+                    }
 
                     let confirming = confirm_intercept.load(Ordering::Relaxed);
                     let stop = !confirming && is_immediate_stop(&last_partial);
-                    let blocked = confirming || stop || speech_guard.is_likely_self_echo(&last_partial, false)
+                    let blocked = confirming
+                        || stop
+                        || speech_guard.is_likely_self_echo(&last_partial, false)
                         || speech_epoch != hub.cancel_epoch();
                     #[cfg(target_os = "linux")]
-                    let steering = partials.on_partial(ui, steerer, &previous, trimmed, PartialFrame {
-                        blocked: blocked || speaker_verifier.requires_verification(),
-                        user_activated: *user_activated,
-                        active_at_onset,
-                        speech_epoch,
-                        session,
-                        utterance,
-                        session_samples_16k,
-                        utterance_onset_ms,
-                        last_voiced_ms,
-                    });
+                    let steering = partials.on_partial(
+                        ui,
+                        steerer,
+                        &previous,
+                        trimmed,
+                        PartialFrame {
+                            blocked: blocked || speaker_verifier.requires_verification(),
+                            user_activated: *user_activated,
+                            active_at_onset,
+                            speech_epoch,
+                            session,
+                            utterance,
+                            session_samples_16k,
+                            utterance_onset_ms,
+                            last_voiced_ms,
+                        },
+                    );
                     #[cfg(not(target_os = "linux"))]
                     let steering = !blocked;
 
@@ -970,9 +1012,8 @@ fn run_continuous_listening(
                             // Keep the whole completed phrase when deciding whether
                             // an active task should be interrupted. A three-word
                             // prefix can lose the action in "and then please open…".
-                            let (decision, signal) = steerer.on_partial_adaptive(
-                                &steerer_input, cfg!(target_os = "linux"),
-                            );
+                            let (decision, signal) = steerer
+                                .on_partial_adaptive(&steerer_input, cfg!(target_os = "linux"));
                             match decision {
                                 SteerDecision::Stop { .. } => {
                                     hub.request_cancel();
@@ -995,13 +1036,18 @@ fn run_continuous_listening(
                                         ev = ev.with_last_voiced_ms(lv);
                                     }
                                     #[cfg(target_os = "linux")]
-                                    { ev.queued_epoch = Some(speech_epoch); }
+                                    {
+                                        ev.queued_epoch = Some(speech_epoch);
+                                    }
                                     hub.send(ev);
                                     break;
                                 }
                                 SteerDecision::PrepareSession { raw } => {
                                     #[cfg(target_os = "linux")]
-                                    let raw = { let _ = raw; String::new() };
+                                    let raw = {
+                                        let _ = raw;
+                                        String::new()
+                                    };
                                     let mut ev = SteerEvent::prepare_session(raw)
                                         .in_session(session)
                                         .in_utterance(utterance)
@@ -1010,7 +1056,9 @@ fn run_continuous_listening(
                                         ev = ev.with_speech_onset_ms(onset);
                                     }
                                     #[cfg(target_os = "linux")]
-                                    { ev.queued_epoch = Some(speech_epoch); }
+                                    {
+                                        ev.queued_epoch = Some(speech_epoch);
+                                    }
                                     hub.send(ev);
                                     break;
                                 }
@@ -1024,8 +1072,7 @@ fn run_continuous_listening(
                                     // just the name and an unstable word. Re-evaluate the
                                     // actual dispatched text before the planner sees it.
                                     #[cfg(target_os = "linux")]
-                                    if !crate::audience::can_steer_early(&full, hub.task_active())
-                                    {
+                                    if !crate::audience::can_steer_early(&full, hub.task_active()) {
                                         steerer.reset();
                                         break;
                                     }
@@ -1056,7 +1103,9 @@ fn run_continuous_listening(
                                         ev = ev.with_last_voiced_ms(lv);
                                     }
                                     #[cfg(target_os = "linux")]
-                                    { ev.queued_epoch = Some(speech_epoch); }
+                                    {
+                                        ev.queued_epoch = Some(speech_epoch);
+                                    }
                                     hub.send(ev);
                                 }
                                 SteerDecision::None | SteerDecision::Finalize { .. } => break,
@@ -1072,9 +1121,13 @@ fn run_continuous_listening(
             // pause for dictation, incomplete commands and in-flight changes.
             // Still run the normal speaker, audience, echo and epoch checks.
             #[cfg(target_os = "linux")]
-            let navigation_done = !active_at_onset && quiet_frames == 13 && silence_limit == 780 / 32
-                && !confirm_intercept.load(Ordering::Relaxed) && !hub.task_active()
-                && !steerer.has_started() && stt.decoded_through_pause()
+            let navigation_done = !active_at_onset
+                && quiet_frames == 13
+                && silence_limit == 780 / 32
+                && !confirm_intercept.load(Ordering::Relaxed)
+                && !hub.task_active()
+                && !steerer.has_started()
+                && stt.decoded_through_pause()
                 && !crate::audience::side_conversation(&last_partial)
                 && hub.accepts_short_pause(&last_partial);
             #[cfg(not(target_os = "linux"))]
@@ -1092,7 +1145,9 @@ fn run_continuous_listening(
                 // A task can end while the final decode is still running.
                 // An aside heard during that task must not become a new goal.
                 #[cfg(target_os = "linux")]
-                let in_audience = |text| crate::audience::accept_final(text, active_at_onset || hub.task_active());
+                let in_audience = |text| {
+                    crate::audience::accept_final(text, active_at_onset || hub.task_active())
+                };
                 #[cfg(not(target_os = "linux"))]
                 let in_audience = |_: &str| true;
 
@@ -1106,8 +1161,13 @@ fn run_continuous_listening(
                         ui.write().partial_transcript.clear();
                     }
                 } else if cfg!(target_os = "linux") && is_cancel_command(&chosen_raw) {
-                    if speech_epoch == hub.cancel_epoch() { hub.request_cancel(); }
-                } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) && in_audience(&chosen_raw) {
+                    if speech_epoch == hub.cancel_epoch() {
+                        hub.request_cancel();
+                    }
+                } else if !chosen_raw.is_empty()
+                    && !is_filler_noise(&chosen_raw)
+                    && in_audience(&chosen_raw)
+                {
                     let is_stop = !cfg!(target_os = "linux") && is_cancel_command(&chosen_raw);
                     let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
                     let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);
@@ -1147,7 +1207,9 @@ fn run_continuous_listening(
                         // Stop must also suppress a late confirmation after cancellation.
                     } else if let Some(fin) = steerer.finalize_utterance(&chosen) {
                         #[cfg(target_os = "linux")]
-                        { ui.write().last_heard = chosen.clone(); }
+                        {
+                            ui.write().last_heard = chosen.clone();
+                        }
                         let mut ev = final_event(fin)
                             .in_session(session)
                             .in_utterance(utterance)
@@ -1304,7 +1366,9 @@ fn run_custom_continuous_listening(
                 }
                 VoiceCmd::StartListening => {
                     #[cfg(target_os = "linux")]
-                    { *user_activated = true; }
+                    {
+                        *user_activated = true;
+                    }
                 }
             }
         }
@@ -1418,13 +1482,11 @@ fn run_custom_continuous_listening(
             )) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full((_, _, _, _, _))) => {
-                    ui.write().last_error = Some(
-                        "Remote STT queue is full; this utterance was dropped.".into(),
-                    );
+                    ui.write().last_error =
+                        Some("Remote STT queue is full; this utterance was dropped.".into());
                 }
                 Err(mpsc::TrySendError::Disconnected((_, _, _, _, _))) => {
-                    ui.write().last_error =
-                        Some("Remote STT worker stopped unexpectedly.".into());
+                    ui.write().last_error = Some("Remote STT worker stopped unexpectedly.".into());
                 }
             }
             utterance_pcm = Vec::with_capacity(32_000);
@@ -1622,8 +1684,15 @@ impl PartialCapture<'_> {
         }
         if let Some(head) = audience::navigation_head(previous, text, frame.user_activated)
             && self.hub.accepts_early_navigation(&head)
-            && let (SteerDecision::EmitPartial { full, delta, word_count, .. }, _) =
-                steerer.on_partial_adaptive(&format!("{head} "), true)
+            && let (
+                SteerDecision::EmitPartial {
+                    full,
+                    delta,
+                    word_count,
+                    ..
+                },
+                _,
+            ) = steerer.on_partial_adaptive(&format!("{head} "), true)
             && full == head
         {
             let mut ev = SteerEvent::voice_partial(full, delta, word_count)
@@ -1633,11 +1702,16 @@ impl PartialCapture<'_> {
                 .with_intent_generation(self.hub.intent_generation())
                 .with_audio_sample_offset(frame.session_samples_16k)
                 .with_signal(SteerSignal::DirectLocal);
-            if let Some(t) = frame.utterance_onset_ms { ev = ev.with_speech_onset_ms(t); }
-            if let Some(t) = frame.last_voiced_ms { ev = ev.with_last_voiced_ms(t); }
+            if let Some(t) = frame.utterance_onset_ms {
+                ev = ev.with_speech_onset_ms(t);
+            }
+            if let Some(t) = frame.last_voiced_ms {
+                ev = ev.with_last_voiced_ms(t);
+            }
             ev.queued_epoch = Some(frame.speech_epoch);
             let mut end = SteerEvent::utterance_end(head, word_count, ev.revision + 1)
-                .in_session(frame.session).in_utterance(frame.utterance);
+                .in_session(frame.session)
+                .in_utterance(frame.utterance);
             end.queued_epoch = Some(frame.speech_epoch);
             self.event = Some(end);
             self.hub.send(ev);
@@ -1677,11 +1751,21 @@ fn idle_microphone_shows_the_request_then_dispatches_one_navigation() {
     let mut rx = hub.subscribe();
     let ui = RwLock::new(VoiceUiState::default());
     let mut steerer = IncrementalWordSteerer::new(3);
-    let mut partials = PartialCapture { hub: &hub, event: None, prepared: false };
+    let mut partials = PartialCapture {
+        hub: &hub,
+        event: None,
+        prepared: false,
+    };
     let frame = PartialFrame {
-        blocked: false, user_activated: true, active_at_onset: false,
-        speech_epoch: hub.cancel_epoch(), session: 31, utterance: 32, session_samples_16k: 8000,
-        utterance_onset_ms: Some(20), last_voiced_ms: Some(500),
+        blocked: false,
+        user_activated: true,
+        active_at_onset: false,
+        speech_epoch: hub.cancel_epoch(),
+        session: 31,
+        utterance: 32,
+        session_samples_16k: 8000,
+        utterance_onset_ms: Some(20),
+        last_voiced_ms: Some(500),
     };
     let first = "Open YouTube";
     let boundary = "Open YouTube and";
@@ -1704,7 +1788,12 @@ fn idle_microphone_shows_the_request_then_dispatches_one_navigation() {
     assert!(rx.try_recv().is_err());
     let fin = steerer.finalize_utterance(request).unwrap();
     assert_eq!(fin.delta.as_deref(), Some("and search for cats"));
-    partials.send_final(final_event(fin).in_session(frame.session).in_utterance(frame.utterance), frame.speech_epoch);
+    partials.send_final(
+        final_event(fin)
+            .in_session(frame.session)
+            .in_utterance(frame.utterance),
+        frame.speech_epoch,
+    );
     partials.finish();
     let end = rx.try_recv().unwrap();
     assert!(end.extends(&nav) && end.is_final && end.revision > nav.revision);
@@ -1719,11 +1808,21 @@ fn idle_navigation_requires_a_manual_mic_and_accepted_speech() {
     let mut rx = hub.subscribe();
     let ui = RwLock::new(VoiceUiState::default());
     let mut steerer = IncrementalWordSteerer::new(3);
-    let mut partials = PartialCapture { hub: &hub, event: None, prepared: false };
+    let mut partials = PartialCapture {
+        hub: &hub,
+        event: None,
+        prepared: false,
+    };
     let frame = PartialFrame {
-        blocked: false, user_activated: true, active_at_onset: false,
-        speech_epoch: hub.cancel_epoch(), session: 31, utterance: 32, session_samples_16k: 8000,
-        utterance_onset_ms: None, last_voiced_ms: None,
+        blocked: false,
+        user_activated: true,
+        active_at_onset: false,
+        speech_epoch: hub.cancel_epoch(),
+        session: 31,
+        utterance: 32,
+        session_samples_16k: 8000,
+        utterance_onset_ms: None,
+        last_voiced_ms: None,
     };
     let aside = "I told him to open YouTube";
     for active in [true, false] {
@@ -1735,9 +1834,27 @@ fn idle_navigation_requires_a_manual_mic_and_accepted_speech() {
     }
     let first = "Open YouTube";
     let next = "Open YouTube and";
-    assert!(!partials.on_partial(&ui, &mut steerer, first, next, PartialFrame { blocked: true, ..frame }));
+    assert!(!partials.on_partial(
+        &ui,
+        &mut steerer,
+        first,
+        next,
+        PartialFrame {
+            blocked: true,
+            ..frame
+        }
+    ));
     assert!(ui.read().partial_transcript.is_empty() && rx.try_recv().is_err());
-    assert!(!partials.on_partial(&ui, &mut steerer, first, next, PartialFrame { user_activated: false, ..frame }));
+    assert!(!partials.on_partial(
+        &ui,
+        &mut steerer,
+        first,
+        next,
+        PartialFrame {
+            user_activated: false,
+            ..frame
+        }
+    ));
     assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::PrepareSession);
     assert!(ui.read().partial_transcript.is_empty() && rx.try_recv().is_err());
     assert!(!partials.on_partial(&ui, &mut steerer, "", "Delete the file", frame));
@@ -1757,7 +1874,11 @@ fn interrupted_navigation_seals_the_clause_once_unless_stopped() {
     let pending = || {
         let mut event = SteerEvent::utterance_end("go to workspace two", 4, 2);
         event.queued_epoch = Some(hub.cancel_epoch());
-        PartialCapture { hub: &hub, event: Some(event), prepared: false }
+        PartialCapture {
+            hub: &hub,
+            event: Some(event),
+            prepared: false,
+        }
     };
     let mut end = pending();
     end.finish();
@@ -1778,10 +1899,22 @@ use self::is_cancel_command as is_immediate_stop;
 fn is_immediate_stop(text: &str) -> bool {
     // A provisional "wait" or "never mind" can introduce a correction.
     // Cancelling the utterance here would discard everything after it.
-    let clean = text.trim().trim_end_matches(['.', '!', '?', ',']).to_lowercase();
-    !matches!(clean.as_str(), "wait" | "hold on" | "hold up" | "never mind" | "nevermind"
-        | "cancel that" | "forget it" | "dont do that" | "don't do that")
-        && is_cancel_command(text)
+    let clean = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', ','])
+        .to_lowercase();
+    !matches!(
+        clean.as_str(),
+        "wait"
+            | "hold on"
+            | "hold up"
+            | "never mind"
+            | "nevermind"
+            | "cancel that"
+            | "forget it"
+            | "dont do that"
+            | "don't do that"
+    ) && is_cancel_command(text)
 }
 
 #[cfg(target_os = "linux")]
@@ -1789,7 +1922,14 @@ fn is_immediate_stop(text: &str) -> bool {
 fn wait_for_a_possible_correction_but_stop_immediately() {
     assert!(!is_immediate_stop("Wait,"));
     assert!(!is_immediate_stop("Never mind."));
-    for text in ["Stop", "Cancel!", "Skydive, stop!", "Stop nu", "Afbryd", "Hej Skydive, annuller"] {
+    for text in [
+        "Stop",
+        "Cancel!",
+        "Skydive, stop!",
+        "Stop nu",
+        "Afbryd",
+        "Hej Skydive, annuller",
+    ] {
         assert!(is_immediate_stop(text), "{text}");
     }
     assert!(!is_immediate_stop("Don't stop"));
@@ -1816,59 +1956,149 @@ fn is_cancel_command(text: &str) -> bool {
     let mut command = clean.as_str();
     let prefixes = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].into_iter();
     #[cfg(target_os = "linux")]
-    let prefixes = prefixes.chain(["skydive ", "sky dive ", "bua dive ", "buadive ", "dive ", "hej ", "nej "]);
+    let prefixes = prefixes.chain([
+        "skydive ",
+        "sky dive ",
+        "bua dive ",
+        "buadive ",
+        "dive ",
+        "hej ",
+        "nej ",
+    ]);
     while let Some(rest) = prefixes.clone().find_map(|p| command.strip_prefix(p)) {
         command = rest.trim_start();
     }
     let command = command.strip_suffix(" please").unwrap_or(command);
     #[cfg(target_os = "linux")]
-    if matches!(command, "never mind" | "nevermind" | "forget it" | "lets stop"
-        | "cancel all" | "stop everything" | "stop doing that" | "stop right now"
-        | "dont do that" | "dont do it" | "do not do that" | "dont click" | "dont send it"
-        | "i said stop" | "afbryd" | "annuller" | "stop nu" | "stop lige" | "stop det" | "stop alt")
-    {
+    if matches!(
+        command,
+        "never mind"
+            | "nevermind"
+            | "forget it"
+            | "lets stop"
+            | "cancel all"
+            | "stop everything"
+            | "stop doing that"
+            | "stop right now"
+            | "dont do that"
+            | "dont do it"
+            | "do not do that"
+            | "dont click"
+            | "dont send it"
+            | "i said stop"
+            | "afbryd"
+            | "annuller"
+            | "stop nu"
+            | "stop lige"
+            | "stop det"
+            | "stop alt"
+    ) {
         return true;
     }
-    matches!(command, "stop" | "cancel" | "abort" | "stop now" | "cancel that" | "stop it" | "stop that" | "stop this"
-        | "stop stop" | "stop stop stop" | "stop drawing" | "stop typing" | "stop clicking" | "cancel it" | "cancel this")
+    matches!(
+        command,
+        "stop"
+            | "cancel"
+            | "abort"
+            | "stop now"
+            | "cancel that"
+            | "stop it"
+            | "stop that"
+            | "stop this"
+            | "stop stop"
+            | "stop stop stop"
+            | "stop drawing"
+            | "stop typing"
+            | "stop clicking"
+            | "cancel it"
+            | "cancel this"
+    )
 }
 
 #[test]
 fn natural_stop_phrases_cancel_but_other_uses_of_stop_do_not() {
-    for text in ["Stop.", "Okay, stop.", "No, wait, stop it!", "Stop please", "stop drawing"] {
+    for text in [
+        "Stop.",
+        "Okay, stop.",
+        "No, wait, stop it!",
+        "Stop please",
+        "stop drawing",
+    ] {
         assert!(is_cancel_command(text), "{text}");
     }
-    for text in ["Hey Skydive, stop!", "Wait!", "Never mind.", "Don't do that", "Stop everything"] {
+    for text in [
+        "Hey Skydive, stop!",
+        "Wait!",
+        "Never mind.",
+        "Don't do that",
+        "Stop everything",
+    ] {
         assert_eq!(is_cancel_command(text), cfg!(target_os = "linux"), "{text}");
     }
-    for text in ["Stop the music", "Don't stop", "Open the bus stop page", "Okay"] {
+    for text in [
+        "Stop the music",
+        "Don't stop",
+        "Open the bus stop page",
+        "Okay",
+    ] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }
 
 #[test]
 fn indonesian_stop_words_cancel_but_requests_that_contain_them_do_not() {
-    for text in ["Berhenti.", "Berhenti, berhenti!", "Oke, stop dulu.", "Tolong hentikan", "Batal."] {
+    for text in [
+        "Berhenti.",
+        "Berhenti, berhenti!",
+        "Oke, stop dulu.",
+        "Tolong hentikan",
+        "Batal.",
+    ] {
         assert!(is_cancel_command(text), "{text}");
     }
-    for text in ["Jangan berhenti", "Jangan tutup jendela", "Batalkan", "Batalkan pesanan ini", "Berhenti berlangganan", "Tunggu"] {
+    for text in [
+        "Jangan berhenti",
+        "Jangan tutup jendela",
+        "Batalkan",
+        "Batalkan pesanan ini",
+        "Berhenti berlangganan",
+        "Tunggu",
+    ] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }
 
 #[test]
 fn romanian_stop_words_cancel_but_requests_that_contain_them_do_not() {
-    for text in ["Oprește.", "Oprește-te!", "Opreste", "Gata, oprește-te, te rog.", "Ajunge!", "Anulare"] {
+    for text in [
+        "Oprește.",
+        "Oprește-te!",
+        "Opreste",
+        "Gata, oprește-te, te rog.",
+        "Ajunge!",
+        "Anulare",
+    ] {
         assert!(is_cancel_command(text), "{text}");
     }
-    for text in ["Nu te opri", "Oprește muzica", "Anulează", "Anulează comanda", "Așteaptă", "Nu închide fereastra"] {
+    for text in [
+        "Nu te opri",
+        "Oprește muzica",
+        "Anulează",
+        "Anulează comanda",
+        "Așteaptă",
+        "Nu închide fereastra",
+    ] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }
 
 #[cfg(test)]
 fn same_transcript(a: &str, b: &str) -> bool {
-    let normalized = |s: &str| s.trim().trim_end_matches(['.', '?', '!', ',']).to_lowercase();
+    let normalized = |s: &str| {
+        s.trim()
+            .trim_end_matches(['.', '?', '!', ','])
+            .to_lowercase()
+    };
     normalized(a) == normalized(b)
 }
 

@@ -119,7 +119,11 @@ impl IncrementalWordSteerer {
     /// - "Uh, can you..." -> PrepareSession once per utterance (0 planning turns!)
     /// - Complete 2-word local commands ("Open Calculator ", "Scroll down.") -> dispatch early!
     /// - Ordinary speech -> stride (~3 words) with clean revision numbering.
-    pub fn on_partial_adaptive(&mut self, raw_text: &str, require_word_boundary: bool) -> (SteerDecision, SteerSignal) {
+    pub fn on_partial_adaptive(
+        &mut self,
+        raw_text: &str,
+        require_word_boundary: bool,
+    ) -> (SteerDecision, SteerSignal) {
         let trimmed = raw_text.trim();
         if trimmed.is_empty() {
             return (SteerDecision::None, SteerSignal::Speech);
@@ -128,17 +132,29 @@ impl IncrementalWordSteerer {
         match signal {
             SteerSignal::Stop => {
                 self.revision += 1;
-                return (SteerDecision::Stop { raw: trimmed.to_string() }, SteerSignal::Stop);
+                return (
+                    SteerDecision::Stop {
+                        raw: trimmed.to_string(),
+                    },
+                    SteerSignal::Stop,
+                );
             }
             SteerSignal::Hold => {
                 self.revision += 1;
-                return (SteerDecision::Hold { raw: trimmed.to_string() }, SteerSignal::Hold);
+                return (
+                    SteerDecision::Hold {
+                        raw: trimmed.to_string(),
+                    },
+                    SteerSignal::Hold,
+                );
             }
             SteerSignal::PrepareSession => {
                 if !self.prepared_emitted && !self.has_started {
                     self.prepared_emitted = true;
                     return (
-                        SteerDecision::PrepareSession { raw: trimmed.to_string() },
+                        SteerDecision::PrepareSession {
+                            raw: trimmed.to_string(),
+                        },
                         SteerSignal::PrepareSession,
                     );
                 }
@@ -147,9 +163,10 @@ impl IncrementalWordSteerer {
             SteerSignal::DirectLocal if !self.has_started => {
                 let has_boundary = raw_text.ends_with(char::is_whitespace)
                     || raw_text.ends_with(['.', '!', '?', ',']);
-                let words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
-                let agreed_twice = !words.is_empty()
-                    && normalized_tokens_eq(&words, &self.prev_hypothesis_words);
+                let words: Vec<String> =
+                    trimmed.split_whitespace().map(|s| s.to_string()).collect();
+                let agreed_twice =
+                    !words.is_empty() && normalized_tokens_eq(&words, &self.prev_hypothesis_words);
                 if (has_boundary || agreed_twice) && words.len() >= 2 && words.len() < self.stride {
                     self.prev_hypothesis_words = words.clone();
                     self.stable_prefix_words = words.clone();
@@ -263,8 +280,8 @@ impl IncrementalWordSteerer {
         // OR when streaming subword ASR partials (e.g. "Open Google Do" -> wait until "Docs" completes!).
         // If two successive hypotheses agreed verbatim on the full token list, treat the final
         // token as closed too (D4.1 §2).
-        let has_boundary = raw_text.ends_with(char::is_whitespace)
-            || raw_text.ends_with(['.', '!', '?', ',']);
+        let has_boundary =
+            raw_text.ends_with(char::is_whitespace) || raw_text.ends_with(['.', '!', '?', ',']);
         let hold_trailing = !has_boundary && (require_word_boundary || !prev_hyp_eq);
         let complete_words: &[String] = if hold_trailing {
             if all_words.len() <= 1 {
@@ -309,7 +326,9 @@ impl IncrementalWordSteerer {
         // to the utterance, even when one decoder update crosses two boundaries.
         let complete_words = if require_word_boundary {
             complete_words
-        } else if !self.has_started && !has_actionable_starter(&complete_words[..prev_len + self.stride]) {
+        } else if !self.has_started
+            && !has_actionable_starter(&complete_words[..prev_len + self.stride])
+        {
             // Skip pure conversational filler ("Uh, can you") AND bare objectless verbs
             // ("Can you open", "Can you draw") so Turn 1 always fires with the first real target!
             if !has_actionable_starter(complete_words) {
@@ -506,9 +525,20 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     }
 
     #[cfg(not(target_os = "linux"))]
-    if matches!(text, "wait" | "hold on" | "wait a second" | "hold up" | "actually")
-        || ["wait,", "wait ", "hold on", "actually,", "actually ", "no, wait", "no wait"]
-            .iter().any(|p| text.starts_with(p))
+    if matches!(
+        text,
+        "wait" | "hold on" | "wait a second" | "hold up" | "actually"
+    ) || [
+        "wait,",
+        "wait ",
+        "hold on",
+        "actually,",
+        "actually ",
+        "no, wait",
+        "no wait",
+    ]
+    .iter()
+    .any(|p| text.starts_with(p))
     {
         return SteerSignal::Hold;
     }
@@ -517,33 +547,66 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     {
         // A correction with a payload must reach the agenda. A Hold ends the
         // current turn, so using it for "actually, use Chrome" loses the request.
-        if matches!(text, "wait" | "hold on" | "wait a second" | "hold up" | "actually"
-            | "no, wait" | "no wait" | "wait a minute" | "wait a moment" | "wait please")
-            || text.starts_with("hold on ")
+        if matches!(
+            text,
+            "wait"
+                | "hold on"
+                | "wait a second"
+                | "hold up"
+                | "actually"
+                | "no, wait"
+                | "no wait"
+                | "wait a minute"
+                | "wait a moment"
+                | "wait please"
+        ) || text.starts_with("hold on ")
             || text.strip_prefix("wait").is_some_and(|tail| {
-                tail.starts_with([' ', ',']) && (translated.is_some()
-                    || matches!(tail.trim_start_matches([' ', ',']), "pause" | "pause it" | "stop" | "not that" | "no"))
+                tail.starts_with([' ', ','])
+                    && (translated.is_some()
+                        || matches!(
+                            tail.trim_start_matches([' ', ',']),
+                            "pause" | "pause it" | "stop" | "not that" | "no"
+                        ))
             })
         {
             return SteerSignal::Hold;
         }
-        if ["actually ", "actually, ", "wait, ", "wait ", "no, wait ", "no, wait, "]
-            .iter().any(|p| text.starts_with(p))
+        if [
+            "actually ",
+            "actually, ",
+            "wait, ",
+            "wait ",
+            "no, wait ",
+            "no, wait, ",
+        ]
+        .iter()
+        .any(|p| text.starts_with(p))
         {
             return SteerSignal::Speech;
         }
     }
 
-    if ["while that loads", "while it loads", "while that's loading", "while that is loading", "in the meantime"]
-        .iter()
-        .any(|p| text.starts_with(p) || text.contains(&format!(" {p}")))
+    if [
+        "while that loads",
+        "while it loads",
+        "while that's loading",
+        "while that is loading",
+        "in the meantime",
+    ]
+    .iter()
+    .any(|p| text.starts_with(p) || text.contains(&format!(" {p}")))
     {
         return SteerSignal::ParallelPrep;
     }
 
-    if ["and then ", "after that ", "after that, ", "then after that "]
-        .iter()
-        .any(|p| text.starts_with(p) || text.contains(&format!(" {p}")))
+    if [
+        "and then ",
+        "after that ",
+        "after that, ",
+        "then after that ",
+    ]
+    .iter()
+    .any(|p| text.starts_with(p) || text.contains(&format!(" {p}")))
     {
         return SteerSignal::AppendDependency;
     }
@@ -598,7 +661,10 @@ fn is_complete_two_word_local(text: &str) -> bool {
     if v == "scroll" && matches!(target, "up" | "down" | "left" | "right") {
         return true;
     }
-    matches!((v, target), ("pause", "it") | ("pause", "video") | ("play", "it"))
+    matches!(
+        (v, target),
+        ("pause", "it") | ("pause", "video") | ("play", "it")
+    )
 }
 
 pub(crate) fn has_actionable_content(words: &[String]) -> bool {
@@ -617,99 +683,99 @@ fn is_filler_word(clean: &str) -> bool {
         || buadive_core::arabic::is_filler(clean)
         || buadive_core::romanian::is_filler(clean)
         || matches!(
-        clean,
-        "uh" | "um"
-            | "erm"
-            | "ah"
-            | "oh"
-            | "hmm"
-            | "hm"
-            | "like"
-            | "can"
-            | "could"
-            | "would"
-            | "you"
-            | "please"
-            | "hey"
-            | "and"
-            | "so"
-            | "well"
-            | "know"
-            | "i"
-            | "youre"
-            | "were"
-            | "just"
-            | "want"
-            | "to"
-            | "what"
-            | "whats"
-            | "how"
-            | "okay"
-            | "ok"
-            | "actually"
-            | "the"
-            | "a"
-            | "an"
-            | "on"
-            | "in"
-            | "at"
-            | "of"
-            | "as"
-            | "is"
-            | "it"
-            | "have"
-            | "my"
-            | "this"
-            | "that"
-            | "thats"
-            | "also"
-            | "here"
-            | "there"
-            | "theres"
-            | "but"
-            | "if"
-            | "or"
-            | "for"
-            | "with"
-            | "nah"
-            | "mean"
-            | "meant"
-            | "didnt"
-            | "without"
-            | "put"
-            | "go"
-            | "get"
-            | "make"
-            | "take"
-            | "one"
-            | "no"
-            | "now"
-            | "let"
-            | "me"
-            | "us"
-            | "we"
-            | "do"
-            | "does"
-            | "did"
-            | "some"
-            | "then"
-            | "its"
-            | "im"
-            | "cool"
-            | "nice"
-            | "great"
-            | "alright"
-            | "all"
-            | "right"
-            | "yeah"
-            | "yes"
-            | "yep"
-            | "yup"
-            | "bro"
-            | "man"
-            | "yo"
-            | "wait"
-    )
+            clean,
+            "uh" | "um"
+                | "erm"
+                | "ah"
+                | "oh"
+                | "hmm"
+                | "hm"
+                | "like"
+                | "can"
+                | "could"
+                | "would"
+                | "you"
+                | "please"
+                | "hey"
+                | "and"
+                | "so"
+                | "well"
+                | "know"
+                | "i"
+                | "youre"
+                | "were"
+                | "just"
+                | "want"
+                | "to"
+                | "what"
+                | "whats"
+                | "how"
+                | "okay"
+                | "ok"
+                | "actually"
+                | "the"
+                | "a"
+                | "an"
+                | "on"
+                | "in"
+                | "at"
+                | "of"
+                | "as"
+                | "is"
+                | "it"
+                | "have"
+                | "my"
+                | "this"
+                | "that"
+                | "thats"
+                | "also"
+                | "here"
+                | "there"
+                | "theres"
+                | "but"
+                | "if"
+                | "or"
+                | "for"
+                | "with"
+                | "nah"
+                | "mean"
+                | "meant"
+                | "didnt"
+                | "without"
+                | "put"
+                | "go"
+                | "get"
+                | "make"
+                | "take"
+                | "one"
+                | "no"
+                | "now"
+                | "let"
+                | "me"
+                | "us"
+                | "we"
+                | "do"
+                | "does"
+                | "did"
+                | "some"
+                | "then"
+                | "its"
+                | "im"
+                | "cool"
+                | "nice"
+                | "great"
+                | "alright"
+                | "all"
+                | "right"
+                | "yeah"
+                | "yes"
+                | "yep"
+                | "yup"
+                | "bro"
+                | "man"
+                | "yo"
+                | "wait"
+        )
 }
 
 /// DIVE3 §3.4: Grammar-guarded dormant wake-word classifier (inspired by Benson).
@@ -742,7 +808,10 @@ pub fn classify_dormant_wake(transcript: &str, wake_word: &str) -> DormantWakeDe
 
     // Strip optional polite vocative greeting ONLY at the very start of the utterance
     let mut start_idx = 0usize;
-    if matches!(tokens[0].trim_matches([',', '.', '!', '?']), "hey" | "ok" | "okay" | "yo" | "hi" | "hello") {
+    if matches!(
+        tokens[0].trim_matches([',', '.', '!', '?']),
+        "hey" | "ok" | "okay" | "yo" | "hi" | "hello"
+    ) {
         start_idx = 1;
     }
     let Some(candidate) = tokens.get(start_idx) else {
@@ -764,7 +833,15 @@ pub fn classify_dormant_wake(transcript: &str, wake_word: &str) -> DormantWakeDe
     if candidate.ends_with("'s")
         || matches!(
             next_tok,
-            "is" | "was" | "has" | "repo" | "project" | "app" | "branch" | "code" | "version" | "build"
+            "is" | "was"
+                | "has"
+                | "repo"
+                | "project"
+                | "app"
+                | "branch"
+                | "code"
+                | "version"
+                | "build"
         )
     {
         return DormantWakeDecision::None;
@@ -791,22 +868,42 @@ mod tests {
     #[test]
     fn app_commands_do_not_start_a_task_while_they_are_spoken() {
         let mut steerer = IncrementalWordSteerer::new(3);
-        for text in ["Could you ask the app to", "Could you ask the app to stop listening and hide the notch."] {
-            assert!(!matches!(steerer.on_partial_adaptive(text, false).0, SteerDecision::EmitPartial { .. }), "{text}");
+        for text in [
+            "Could you ask the app to",
+            "Could you ask the app to stop listening and hide the notch.",
+        ] {
+            assert!(
+                !matches!(
+                    steerer.on_partial_adaptive(text, false).0,
+                    SteerDecision::EmitPartial { .. }
+                ),
+                "{text}"
+            );
         }
         assert!(!steerer.has_started());
         // The rest of the sentence turned out to be a task.
-        let (decision, _) = steerer.on_partial_adaptive("Hide the notch and open YouTube please.", false);
-        assert!(matches!(decision, SteerDecision::EmitPartial { .. }), "{decision:?}");
+        let (decision, _) =
+            steerer.on_partial_adaptive("Hide the notch and open YouTube please.", false);
+        assert!(
+            matches!(decision, SteerDecision::EmitPartial { .. }),
+            "{decision:?}"
+        );
     }
 
     #[test]
     fn wait_for_the_target_before_discarding_a_task() {
         let mut s = IncrementalWordSteerer::new(3);
-        for text in ["don't do the ", "don't do the previous task ", "scratch that and "] {
+        for text in [
+            "don't do the ",
+            "don't do the previous task ",
+            "scratch that and ",
+        ] {
             assert_eq!(s.on_partial(text, true), SteerDecision::None);
         }
-        assert!(matches!(s.on_final("don't do the previous task"), SteerDecision::Finalize { .. }));
+        assert!(matches!(
+            s.on_final("don't do the previous task"),
+            SteerDecision::Finalize { .. }
+        ));
     }
 
     #[test]
@@ -819,10 +916,16 @@ mod tests {
         assert_eq!(s.on_partial("No one or ", false), SteerDecision::None);
         // Bare objectless verb waits 1 word for target ("Can you open" -> waits for "Paint")!
         assert_eq!(s.on_partial("Can you open ", false), SteerDecision::None);
-        assert_eq!(s.on_partial("But can you open ", false), SteerDecision::None);
+        assert_eq!(
+            s.on_partial("But can you open ", false),
+            SteerDecision::None
+        );
         assert_eq!(s.on_partial("Cool so can ", false), SteerDecision::None);
         assert_eq!(s.on_partial("Oh, can you ", false), SteerDecision::None);
-        assert_eq!(s.on_partial("Okay, cool, cool. ", false), SteerDecision::None);
+        assert_eq!(
+            s.on_partial("Okay, cool, cool. ", false),
+            SteerDecision::None
+        );
         // Subword "Do" is held until the next word starts ("Docs and")!
         assert_eq!(s.on_partial("Open Google Do", false), SteerDecision::None);
         let d = s.on_partial("Uh, can you open YouTube and", false);
@@ -853,14 +956,30 @@ mod tests {
     fn uneven_decoder_bursts_keep_three_word_boundaries() {
         let mut s = IncrementalWordSteerer::new(3);
         let mut parts = Vec::new();
-        for text in ["Open", "Open YouTube and go to", "Open YouTube and go to his channel and find music"] {
-            while let SteerDecision::EmitPartial { word_count, delta, .. } = s.on_partial(text, false) {
+        for text in [
+            "Open",
+            "Open YouTube and go to",
+            "Open YouTube and go to his channel and find music",
+        ] {
+            while let SteerDecision::EmitPartial {
+                word_count, delta, ..
+            } = s.on_partial(text, false)
+            {
                 parts.push((word_count, delta));
             }
         }
-        assert_eq!(parts, vec![(3,"Open YouTube and".into()),(6,"go to his".into()),(9,"channel and find".into())]);
-        assert!(matches!(s.on_final("Open YouTube and go to his channel and find music"),
-            SteerDecision::Finalize { delta: Some(tail), .. } if tail == "music"));
+        assert_eq!(
+            parts,
+            vec![
+                (3, "Open YouTube and".into()),
+                (6, "go to his".into()),
+                (9, "channel and find".into())
+            ]
+        );
+        assert!(
+            matches!(s.on_final("Open YouTube and go to his channel and find music"),
+            SteerDecision::Finalize { delta: Some(tail), .. } if tail == "music")
+        );
     }
 
     #[test]
@@ -882,8 +1001,14 @@ mod tests {
             }
         );
 
-        assert_eq!(s.on_partial("open youtube and go to", false), SteerDecision::None);
-        assert_eq!(s.on_partial("open youtube and go to mrbeast", false), SteerDecision::None);
+        assert_eq!(
+            s.on_partial("open youtube and go to", false),
+            SteerDecision::None
+        );
+        assert_eq!(
+            s.on_partial("open youtube and go to mrbeast", false),
+            SteerDecision::None
+        );
 
         let d2 = s.on_partial("open youtube and go to mrbeast videos", false);
         assert_eq!(
@@ -913,7 +1038,13 @@ mod tests {
         let mut s = IncrementalWordSteerer::new(3);
         s.on_partial("open the browser ", true);
         assert_eq!(s.on_final("open the browser"), SteerDecision::None);
-        assert!(matches!(s.on_final("open the browser"), SteerDecision::Finalize { is_initial: true, .. }));
+        assert!(matches!(
+            s.on_final("open the browser"),
+            SteerDecision::Finalize {
+                is_initial: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -933,7 +1064,10 @@ mod tests {
             assert_eq!(classify_speech_signal(text), signal, "{text}");
         }
         let mut s = IncrementalWordSteerer::new(3);
-        assert_eq!(s.on_partial("انسى المهمة السابقة، ", false), SteerDecision::None);
+        assert_eq!(
+            s.on_partial("انسى المهمة السابقة، ", false),
+            SteerDecision::None
+        );
     }
 
     #[test]
@@ -954,8 +1088,14 @@ mod tests {
             assert_eq!(classify_speech_signal(text), signal, "{text}");
         }
         let mut s = IncrementalWordSteerer::new(3);
-        assert_eq!(s.on_partial("Забудь предыдущую задачу, ", false), SteerDecision::None);
-        assert_eq!(s.on_partial("Не надо закрывать окно ", false), SteerDecision::None);
+        assert_eq!(
+            s.on_partial("Забудь предыдущую задачу, ", false),
+            SteerDecision::None
+        );
+        assert_eq!(
+            s.on_partial("Не надо закрывать окно ", false),
+            SteerDecision::None
+        );
         // The model still gets the original words.
         assert!(matches!(s.on_partial("Нарисуй дом с красной ", false),
             SteerDecision::EmitPartial { full, .. } if full == "Нарисуй дом с"));
@@ -974,7 +1114,10 @@ mod tests {
             assert_eq!(classify_speech_signal(text), signal, "{text}");
         }
         let mut s = IncrementalWordSteerer::new(3);
-        assert_eq!(s.on_partial("Batalkan tugas sebelumnya, ", false), SteerDecision::None);
+        assert_eq!(
+            s.on_partial("Batalkan tugas sebelumnya, ", false),
+            SteerDecision::None
+        );
         // The model gets the user's own words, including "jangan".
         assert!(matches!(s.on_partial("Jangan tutup jendela ini ", false),
             SteerDecision::EmitPartial { full, .. } if full == "Jangan tutup jendela"));
@@ -988,7 +1131,10 @@ mod tests {
             ("Așteaptă puțin", SteerSignal::Hold),
             ("Stai, nu asta", SteerSignal::Hold),
             ("Și apoi deschide WhatsApp", SteerSignal::AppendDependency),
-            ("Cât se încarcă, deschide Spotify", SteerSignal::ParallelPrep),
+            (
+                "Cât se încarcă, deschide Spotify",
+                SteerSignal::ParallelPrep,
+            ),
             ("Păi, poți să", SteerSignal::PrepareSession),
             ("Deschide", SteerSignal::PrepareSession),
             ("Deschide calculatorul.", SteerSignal::DirectLocal),
@@ -1001,11 +1147,19 @@ mod tests {
             assert_eq!(classify_speech_signal(text), signal, "{text}");
         }
         let mut s = IncrementalWordSteerer::new(3);
-        assert_eq!(s.on_partial("Uită de sarcina anterioară, ", false), SteerDecision::None);
-        assert_eq!(s.on_partial("Nu închide fereastra asta ", false), SteerDecision::None);
+        assert_eq!(
+            s.on_partial("Uită de sarcina anterioară, ", false),
+            SteerDecision::None
+        );
+        assert_eq!(
+            s.on_partial("Nu închide fereastra asta ", false),
+            SteerDecision::None
+        );
         // The model still gets the original words.
-        assert!(matches!(s.on_partial("Desenează o casă cu acoperiș ", false),
-            SteerDecision::EmitPartial { full, .. } if full == "Desenează o casă"));
+        assert!(
+            matches!(s.on_partial("Desenează o casă cu acoperiș ", false),
+            SteerDecision::EmitPartial { full, .. } if full == "Desenează o casă")
+        );
     }
 
     #[test]
@@ -1014,7 +1168,10 @@ mod tests {
         // "open youtube an" has only 2 complete words until space is pressed
         assert_eq!(s.on_partial("open youtube an", true), SteerDecision::None);
         let d = s.on_partial("open youtube and ", true);
-        assert!(matches!(d, SteerDecision::EmitPartial { word_count: 3, .. }));
+        assert!(matches!(
+            d,
+            SteerDecision::EmitPartial { word_count: 3, .. }
+        ));
     }
 
     #[test]
@@ -1046,10 +1203,21 @@ mod tests {
         assert_eq!(classify_speech_signal("Wait, pause it"), SteerSignal::Hold);
         assert_eq!(classify_speech_signal("Actually"), SteerSignal::Hold);
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(classify_speech_signal("Actually use Chrome"), SteerSignal::Hold);
+        assert_eq!(
+            classify_speech_signal("Actually use Chrome"),
+            SteerSignal::Hold
+        );
         #[cfg(target_os = "linux")]
-        for correction in ["Actually use Chrome", "Actually, make it blue", "Wait, open Firefox"] {
-            assert_eq!(classify_speech_signal(correction), SteerSignal::Speech, "{correction}");
+        for correction in [
+            "Actually use Chrome",
+            "Actually, make it blue",
+            "Wait, open Firefox",
+        ] {
+            assert_eq!(
+                classify_speech_signal(correction),
+                SteerSignal::Speech,
+                "{correction}"
+            );
         }
         assert_eq!(
             classify_speech_signal("And then open WhatsApp"),
@@ -1062,7 +1230,10 @@ mod tests {
 
         // Conversational filler before scratch/discard or incomplete clause starters must NOT fire premature partials!
         let mut s3 = IncrementalWordSteerer::new(3);
-        assert_eq!(s3.on_partial("Okay okay scratch this ", false), SteerDecision::None);
+        assert_eq!(
+            s3.on_partial("Okay okay scratch this ", false),
+            SteerDecision::None
+        );
         assert_eq!(s3.on_partial("Make sure the ", false), SteerDecision::None);
         assert_eq!(s3.on_partial("Okay now built ", false), SteerDecision::None);
         let d_real = s3.on_partial("Okay now built two boxes ", false);
@@ -1112,7 +1283,9 @@ mod tests {
 
         // Equal-length target replacement emits immediately with strictly higher revision!
         let (d2, _) = s.on_partial_adaptive("Go to Excalidraw.", false);
-        assert!(matches!(d2, SteerDecision::EmitPartial { ref full, .. } if full == "Go to Excalidraw."));
+        assert!(
+            matches!(d2, SteerDecision::EmitPartial { ref full, .. } if full == "Go to Excalidraw.")
+        );
         assert_eq!(s.revision(), 2);
 
         // Shortened hypothesis also emits immediately!
@@ -1155,7 +1328,10 @@ mod tests {
     fn holds_oh_scratch_and_mid_sentence_corrections_until_final_silence() {
         let mut s = IncrementalWordSteerer::new(3);
         assert_eq!(s.on_partial("Oh, scratch a ", false), SteerDecision::None);
-        assert_eq!(s.on_partial("Oh, scratch everything ", false), SteerDecision::None);
+        assert_eq!(
+            s.on_partial("Oh, scratch everything ", false),
+            SteerDecision::None
+        );
         let fin = s
             .finalize_utterance("Oh, scratch everything. Go to notifications.")
             .unwrap();

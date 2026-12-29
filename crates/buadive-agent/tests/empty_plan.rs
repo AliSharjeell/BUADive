@@ -53,7 +53,8 @@ async fn empty_plan_waits_for_the_rest_of_the_sentence() {
             let mut body = vec![0; length];
             stream.read_exact(&mut body).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
-            let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+            let prompt =
+                body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
             let content = if n < 2 {
                 json!({"thought":"Waiting for the rest.","steps":[]}).to_string()
             } else {
@@ -66,24 +67,40 @@ async fn empty_plan_waits_for_the_rest_of_the_sentence() {
                 json.len(),
                 json
             );
-            stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
             if n == 0 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                hub.send(SteerEvent::voice_final("Check the second item", 4).in_session(1).in_utterance(1));
+                hub.send(
+                    SteerEvent::voice_final("Check the second item", 4)
+                        .in_session(1)
+                        .in_utterance(1),
+                );
             }
         }
     };
     // An invalid window keeps the test from reading the real desktop.
     let run = harness.run_with_events(
-        SteerEvent::voice_partial("Check the", "Check the", 2).in_session(1).in_utterance(1),
-        cfg, Some(-1), None, &mut rx,
+        SteerEvent::voice_partial("Check the", "Check the", 2)
+            .in_session(1)
+            .in_utterance(1),
+        cfg,
+        Some(-1),
+        None,
+        &mut rx,
     );
     let result = timeout(Duration::from_secs(15), async {
         tokio::select! {
             result = run => result,
             _ = async { server.await; std::future::pending::<()>().await } => unreachable!(),
         }
-    }).await.unwrap().unwrap();
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert!(result.success, "{}", result.summary);
     assert_eq!(result.summary, "Second item checked");
     let trace = harness.traces.latest_run().unwrap();
@@ -113,10 +130,18 @@ async fn a_gemini_key_gets_one_request_for_the_whole_sentence() {
     let speech = async {
         for text in ["Check the second", "Check the second item and"] {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            hub.send(SteerEvent::voice_partial(text, text, 3).in_session(1).in_utterance(1));
+            hub.send(
+                SteerEvent::voice_partial(text, text, 3)
+                    .in_session(1)
+                    .in_utterance(1),
+            );
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
-        hub.send(SteerEvent::voice_final("Check the second item and tell me", 7).in_session(1).in_utterance(1));
+        hub.send(
+            SteerEvent::voice_final("Check the second item and tell me", 7)
+                .in_session(1)
+                .in_utterance(1),
+        );
     };
     let server = async {
         let mut requests = 0;
@@ -139,7 +164,10 @@ async fn a_gemini_key_gets_one_request_for_the_whole_sentence() {
             stream.read_exact(&mut body).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
             let prompt = body["contents"].to_string();
-            assert!(prompt.contains("Check the second item and tell me"), "{prompt}");
+            assert!(
+                prompt.contains("Check the second item and tell me"),
+                "{prompt}"
+            );
             assert!(!prompt.contains("LIVE PARTIAL SPEECH"), "{prompt}");
             assert!(prompt.matches("[LIVE USER STEER]").count() <= 1, "{prompt}");
             let text = json!({"done":"Second item checked"}).to_string();
@@ -149,20 +177,32 @@ async fn a_gemini_key_gets_one_request_for_the_whole_sentence() {
                 json.len(),
                 json
             );
-            stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
         }
     };
     // An invalid window keeps the test from reading the real desktop.
     let run = harness.run_with_events(
-        SteerEvent::voice_partial("Check the", "Check the", 2).in_session(1).in_utterance(1),
-        cfg, Some(-1), None, &mut rx,
+        SteerEvent::voice_partial("Check the", "Check the", 2)
+            .in_session(1)
+            .in_utterance(1),
+        cfg,
+        Some(-1),
+        None,
+        &mut rx,
     );
     let result = timeout(Duration::from_secs(15), async {
         tokio::select! {
             result = run => result,
             _ = async { tokio::join!(speech, server) } => unreachable!(),
         }
-    }).await.unwrap().unwrap();
+    })
+    .await
+    .unwrap()
+    .unwrap();
     assert!(result.success, "{}", result.summary);
     assert_eq!(result.summary, "Second item checked");
 }

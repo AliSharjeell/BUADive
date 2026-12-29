@@ -7,8 +7,8 @@
 //!                        for offline voice aside/navigation gating + async visual screen verification)
 
 use crate::discovery::resolve_executable;
-use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -27,8 +27,8 @@ const SYSTEM_PROMPT: &str = "Apply the question to the state. Choose exactly one
 Respond with only its uppercase letter, with no explanation or reasoning.";
 
 const LETTERS: &[&str] = &[
-    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
-    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
+    "T", "U", "V", "W", "X", "Y", "Z",
 ];
 
 #[derive(Debug, Clone)]
@@ -62,13 +62,23 @@ impl OneJevStatus {
         };
         match (&self.model_path, &self.mmproj_path, &self.server_exe) {
             (Some(_), Some(_), Some(_)) => {
-                format!("Ready · {label} · {} MB (Vision + Reflex + Voice, offline)", self.total_size_mb)
+                format!(
+                    "Ready · {label} · {} MB (Vision + Reflex + Voice, offline)",
+                    self.total_size_mb
+                )
             }
             (Some(_), None, Some(_)) => {
-                format!("Ready (text-only · {} MB; mmproj missing)", self.total_size_mb)
+                format!(
+                    "Ready (text-only · {} MB; mmproj missing)",
+                    self.total_size_mb
+                )
             }
-            (Some(_), _, None) => "Installed, but llama-server not found (install ggml.llamacpp)".into(),
-            (None, _, Some(_)) => "Not installed (752 MB · offline voice filter + visual verifier)".into(),
+            (Some(_), _, None) => {
+                "Installed, but llama-server not found (install ggml.llamacpp)".into()
+            }
+            (None, _, Some(_)) => {
+                "Not installed (752 MB · offline voice filter + visual verifier)".into()
+            }
             (None, _, None) => "Not installed (752 MB · requires llama-server)".into(),
         }
     }
@@ -129,11 +139,23 @@ pub fn discover_dive_vision() -> OneJevStatus {
         bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     }
     let server_exe = dir
-        .map(|d| d.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" }))
+        .map(|d| {
+            d.join(if cfg!(windows) {
+                "llama-server.exe"
+            } else {
+                "llama-server"
+            })
+        })
         .filter(|p| p.is_file())
         .or_else(|| {
             onejev_pack_dir()
-                .map(|d| d.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" }))
+                .map(|d| {
+                    d.join(if cfg!(windows) {
+                        "llama-server.exe"
+                    } else {
+                        "llama-server"
+                    })
+                })
                 .filter(|p| p.is_file())
         })
         .or_else(|| resolve_executable("llama-server"));
@@ -159,10 +181,14 @@ pub fn discover_onejev() -> OneJevStatus {
         .filter(|p| p.is_file())
         .or_else(|| {
             let d = dir.as_ref()?;
-            [ONEJEV_MODEL_FILE, "OneJev-0.8B.Q5_K_M.gguf", "OneJev-0.8B.Q8_0.gguf"]
-                .iter()
-                .map(|n| d.join(n))
-                .find(|p| p.is_file())
+            [
+                ONEJEV_MODEL_FILE,
+                "OneJev-0.8B.Q5_K_M.gguf",
+                "OneJev-0.8B.Q8_0.gguf",
+            ]
+            .iter()
+            .map(|n| d.join(n))
+            .find(|p| p.is_file())
         });
     let mmproj_path = std::env::var("BUADIVE_ONEJEV_MMPROJ")
         .ok()
@@ -183,7 +209,13 @@ pub fn discover_onejev() -> OneJevStatus {
         bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     }
     let server_exe = dir
-        .map(|d| d.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" }))
+        .map(|d| {
+            d.join(if cfg!(windows) {
+                "llama-server.exe"
+            } else {
+                "llama-server"
+            })
+        })
         .filter(|p| p.is_file())
         .or_else(|| resolve_executable("llama-server"));
 
@@ -276,7 +308,11 @@ impl OneJevClient {
             .map(|n| (n.get() / 2).clamp(2, 8))
             .unwrap_or(4);
         let ngl = std::env::var("BUADIVE_LOCAL_NGL").unwrap_or_else(|_| "99".into());
-        let max_img_tokens = if status.is_unified_vision { "384" } else { "1024" };
+        let max_img_tokens = if status.is_unified_vision {
+            "384"
+        } else {
+            "1024"
+        };
 
         let mut args = vec![
             "-m".to_string(),
@@ -349,7 +385,9 @@ impl OneJevClient {
             }
             tokio::time::sleep(Duration::from_millis(75)).await;
         }
-        Err(anyhow!("local OneJev-0.8B llama-server did not become healthy in 12s"))
+        Err(anyhow!(
+            "local OneJev-0.8B llama-server did not become healthy in 12s"
+        ))
     }
 
     /// Evaluates a TypeSafe `/v1/systemone`-compatible `{state, questions}` payload locally
@@ -358,7 +396,9 @@ impl OneJevClient {
     pub async fn decide(&self, request: &Value, png_base64: Option<&str>) -> Result<Value> {
         let (port, has_vision, media_marker) = self.ensure_running().await?;
         if png_base64.is_some() && !has_vision {
-            return Err(anyhow!("OneJev-0.8B vision projector (mmproj) not installed"));
+            return Err(anyhow!(
+                "OneJev-0.8B vision projector (mmproj) not installed"
+            ));
         }
 
         let state_text = render_state(&request["state"], png_base64.is_some(), &media_marker);
@@ -499,7 +539,13 @@ impl OneJevClient {
         };
         let mut user = format!("SPEECH[{mode}]: \"{speech}\"\n");
         if !hist.is_empty() {
-            let tail: Vec<&str> = hist.iter().rev().take(3).rev().map(String::as_str).collect();
+            let tail: Vec<&str> = hist
+                .iter()
+                .rev()
+                .take(3)
+                .rev()
+                .map(String::as_str)
+                .collect();
             user.push_str(&format!("HIST: [{}]\n", tail.join("; ")));
         }
         user.push_str(compact_dom);
@@ -561,7 +607,8 @@ impl OneJevClient {
             "grammar": crate::ril::REFLEX_RIL_GBNF.trim(),
             "stop": ["»", "<|im_end|>"]
         });
-        self.post_ril_completion(port, body, started, Some(target_rect)).await
+        self.post_ril_completion(port, body, started, Some(target_rect))
+            .await
     }
 
     /// Mode C (`Dive-Vision-0.8B`): 2-frame DXGI live motion/game stream control (`Frame 1 -> Frame 2`).
@@ -596,7 +643,8 @@ impl OneJevClient {
             "grammar": crate::ril::REFLEX_RIL_GBNF.trim(),
             "stop": ["»", "<|im_end|>"]
         });
-        self.post_ril_completion(port, body, started, Some(target_rect)).await
+        self.post_ril_completion(port, body, started, Some(target_rect))
+            .await
     }
 
     /// Pre-warms the shared server and pins the DOM system prompt into KV cache slot 0
@@ -651,8 +699,8 @@ impl OneJevClient {
         } else {
             format!("«{content}»")
         };
-        let mut decision =
-            crate::ril::parse_reflex_ril(&raw_ril).map_err(|e| anyhow!("invalid Dive-Vision RIL: {e}"))?;
+        let mut decision = crate::ril::parse_reflex_ril(&raw_ril)
+            .map_err(|e| anyhow!("invalid Dive-Vision RIL: {e}"))?;
         if let Some(rect) = scale_rect {
             crate::ril::scale_normalized_vision_decision(&mut decision, rect);
         }
@@ -741,7 +789,10 @@ pub fn render_question(qid: &str, q: &Value) -> Result<RenderedQuestion> {
                 .ok_or_else(|| anyhow!("score question {qid} requires criteria array"))?;
             for (i, item) in arr.iter().take(LETTERS.len()).enumerate() {
                 labels.push(i.to_string());
-                let desc = item.as_str().map(str::to_string).unwrap_or_else(|| item.to_string());
+                let desc = item
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| item.to_string());
                 lines.push(format!("{}. level {i}: {desc}", LETTERS[i]));
             }
             ("Rate the state:", instr)
@@ -786,7 +837,10 @@ pub fn render_question(qid: &str, q: &Value) -> Result<RenderedQuestion> {
 /// Extracts normalized probabilities over slot letters `A, B, ...` from llama-server's
 /// `completion_probabilities[0].top_logprobs` (matching TypeSafe / OneJev readout).
 pub fn extract_slot_probs(payload: &Value, n_slots: usize) -> Option<Vec<f64>> {
-    let first = payload.get("completion_probabilities")?.as_array()?.first()?;
+    let first = payload
+        .get("completion_probabilities")?
+        .as_array()?
+        .first()?;
     let top = first.get("top_logprobs")?.as_array()?;
     let mut best_lp: HashMap<&str, f64> = HashMap::new();
     for entry in top {
@@ -845,11 +899,7 @@ pub fn assemble_answer(kind: &str, labels: &[String], probs: &[f64]) -> Value {
             })
         }
         "score" => {
-            let expected: f64 = probs
-                .iter()
-                .enumerate()
-                .map(|(i, p)| i as f64 * p)
-                .sum();
+            let expected: f64 = probs.iter().enumerate().map(|(i, p)| i as f64 * p).sum();
             let mut prob_map = serde_json::Map::new();
             for (l, p) in labels.iter().zip(probs) {
                 prob_map.insert(l.clone(), json!((p * 1e6).round() / 1e6));
@@ -888,7 +938,11 @@ mod tests {
 
     #[test]
     fn renders_qev_v2_prompt_and_replaces_image_tag_for_llama_server() {
-        let st = render_state(&json!({"goal": "click save", "screen": "<image:1>"}), true, "<__media_test__>");
+        let st = render_state(
+            &json!({"goal": "click save", "screen": "<image:1>"}),
+            true,
+            "<__media_test__>",
+        );
         assert!(st.contains("<__media_test__>"));
         assert!(!st.contains("<image:1>"));
 

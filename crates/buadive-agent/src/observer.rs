@@ -7,8 +7,8 @@
 
 use buadive_uia::{UiSnapshot, UiaChangeSignal, UiaEngine};
 use parking_lot::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Default)]
@@ -101,7 +101,10 @@ mod tests {
         let got = ring.fresh(Duration::from_secs(5)).expect("fresh snapshot");
         assert_eq!(got.window.title, "YouTube");
         assert_eq!(
-            ring.fresh_observed(Duration::from_secs(5)).unwrap().window.title,
+            ring.fresh_observed(Duration::from_secs(5))
+                .unwrap()
+                .window
+                .title,
             "YouTube"
         );
         assert!(ring.fresh(Duration::ZERO).is_none());
@@ -118,9 +121,15 @@ mod tests {
         obs.window.title = "Observed Popup".into();
         ring.record_observed(obs);
 
-        assert_eq!(ring.fresh(Duration::from_secs(5)).unwrap().window.title, "Bound Tab");
         assert_eq!(
-            ring.fresh_observed(Duration::from_secs(5)).unwrap().window.title,
+            ring.fresh(Duration::from_secs(5)).unwrap().window.title,
+            "Bound Tab"
+        );
+        assert_eq!(
+            ring.fresh_observed(Duration::from_secs(5))
+                .unwrap()
+                .window
+                .title,
             "Observed Popup"
         );
     }

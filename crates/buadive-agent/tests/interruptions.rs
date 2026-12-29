@@ -149,7 +149,9 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
                 #[cfg(target_os = "linux")]
                 1 if scenario == Scenario::Ignored => json!({"ignore": true}),
                 #[cfg(target_os = "linux")]
-                1 if scenario == Scenario::LegacyMarker => json!({"done":"IGNORE_SPEECH","quiet":true}),
+                1 if scenario == Scenario::LegacyMarker => {
+                    json!({"done":"IGNORE_SPEECH","quiet":true})
+                }
                 1 => {
                     assert!(prompt.contains("USER GOAL: Check the second item"));
                     match scenario {
@@ -242,8 +244,17 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
     assert_eq!(result.summary, "First item checked");
     #[cfg(target_os = "linux")]
     if matches!(scenario, Scenario::Ignored | Scenario::LegacyMarker) {
-        assert!(!run.events.iter().any(|e| e.title == "Interruption completed"));
-        assert!(!result.history.iter().any(|turn| turn.summary.contains("IGNORE_SPEECH")));
+        assert!(
+            !run.events
+                .iter()
+                .any(|e| e.title == "Interruption completed")
+        );
+        assert!(
+            !result
+                .history
+                .iter()
+                .any(|turn| turn.summary.contains("IGNORE_SPEECH"))
+        );
         assert_eq!(harness.status().output_text, "First item checked");
     }
     if scenario == Scenario::Discard {

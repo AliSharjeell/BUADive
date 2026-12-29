@@ -41,11 +41,15 @@ impl Layout {
             pane = pane.pb(36.);
         } else {
             pane = pane.child(
-                text(if s.voice_ui.listening { "Listening…" } else { "What can I do for you?" })
-                    .key("home-heading")
-                    .font(inter_style(if small { 23. } else { 31. }, 560.))
-                    .color(text_primary())
-                    .truncate(),
+                text(if s.voice_ui.listening {
+                    "Listening…"
+                } else {
+                    "What can I do for you?"
+                })
+                .key("home-heading")
+                .font(inter_style(if small { 23. } else { 31. }, 560.))
+                .color(text_primary())
+                .truncate(),
             );
             if self.height > 275. {
                 let shortcut = &s.cfg_snapshot.hotkeys.toggle_notch;
@@ -54,7 +58,10 @@ impl Layout {
                 } else if small {
                     format!("{shortcut} to speak")
                 } else {
-                    format!("Type a task or press {} to speak", shortcut.replace('+', " + "))
+                    format!(
+                        "Type a task or press {} to speak",
+                        shortcut.replace('+', " + ")
+                    )
                 };
                 let mut hint = row().key("home-hint").h(19.).gap(7.).items_center();
                 if s.voice_ui.listening {
@@ -85,7 +92,14 @@ impl Layout {
                     }
                     hint = hint.child(meter);
                 }
-                pane = pane.child(hint.child(text(tip).font(inter_style(14., 430.).lh(19.)).color(text_muted()).truncate()));
+                pane = pane.child(
+                    hint.child(
+                        text(tip)
+                            .font(inter_style(14., 430.).lh(19.))
+                            .color(text_muted())
+                            .truncate(),
+                    ),
+                );
             }
         }
         let mut pane = pane.child(composer.max_w(736.));

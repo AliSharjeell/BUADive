@@ -12,10 +12,7 @@ const MAX_RTT_HISTORY: usize = 8;
 
 /// Standard HTTPS hostnames used only when raw DNS-over-HTTPS IPs (`1.1.1.1:443`, `8.8.8.8:443`)
 /// are blocked by an ISP, firewall, VPN, or IPv6-only/NAT64 network.
-const DEFAULT_FALLBACK_HOSTS: &[&str] = &[
-    "connectivitycheck.gstatic.com:443",
-    "github.com:443",
-];
+const DEFAULT_FALLBACK_HOSTS: &[&str] = &["connectivitycheck.gstatic.com:443", "github.com:443"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,7 +66,9 @@ impl NetworkSnapshot {
     pub fn notch_badge(&self) -> Option<String> {
         match &self.status {
             NetworkStatus::Offline { .. } => Some("No internet".into()),
-            NetworkStatus::Degraded { rtt_ms, loss_pct, .. } => {
+            NetworkStatus::Degraded {
+                rtt_ms, loss_pct, ..
+            } => {
                 if *loss_pct > 0 {
                     Some(format!("Unstable internet · {}ms", rtt_ms))
                 } else {
@@ -175,10 +174,15 @@ pub fn diagnose_provider_error(
         );
     }
 
-    if ["no longer available", "is not found for api version"].iter().any(|e| low.contains(e)) {
+    if ["no longer available", "is not found for api version"]
+        .iter()
+        .any(|e| low.contains(e))
+    {
         return (
             FailureDiagnosis::InvalidModel,
-            format!("{provider_name} no longer offers {model_label}. Choose another model in Settings."),
+            format!(
+                "{provider_name} no longer offers {model_label}. Choose another model in Settings."
+            ),
         );
     }
 
@@ -272,7 +276,10 @@ pub fn diagnose_provider_error(
     }
 
     // "HTTP 403 Forbidden: reason": the provider's own words say what to fix.
-    let reason = raw.split_once("HTTP ").and_then(|(_, r)| r.split_once(": ")).map(|(_, r)| r.trim());
+    let reason = raw
+        .split_once("HTTP ")
+        .and_then(|(_, r)| r.split_once(": "))
+        .map(|(_, r)| r.trim());
     if let Some(reason) = reason.filter(|r| !r.is_empty()) {
         let short: String = reason.chars().take(200).collect();
         return (
@@ -598,7 +605,9 @@ mod tests {
             ..Default::default()
         };
         let offline = NetworkSnapshot {
-            status: NetworkStatus::Offline { detail: "down".into() },
+            status: NetworkStatus::Offline {
+                detail: "down".into(),
+            },
             ..Default::default()
         };
         let degraded = NetworkSnapshot {
@@ -621,22 +630,38 @@ mod tests {
         assert!(msg.contains("Resets in 20m"));
 
         // Timeout with healthy internet blames provider, NOT internet
-        let (kind, msg) = diagnose_provider_error("request timed out", "Gemini Helium", "Antigravity", &healthy);
+        let (kind, msg) = diagnose_provider_error(
+            "request timed out",
+            "Gemini Helium",
+            "Antigravity",
+            &healthy,
+        );
         assert_eq!(kind, FailureDiagnosis::ProviderTimeout);
         assert!(msg.contains("internet is healthy at 28ms"));
 
         // Timeout with weak internet warns about weak internet
-        let (kind, msg) = diagnose_provider_error("request timed out", "Gemini Helium", "Antigravity", &degraded);
+        let (kind, msg) = diagnose_provider_error(
+            "request timed out",
+            "Gemini Helium",
+            "Antigravity",
+            &degraded,
+        );
         assert_eq!(kind, FailureDiagnosis::WeakInternet);
         assert!(msg.contains("520ms"));
 
         // Transport failure when offline clearly reports No internet
-        let (kind, msg) = diagnose_provider_error("connection refused", "Gemini Helium", "Antigravity", &offline);
+        let (kind, msg) = diagnose_provider_error(
+            "connection refused",
+            "Gemini Helium",
+            "Antigravity",
+            &offline,
+        );
         assert_eq!(kind, FailureDiagnosis::Offline);
         assert!(msg.contains("No internet"));
 
         // Auth failure directs user to Settings
-        let (kind, msg) = diagnose_provider_error("HTTP 401 unauthorized", "Codex", "Codex", &healthy);
+        let (kind, msg) =
+            diagnose_provider_error("HTTP 401 unauthorized", "Codex", "Codex", &healthy);
         assert_eq!(kind, FailureDiagnosis::AuthRequired);
         assert!(msg.contains("Settings"));
 
@@ -678,14 +703,20 @@ mod tests {
             &healthy,
         );
         assert_eq!(kind, FailureDiagnosis::InvalidModel);
-        assert_eq!(msg, "Gemini no longer offers 2.5 flash. Choose another model in Settings.");
+        assert_eq!(
+            msg,
+            "Gemini no longer offers 2.5 flash. Choose another model in Settings."
+        );
         let (_, msg) = diagnose_provider_error(
             "HTTP 403 Forbidden: Your project has been denied access.",
             "Gemini Helium",
             "Gemini",
             &healthy,
         );
-        assert_eq!(msg, "Gemini Helium unavailable. Gemini says: Your project has been denied access.");
+        assert_eq!(
+            msg,
+            "Gemini Helium unavailable. Gemini says: Your project has been denied access."
+        );
 
         let (kind, msg) = diagnose_provider_error(
             "HTTP 503 Service Unavailable: UNAVAILABLE: This model is currently experiencing high demand.",
@@ -717,7 +748,11 @@ mod tests {
         let mon = NetworkMonitor::with_endpoints(vec![addr]);
         let snap = mon.probe(true).await;
         let _ = accept.await;
-        assert!(snap.is_healthy(), "expected healthy loopback probe, got {:?}", snap.status);
+        assert!(
+            snap.is_healthy(),
+            "expected healthy loopback probe, got {:?}",
+            snap.status
+        );
     }
 
     #[tokio::test]
@@ -758,7 +793,11 @@ mod tests {
             vec![closed_addr.to_string()],
         );
         let snap = mon.probe(true).await;
-        assert!(snap.is_offline(), "expected offline when all probes fail, got {:?}", snap.status);
+        assert!(
+            snap.is_offline(),
+            "expected offline when all probes fail, got {:?}",
+            snap.status
+        );
     }
 
     #[tokio::test]

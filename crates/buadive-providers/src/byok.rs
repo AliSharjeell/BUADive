@@ -1,11 +1,11 @@
 use crate::types::{TurnDelta, TurnRequest, TurnResponse};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use buadive_core::{ByokConfig, ProviderKind, ReasoningEffort};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{Mutex, Notify, mpsc};
 
 const MAX_BYOK_HISTORY_TURNS: usize = 10;
 
@@ -49,8 +49,16 @@ const GEMINI_PATIENCE: Duration = Duration::from_secs(25);
 /// that free keys can use take the turn when the chosen one is at its limit, busy or silent.
 fn gemini_stand_ins(model: &str) -> &'static [&'static str] {
     match model {
-        "gemini-3.5-flash-lite" => &["gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"],
-        "gemini-helium" => &["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+        "gemini-3.5-flash-lite" => &[
+            "gemini-3.1-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-3.8-flash",
+        ],
+        "gemini-helium" => &[
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+        ],
         "gemini-3.8-flash" => &["gemini-3.6-flash", "gemini-3.5-flash-lite"],
         _ => &[],
     }
@@ -63,7 +71,9 @@ fn gemini_rest(error: &str) -> Option<Duration> {
         if error.contains(DAILY_LIMIT) {
             HOUR
         } else {
-            let wait = error.split_once("Resets in ").and_then(|(_, s)| s.split_once('s')?.0.parse().ok());
+            let wait = error
+                .split_once("Resets in ")
+                .and_then(|(_, s)| s.split_once('s')?.0.parse().ok());
             wait.unwrap_or(60).min(HOUR)
         }
     } else if error.contains("HTTP 404") {
@@ -109,14 +119,26 @@ impl WarmByokClient {
 
     /// The chosen model and its stand-ins, without those that are resting.
     fn gemini_models(&self, chosen: &str, free_key: bool) -> Vec<String> {
-        let stand_ins = if free_key { gemini_stand_ins(chosen) } else { &[] };
+        let stand_ins = if free_key {
+            gemini_stand_ins(chosen)
+        } else {
+            &[]
+        };
         let resting = self.resting.lock().unwrap();
         let ready: Vec<String> = std::iter::once(&chosen)
             .chain(stand_ins)
-            .filter(|m| resting.get(**m).is_none_or(|until| *until <= Instant::now()))
+            .filter(|m| {
+                resting
+                    .get(**m)
+                    .is_none_or(|until| *until <= Instant::now())
+            })
             .map(|m| m.to_string())
             .collect();
-        if ready.is_empty() { vec![chosen.to_string()] } else { ready }
+        if ready.is_empty() {
+            vec![chosen.to_string()]
+        } else {
+            ready
+        }
     }
 
     pub fn cancel_inflight(&self) {
@@ -183,14 +205,17 @@ impl WarmByokClient {
         let fut = async {
             match kind {
                 ProviderKind::OpenAiByok => {
-                    self.send_openai(byok, req, &history, delta_tx.as_ref()).await
+                    self.send_openai(byok, req, &history, delta_tx.as_ref())
+                        .await
                 }
                 ProviderKind::AnthropicByok => {
-                    self.send_anthropic(byok, req, &history, delta_tx.as_ref()).await
+                    self.send_anthropic(byok, req, &history, delta_tx.as_ref())
+                        .await
                 }
                 ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &history).await,
                 ProviderKind::GeminiByok => {
-                    self.send_gemini(byok, req, &history, delta_tx.as_ref()).await
+                    self.send_gemini(byok, req, &history, delta_tx.as_ref())
+                        .await
                 }
                 _ => Err(anyhow!("not a BYOK provider")),
             }
@@ -210,7 +235,11 @@ impl WarmByokClient {
             let compact_user = if req.images.is_empty() {
                 req.prompt.clone()
             } else {
-                format!("[{} screenshot(s) attached]\n{}", req.images.len(), req.prompt)
+                format!(
+                    "[{} screenshot(s) attached]\n{}",
+                    req.images.len(),
+                    req.prompt
+                )
             };
             entry.turns.push((compact_user, raw_text.clone()));
             if entry.turns.len() > MAX_BYOK_HISTORY_TURNS {
@@ -256,7 +285,11 @@ impl WarmByokClient {
         } else {
             let mut user_parts = vec![json!({ "type": "text", "text": req.prompt })];
             for img in &req.images {
-                let detail = if img.base64_data.len() <= 24_000 { "low" } else { "auto" };
+                let detail = if img.base64_data.len() <= 24_000 {
+                    "low"
+                } else {
+                    "auto"
+                };
                 user_parts.push(json!({
                     "type": "image_url",
                     "image_url": {
@@ -413,7 +446,10 @@ impl WarmByokClient {
             body["system_instruction"] = json!({ "parts": [{ "text": req.system_prompt }] });
         }
 
-        let mut models = self.gemini_models(&req.model, byok.gemini_free_key).into_iter().peekable();
+        let mut models = self
+            .gemini_models(&req.model, byok.gemini_free_key)
+            .into_iter()
+            .peekable();
         let mut refusals: Vec<String> = Vec::new();
         *self.handover.lock().unwrap() = None;
         loop {
@@ -424,7 +460,8 @@ impl WarmByokClient {
                 body["generationConfig"]["responseMimeType"] = json!("application/json");
                 // Newer models may still think a little, which counts as output.
                 if !takes_thinking_level(&model) {
-                    body["generationConfig"]["maxOutputTokens"] = json!(byok_max_output_tokens(&req.prompt));
+                    body["generationConfig"]["maxOutputTokens"] =
+                        json!(byok_max_output_tokens(&req.prompt));
                 }
             }
             let url = format!("{base}/v1beta/models/{model}:streamGenerateContent?alt=sse");
@@ -436,7 +473,10 @@ impl WarmByokClient {
                 Err(e) if !started => {
                     let e = format!("{e:#}");
                     gemini_rest(&e).map(|rest| {
-                        self.resting.lock().unwrap().insert(model.clone(), Instant::now() + rest);
+                        self.resting
+                            .lock()
+                            .unwrap()
+                            .insert(model.clone(), Instant::now() + rest);
                         e
                     })
                 }
@@ -468,8 +508,19 @@ impl WarmByokClient {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let answer = async {
             // reqwest errors include the URL, so the key must not be part of it.
-            let resp = self.http.post(url).header("x-goog-api-key", key).json(body).send().await?;
-            read_sse_or_json(ensure_success(resp, key).await?, SseVendor::Gemini, Some(&tx)).await
+            let resp = self
+                .http
+                .post(url)
+                .header("x-goog-api-key", key)
+                .json(body)
+                .send()
+                .await?;
+            read_sse_or_json(
+                ensure_success(resp, key).await?,
+                SseVendor::Gemini,
+                Some(&tx),
+            )
+            .await
         };
         let silence = tokio::time::sleep(patience.unwrap_or_default());
         tokio::pin!(answer, silence);
@@ -544,10 +595,7 @@ fn extract_error_detail(body: &str) -> String {
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         // Gemini streaming endpoints may wrap errors in a 1-element JSON array: `[{"error": {...}}]`.
-        let root = val
-            .as_array()
-            .and_then(|arr| arr.first())
-            .unwrap_or(&val);
+        let root = val.as_array().and_then(|arr| arr.first()).unwrap_or(&val);
         if let Some(err_obj) = root.get("error").and_then(|v| v.as_object()) {
             let mut parts: Vec<String> = Vec::new();
             for field in ["code", "type", "status", "message"] {
@@ -577,11 +625,17 @@ fn extract_error_detail(body: &str) -> String {
 
 /// Which limit was reached and when it ends, from the details of a Google error.
 fn gemini_limit(error: &serde_json::Map<String, Value>) -> String {
-    let Some(details) = error.get("details") else { return String::new() };
+    let Some(details) = error.get("details") else {
+        return String::new();
+    };
     if details.to_string().contains("PerDay") {
         return format!(" {DAILY_LIMIT}");
     }
-    let delay = details.as_array().into_iter().flatten().find_map(|d| d.get("retryDelay")?.as_str());
+    let delay = details
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|d| d.get("retryDelay")?.as_str());
     match delay.and_then(|d| d.trim_end_matches('s').parse::<f64>().ok()) {
         Some(secs) => format!(" Resets in {}s.", secs.ceil().max(1.0)),
         None => String::new(),
@@ -730,7 +784,11 @@ fn consume_sse_event(
                     if txt.is_empty() {
                         continue;
                     }
-                    if part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    if part
+                        .get("thought")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
                         thoughts.push_str(txt);
                         if let Some(tx) = delta_tx {
                             let _ = tx.send(TurnDelta::Thought(txt.to_string()));
@@ -802,7 +860,9 @@ fn openai_reasoning_effort(model: &str, effort: ReasoningEffort) -> &'static str
 }
 
 fn takes_thinking_level(model: &str) -> bool {
-    ["gemini-3", "gemini-4", "helium"].iter().any(|family| model.contains(family))
+    ["gemini-3", "gemini-4", "helium"]
+        .iter()
+        .any(|family| model.contains(family))
 }
 
 /// Gemini 3 and newer take a thinking level instead of a token budget, and no temperature.
@@ -832,8 +892,20 @@ fn gemini_thinking_budget(model: &str, effort: ReasoningEffort) -> Option<u32> {
     }
     let is_flash = m.contains("flash") || m.contains("lite");
     Some(match effort {
-        ReasoningEffort::None => if is_flash { 0 } else { 128 },
-        ReasoningEffort::Low => if is_flash { 0 } else { 256 },
+        ReasoningEffort::None => {
+            if is_flash {
+                0
+            } else {
+                128
+            }
+        }
+        ReasoningEffort::Low => {
+            if is_flash {
+                0
+            } else {
+                256
+            }
+        }
         ReasoningEffort::Medium => 1024,
         ReasoningEffort::High => 4096,
         ReasoningEffort::XHigh => 8192,
@@ -849,11 +921,26 @@ mod tests {
 
     #[test]
     fn no_think_mode_maps_cleanly_for_openai_and_gemini() {
-        assert_eq!(openai_reasoning_effort("gpt-5.4-mini", ReasoningEffort::None), "none");
-        assert_eq!(openai_reasoning_effort("gpt-6-luna", ReasoningEffort::None), "none");
-        assert_eq!(openai_reasoning_effort("o3-mini", ReasoningEffort::None), "low");
-        assert_eq!(gemini_thinking_budget("gemini-2.5-flash", ReasoningEffort::None), Some(0));
-        assert_eq!(gemini_thinking_budget("gemini-2.5-pro", ReasoningEffort::None), Some(128));
+        assert_eq!(
+            openai_reasoning_effort("gpt-5.4-mini", ReasoningEffort::None),
+            "none"
+        );
+        assert_eq!(
+            openai_reasoning_effort("gpt-6-luna", ReasoningEffort::None),
+            "none"
+        );
+        assert_eq!(
+            openai_reasoning_effort("o3-mini", ReasoningEffort::None),
+            "low"
+        );
+        assert_eq!(
+            gemini_thinking_budget("gemini-2.5-flash", ReasoningEffort::None),
+            Some(0)
+        );
+        assert_eq!(
+            gemini_thinking_budget("gemini-2.5-pro", ReasoningEffort::None),
+            Some(128)
+        );
     }
 
     async fn spawn_mock_http(
@@ -1236,16 +1323,23 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut bytes = vec![0u8; 4096];
             let n = sock.read(&mut bytes).await.unwrap();
-            sock.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
+            sock.write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
             let _ = sock.shutdown().await;
             // Closing with unread request bytes could reset the connection.
             let _ = sock.read_to_end(&mut Vec::new()).await;
             String::from_utf8_lossy(&bytes[..n]).to_string()
         });
         let err = WarmByokClient::new()
-            .send_turn(&ProviderKind::GeminiByok, &config(base.clone()), &request, None)
+            .send_turn(
+                &ProviderKind::GeminiByok,
+                &config(base.clone()),
+                &request,
+                None,
+            )
             .await
             .unwrap_err();
         let sent = server.await.unwrap();
@@ -1257,7 +1351,12 @@ mod tests {
 
         // The server is gone, so the connection itself fails.
         let err = WarmByokClient::new()
-            .send_turn(&ProviderKind::GeminiByok, &config(base.clone()), &request, None)
+            .send_turn(
+                &ProviderKind::GeminiByok,
+                &config(base.clone()),
+                &request,
+                None,
+            )
             .await
             .unwrap_err();
         assert!(!format!("{err:#} {err:?}").contains(KEY), "{err:#}");
@@ -1276,10 +1375,16 @@ mod tests {
             gemini_base_url: base,
             ..Default::default()
         };
-        let status = crate::test_byok_connection(&ProviderKind::GeminiByok, &cfg, "").await.unwrap();
+        let status = crate::test_byok_connection(&ProviderKind::GeminiByok, &cfg, "")
+            .await
+            .unwrap();
         assert!(status.contains("1 models visible"), "{status}");
         let reqs = srv.await.unwrap();
-        assert!(reqs[0].starts_with("GET /v1beta/models HTTP/1.1"), "{}", reqs[0]);
+        assert!(
+            reqs[0].starts_with("GET /v1beta/models HTTP/1.1"),
+            "{}",
+            reqs[0]
+        );
         assert!(reqs[0].contains("x-goog-api-key: AIza-test"), "{}", reqs[0]);
     }
 
@@ -1308,14 +1413,24 @@ mod tests {
                     assert!(n > 0, "{request}");
                     request.push_str(&String::from_utf8_lossy(&buf[..n]));
                 }
-                let model = request.split("/models/").nth(1).unwrap().split(':').next().unwrap().to_string();
+                let model = request
+                    .split("/models/")
+                    .nth(1)
+                    .unwrap()
+                    .split(':')
+                    .next()
+                    .unwrap()
+                    .to_string();
                 let answer = reply(&model);
                 log.lock().await.push((model, request));
                 let Some((status, body)) = answer else {
                     silent.push(sock);
                     continue;
                 };
-                let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 sock.write_all((head + body).as_bytes()).await.unwrap();
             }
         });
@@ -1349,15 +1464,29 @@ mod tests {
         let client = WarmByokClient::new();
         for new_session in [true, false] {
             let turn = gemini_turn("gemini-3.5-flash-lite", new_session);
-            let reply = client.send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.unwrap();
+            let reply = client
+                .send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None)
+                .await
+                .unwrap();
             assert_eq!(reply.raw_text, "done");
         }
         let note = client.take_handover().unwrap();
         assert!(note.ends_with("gemini-3.6-flash took the turn."), "{note}");
         let seen = seen.lock().await;
         let models: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
-        assert_eq!(models, ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.6-flash"]);
-        assert!(seen[3].1.contains(r#""text":"done""#), "the stand-in must know the earlier steps");
+        assert_eq!(
+            models,
+            [
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                "gemini-3.6-flash",
+                "gemini-3.6-flash"
+            ]
+        );
+        assert!(
+            seen[3].1.contains(r#""text":"done""#),
+            "the stand-in must know the earlier steps"
+        );
     }
 
     #[tokio::test]
@@ -1365,7 +1494,12 @@ mod tests {
         let (mut cfg, seen) = gemini_server(|_| Some(("429 Too Many Requests", "{}"))).await;
         cfg.gemini_free_key = false;
         let turn = gemini_turn("gemini-helium", true);
-        assert!(WarmByokClient::new().send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.is_err());
+        assert!(
+            WarmByokClient::new()
+                .send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None)
+                .await
+                .is_err()
+        );
         assert_eq!(seen.lock().await.len(), 1);
     }
 
@@ -1380,31 +1514,57 @@ mod tests {
         let mut client = WarmByokClient::new();
         client.gemini_patience = Duration::from_millis(300);
         let turn = gemini_turn("gemini-helium", true);
-        let reply = client.send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.unwrap();
+        let reply = client
+            .send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None)
+            .await
+            .unwrap();
         assert_eq!(reply.raw_text, "done");
         let seen = seen.lock().await;
         let models: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
-        assert_eq!(models, ["gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"]);
+        assert_eq!(
+            models,
+            ["gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"]
+        );
     }
 
     #[tokio::test]
     async fn a_refused_gemini_key_is_not_tried_on_other_models() {
         let (cfg, seen) = gemini_server(|_| Some(("403 Forbidden", "{}"))).await;
         let turn = gemini_turn("gemini-helium", true);
-        assert!(WarmByokClient::new().send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.is_err());
+        assert!(
+            WarmByokClient::new()
+                .send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None)
+                .await
+                .is_err()
+        );
         assert_eq!(seen.lock().await.len(), 1);
     }
 
     #[test]
     fn google_errors_say_which_limit_was_reached() {
         let detail = |details: &str| {
-            extract_error_detail(&format!(r#"[{{"error":{{"code":429,"message":"Quota exceeded","details":[{details}]}}}}]"#))
+            extract_error_detail(&format!(
+                r#"[{{"error":{{"code":429,"message":"Quota exceeded","details":[{details}]}}}}]"#
+            ))
         };
-        let minute = detail(r#"{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"},{"retryDelay":"23.4s"}"#);
-        assert!(minute.ends_with("Quota exceeded Resets in 24s."), "{minute}");
-        assert_eq!(gemini_rest(&format!("HTTP 429 Too Many Requests: {minute}")), Some(Duration::from_secs(24)));
-        let day = detail(r#"{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},{"retryDelay":"9s"}"#);
-        assert_eq!(gemini_rest(&format!("HTTP 429 Too Many Requests: {day}")), Some(Duration::from_secs(3600)));
+        let minute = detail(
+            r#"{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"},{"retryDelay":"23.4s"}"#,
+        );
+        assert!(
+            minute.ends_with("Quota exceeded Resets in 24s."),
+            "{minute}"
+        );
+        assert_eq!(
+            gemini_rest(&format!("HTTP 429 Too Many Requests: {minute}")),
+            Some(Duration::from_secs(24))
+        );
+        let day = detail(
+            r#"{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},{"retryDelay":"9s"}"#,
+        );
+        assert_eq!(
+            gemini_rest(&format!("HTTP 429 Too Many Requests: {day}")),
+            Some(Duration::from_secs(3600))
+        );
         assert_eq!(gemini_rest("HTTP 403 Forbidden"), None);
     }
 
@@ -1419,13 +1579,22 @@ mod tests {
         };
 
         let answer = r#"{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"#.to_string();
-        let (base, srv) =
-            spawn_mock_http(vec![("application/json", list.clone()), ("application/json", answer)]).await;
+        let (base, srv) = spawn_mock_http(vec![
+            ("application/json", list.clone()),
+            ("application/json", answer),
+        ])
+        .await;
         let status =
-            crate::test_byok_connection(&ProviderKind::GeminiByok, &config(base), "gemini-helium").await.unwrap();
+            crate::test_byok_connection(&ProviderKind::GeminiByok, &config(base), "gemini-helium")
+                .await
+                .unwrap();
         assert!(status.contains("gemini-helium answered"), "{status}");
         let reqs = srv.await.unwrap();
-        assert!(reqs[1].starts_with("POST /v1beta/models/gemini-helium:generateContent "), "{}", reqs[1]);
+        assert!(
+            reqs[1].starts_with("POST /v1beta/models/gemini-helium:generateContent "),
+            "{}",
+            reqs[1]
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1434,18 +1603,28 @@ mod tests {
             for (status, body) in [("200 OK", list.as_str()), ("404 Not Found", gone)] {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let _ = sock.read(&mut [0u8; 4096]).await.unwrap();
-                let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 sock.write_all((head + body).as_bytes()).await.unwrap();
                 let _ = sock.shutdown().await;
                 // Closing with unread request bytes could reset the connection.
                 let _ = sock.read_to_end(&mut Vec::new()).await;
             }
         });
-        let err = crate::test_byok_connection(&ProviderKind::GeminiByok, &config(base), "gemini-2.5-flash")
-            .await
-            .unwrap_err();
+        let err = crate::test_byok_connection(
+            &ProviderKind::GeminiByok,
+            &config(base),
+            "gemini-2.5-flash",
+        )
+        .await
+        .unwrap_err();
         server.await.unwrap();
-        assert!(format!("{err:#}").contains("no longer available"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("no longer available"),
+            "{err:#}"
+        );
     }
 
     /// Network chunks can end anywhere, including inside a multi-byte UTF-8 character.
@@ -1453,14 +1632,23 @@ mod tests {
     async fn sse_keeps_characters_split_across_network_chunks() {
         let expected = "café 日本語 🚀";
         let events = [
-            (ProviderKind::OpenAiByok, json!({"choices": [{"delta": {"content": expected}}]})),
-            (ProviderKind::AnthropicByok, json!({
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": expected}
-            })),
-            (ProviderKind::GeminiByok, json!({
-                "candidates": [{"content": {"parts": [{"text": expected}]}}]
-            })),
+            (
+                ProviderKind::OpenAiByok,
+                json!({"choices": [{"delta": {"content": expected}}]}),
+            ),
+            (
+                ProviderKind::AnthropicByok,
+                json!({
+                    "type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": expected}
+                }),
+            ),
+            (
+                ProviderKind::GeminiByok,
+                json!({
+                    "candidates": [{"content": {"parts": [{"text": expected}]}}]
+                }),
+            ),
         ];
         for (kind, event) in events {
             // The second form has no trailing newline, so it covers the end-of-stream path.
@@ -1517,7 +1705,9 @@ mod tests {
 
     #[tokio::test]
     async fn byok_errors_preserve_provider_reason_for_diagnosis_and_redact_keys() {
-        use buadive_core::{diagnose_provider_error, FailureDiagnosis, NetworkSnapshot, NetworkStatus};
+        use buadive_core::{
+            FailureDiagnosis, NetworkSnapshot, NetworkStatus, diagnose_provider_error,
+        };
 
         let healthy = NetworkSnapshot {
             status: NetworkStatus::Healthy { rtt_ms: 25 },
@@ -1554,7 +1744,8 @@ mod tests {
             ),
         ];
 
-        for (kind, provider_name, status_line, body, secret, expected_diag, expected_hint) in cases {
+        for (kind, provider_name, status_line, body, secret, expected_diag, expected_hint) in cases
+        {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             let status_owned = status_line.to_string();
@@ -1599,10 +1790,20 @@ mod tests {
             server.await.unwrap();
 
             let shown = format!("{err:#}");
-            assert!(!shown.contains(secret), "secret leaked for {provider_name}: {shown}");
-            let (diag, msg) = diagnose_provider_error(&shown, "test-model", provider_name, &healthy);
-            assert_eq!(diag, expected_diag, "wrong diagnosis for {provider_name} raw={shown} msg={msg}");
-            assert!(msg.contains(expected_hint), "unexpected msg for {provider_name}: {msg} (raw={shown})");
+            assert!(
+                !shown.contains(secret),
+                "secret leaked for {provider_name}: {shown}"
+            );
+            let (diag, msg) =
+                diagnose_provider_error(&shown, "test-model", provider_name, &healthy);
+            assert_eq!(
+                diag, expected_diag,
+                "wrong diagnosis for {provider_name} raw={shown} msg={msg}"
+            );
+            assert!(
+                msg.contains(expected_hint),
+                "unexpected msg for {provider_name}: {msg} (raw={shown})"
+            );
         }
     }
 }

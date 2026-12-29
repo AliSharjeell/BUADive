@@ -160,7 +160,6 @@ RULES:
   - In **Google Docs**: Open `https://docs.new` for a new blank doc; click canvas (`y = doc_top + 420`). To paste a screenshot + long essay at lightning speed: `hotkey {"keys":"ctrl+v"}` -> `hotkey {"keys":"enter"}` -> `hotkey {"keys":"enter"}` -> `clipboard_write {"text":"<full multi-paragraph essay>","paste":true}` (100x faster than typing char-by-char!). To **download as PDF in 1 SINGLE FAST BATCH (NO File-menu screenshots!)**: `[click({"name":"File"}), wait({"ms":250}), hotkey({"keys":"d"}), wait({"ms":250}), hotkey({"keys":"p"}), wait({"ms":1800}), list_files({"path":"Downloads","query":".pdf","sort":"newest"})]` (and if also sending on WhatsApp, append `switch_tab({"target":"whatsapp","fallback_url":"https://web.whatsapp.com/"})` to that exact same batch!).
   - When answering a question or highlighting something on screen, put the clear, concise answer directly inside `{"done":"..."}` so it renders immediately in the Dynamic Notch Output row!"#;
 
-
 /// Codex exec starts fresh on each turn. Describe the external renderer as a data
 /// contract so the planner doesn't try to find a native desktop tool in its CLI.
 pub const PAINT_PLAN: &str = r#"Generate ONE complete, high-craft JSON drawing + coloring plan for the external BUA Dive Windows Paint renderer. Your only job is to return ONE raw JSON object (no prose, no shell/CLI tools).
@@ -214,14 +213,28 @@ pub const ON_SCREEN_ANSWERS: &str = r#"
 - LENGTH: any other `done` text is written over the user's screen, so use as few words as possible. For a question: just the answer, usually under 20 words. Explain in at most two short sentences. Do not repeat the question, describe your steps, add background nobody asked for, offer more help or use markdown. Write more only when the user asks for detail, a list or steps, or when a short answer would mislead. Always say so if something failed or is unfinished."#;
 
 pub fn system_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| localized(SYSTEM_PROMPT, SYSTEM_ON_MAC) + if cfg!(target_os = "macos") { MAC_RULES } else { "" });
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        localized(SYSTEM_PROMPT, SYSTEM_ON_MAC)
+            + if cfg!(target_os = "macos") {
+                MAC_RULES
+            } else {
+                ""
+            }
+    });
     &TEXT
 }
 
 /// Compact ~420-token Core Action Kernel (Dive 5 Phase D5.0) — byte-identical prefix for fast TTFT
 /// and prompt-cache reuse across all platforms (Windows, macOS, Linux).
 pub fn core_system_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| localized(CORE_KERNEL, SYSTEM_ON_MAC) + if cfg!(target_os = "macos") { MAC_RULES } else { "" });
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        localized(CORE_KERNEL, SYSTEM_ON_MAC)
+            + if cfg!(target_os = "macos") {
+                MAC_RULES
+            } else {
+                ""
+            }
+    });
     &TEXT
 }
 
@@ -233,31 +246,57 @@ pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String
     if hay.contains("mspaint") || hay.contains("ms paint") || hay.contains("paint") {
         parts.push(ADDENDUM_PAINT);
     }
-    if hay.contains("excalidraw") || hay.contains("figma") || hay.contains("miro") || hay.contains("draw.io") || hay.contains("canvas") {
+    if hay.contains("excalidraw")
+        || hay.contains("figma")
+        || hay.contains("miro")
+        || hay.contains("draw.io")
+        || hay.contains("canvas")
+    {
         parts.push(ADDENDUM_CANVAS);
     }
     if hay.contains("blender") || hay.contains("3d model") {
         parts.push(ADDENDUM_BLENDER);
     }
-    if hay.contains("google docs") || hay.contains("docs.google") || hay.contains("docs.new") || hay.contains("essay") {
+    if hay.contains("google docs")
+        || hay.contains("docs.google")
+        || hay.contains("docs.new")
+        || hay.contains("essay")
+    {
         parts.push(ADDENDUM_DOCS);
     }
     if hay.contains("whatsapp") {
         parts.push(ADDENDUM_WHATSAPP);
     }
-    if hay.contains("krillion") || hay.contains("chess") || hay.contains("tetris") || hay.contains("falling") {
+    if hay.contains("krillion")
+        || hay.contains("chess")
+        || hay.contains("tetris")
+        || hay.contains("falling")
+    {
         parts.push(ADDENDUM_GAMES);
     }
     parts.join("\n")
 }
 
 pub fn controls_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| localized(CONTROLS, &[("Windows UI Automation renderer", "macOS Accessibility renderer")]));
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        localized(
+            CONTROLS,
+            &[(
+                "Windows UI Automation renderer",
+                "macOS Accessibility renderer",
+            )],
+        )
+    });
     &TEXT
 }
 
 pub fn compaction_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| localized(COMPACTION_SYSTEM_PROMPT, &[("a Windows desktop agent", "a macOS desktop agent")]));
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        localized(
+            COMPACTION_SYSTEM_PROMPT,
+            &[("a Windows desktop agent", "a macOS desktop agent")],
+        )
+    });
     &TEXT
 }
 
@@ -284,7 +323,9 @@ fn localized(text: &str, on_mac: &[(&str, &str)]) -> String {
     if !cfg!(target_os = "macos") {
         return text.to_string();
     }
-    on_mac.iter().fold(text.to_string(), |text, (from, to)| text.replace(from, to))
+    on_mac
+        .iter()
+        .fold(text.to_string(), |text, (from, to)| text.replace(from, to))
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -298,13 +339,28 @@ fn linux_action_examples_start_with_complete_steps() {
 
 /// Applied in order. The test fails when an edit to the prompt orphans an entry.
 const SYSTEM_ON_MAC: &[(&str, &str)] = &[
-    ("ultra-fast native Windows desktop", "ultra-fast native macOS desktop"),
-    ("the user's Windows PC via Windows UI Automation (UIA) DOM elements", "the user's Mac via its Accessibility tree (called the UIA DOM below)"),
-    ("calc|notepad|chrome|edge|spotify|blender|paint|...", "calculator|textedit|safari|chrome|spotify|blender|..."),
+    (
+        "ultra-fast native Windows desktop",
+        "ultra-fast native macOS desktop",
+    ),
+    (
+        "the user's Windows PC via Windows UI Automation (UIA) DOM elements",
+        "the user's Mac via its Accessibility tree (called the UIA DOM below)",
+    ),
+    (
+        "calc|notepad|chrome|edge|spotify|blender|paint|...",
+        "calculator|textedit|safari|chrome|spotify|blender|...",
+    ),
     ("any installed Windows app", "any installed Mac app"),
-    ("installed Windows Win32 & Store apps on this PC", "installed apps on this Mac"),
+    (
+        "installed Windows Win32 & Store apps on this PC",
+        "installed apps on this Mac",
+    ),
     (r"C:\\...", "/Users/..."),
-    ("ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab|shift+a", "cmd+l|cmd+a|enter|escape|cmd+w|cmd+q|tab|shift+a"),
+    (
+        "ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab|shift+a",
+        "cmd+l|cmd+a|enter|escape|cmd+w|cmd+q|tab|shift+a",
+    ),
     ("optional shift|ctrl|alt", "optional shift|cmd|ctrl|option"),
     ("alt+left", "cmd+["),
     ("full Windows OLE drag-and-drop", "full drag-and-drop"),
@@ -316,7 +372,10 @@ const SYSTEM_ON_MAC: &[(&str, &str)] = &[
     (r#"hotkey("ctrl+a")"#, r#"hotkey("cmd+a")"#),
     ("separate turn on `ctrl+a`", "separate turn on `cmd+a`"),
     ("Ctrl+Shift+[", "Cmd+Option+["),
-    (r#" Only click outside `WIN` when targeting the Windows Taskbar after `screenshot(scope="screen")`."#, ""),
+    (
+        r#" Only click outside `WIN` when targeting the Windows Taskbar after `screenshot(scope="screen")`."#,
+        "",
+    ),
     ("Ctrl+V", "Cmd+V"),
     ("ctrl+v", "cmd+v"),
     ("ultra-fast GDI visual fallback (~15ms!)", "visual fallback"),
@@ -338,8 +397,23 @@ mod tests {
             assert!(text.contains(from), "no longer in the prompt: {from}");
             text = text.replace(from, to);
         }
-        for gone in ["Windows PC", "win+r", "alt+f4", ".exe`", "CF_HDROP", "GDI", "Downloads\\", "ctrl+v", "ctrl+a", "Taskbar", "alt+left"] {
-            assert!(!system_prompt().contains(gone), "{gone} is still in the Mac prompt");
+        for gone in [
+            "Windows PC",
+            "win+r",
+            "alt+f4",
+            ".exe`",
+            "CF_HDROP",
+            "GDI",
+            "Downloads\\",
+            "ctrl+v",
+            "ctrl+a",
+            "Taskbar",
+            "alt+left",
+        ] {
+            assert!(
+                !system_prompt().contains(gone),
+                "{gone} is still in the Mac prompt"
+            );
         }
         assert!(controls_prompt().contains("macOS") && compaction_prompt().contains("macOS"));
     }

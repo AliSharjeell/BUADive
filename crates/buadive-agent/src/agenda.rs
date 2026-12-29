@@ -35,14 +35,23 @@ pub(crate) fn retires_closed_app(old_goal: &str, close_cmd: &str) -> bool {
         ("notepad", &["notepad"]),
         ("calculator", &["calculator", "calc"]),
         ("blender", &["blender"]),
-        ("browser", &["browser", "dia", "chrome", "edge", "firefox", "brave"]),
+        (
+            "browser",
+            &["browser", "dia", "chrome", "edge", "firefox", "brave"],
+        ),
         ("linkedin", &["linkedin"]),
         ("github", &["github"]),
     ];
     for (canonical, aliases) in APPS {
-        let cmd_hits = cmd.contains(canonical) || aliases.iter().any(|a| format!(" {cmd} ").contains(&format!(" {a} ")));
+        let cmd_hits = cmd.contains(canonical)
+            || aliases
+                .iter()
+                .any(|a| format!(" {cmd} ").contains(&format!(" {a} ")));
         if cmd_hits {
-            let old_hits = old.contains(canonical) || aliases.iter().any(|a| format!(" {old} ").contains(&format!(" {a} ")));
+            let old_hits = old.contains(canonical)
+                || aliases
+                    .iter()
+                    .any(|a| format!(" {old} ").contains(&format!(" {a} ")));
             if old_hits {
                 return true;
             }
@@ -63,7 +72,15 @@ pub(crate) fn is_ephemeral_paused_goal(goal: &str) -> bool {
         && !words.iter().any(|w| {
             matches!(
                 *w,
-                "open" | "launch" | "draw" | "search" | "find" | "play" | "close" | "copy" | "paste"
+                "open"
+                    | "launch"
+                    | "draw"
+                    | "search"
+                    | "find"
+                    | "play"
+                    | "close"
+                    | "copy"
+                    | "paste"
             )
         })
     {
@@ -186,31 +203,78 @@ pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
 // A close command can arrive as a partial interruption before the recognizer
 // names the game. Check again at resume time with the completed utterance.
 pub(crate) fn retires_game(old: &str, request: &str) -> bool {
-    let normalize = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty()).map(|s| if s == "tetros" { "tetris" } else { s })
-        .collect::<Vec<_>>().join(" ");
+    let normalize = |text: &str| {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(|s| if s == "tetros" { "tetris" } else { s })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let old = normalize(old);
     let next = normalize(request);
-    let names = ["tetris", "tetrio", "tetr io", "cookie clicker", "cookieclicker"];
+    let names = [
+        "tetris",
+        "tetrio",
+        "tetr io",
+        "cookie clicker",
+        "cookieclicker",
+    ];
     let game = |line: &str, name: &str| format!(" {line} ").contains(&format!(" {name} "));
-    if !old.split_whitespace().any(|w| matches!(w, "play" | "playing" | "spil" | "click" | "clicker" | "autoclicker"))
-        || !(names.iter().any(|n| game(&old, n)) || old.contains("the cookie")) {
+    if !old.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "play" | "playing" | "spil" | "click" | "clicker" | "autoclicker"
+        )
+    }) || !(names.iter().any(|n| game(&old, n)) || old.contains("the cookie"))
+    {
         return false;
     }
     let mut cmd = next.as_str();
-    for prefix in ["yes ", "okay ", "hey ", "skydive ", "dive ", "please ", "can you ", "could you "] {
+    for prefix in [
+        "yes ",
+        "okay ",
+        "hey ",
+        "skydive ",
+        "dive ",
+        "please ",
+        "can you ",
+        "could you ",
+    ] {
         cmd = cmd.strip_prefix(prefix).unwrap_or(cmd);
     }
-    if !["stop playing", "stop clicking", "stop the game", "close ", "quit ", "exit ", "luk ", "stop med at spille"].iter()
-        .any(|s| cmd.starts_with(s)) {
+    if ![
+        "stop playing",
+        "stop clicking",
+        "stop the game",
+        "close ",
+        "quit ",
+        "exit ",
+        "luk ",
+        "stop med at spille",
+    ]
+    .iter()
+    .any(|s| cmd.starts_with(s))
+    {
         return false;
     }
     if names.iter().any(|name| game(cmd, name)) {
-        return names.iter().any(|name| game(cmd, name) &&
-            (game(&old, name) || (name.starts_with("cookie") && old.contains("the cookie"))));
+        return names.iter().any(|name| {
+            game(cmd, name)
+                && (game(&old, name) || (name.starts_with("cookie") && old.contains("the cookie")))
+        });
     }
-    cmd.starts_with("stop playing") || cmd.starts_with("stop clicking")
-        || matches!(cmd, "close it" | "close the game" | "quit the game" | "stop the game" | "exit the game" | "luk spillet")
+    cmd.starts_with("stop playing")
+        || cmd.starts_with("stop clicking")
+        || matches!(
+            cmd,
+            "close it"
+                | "close the game"
+                | "quit the game"
+                | "stop the game"
+                | "exit the game"
+                | "luk spillet"
+        )
 }
 
 fn clean(s: &str) -> String {
@@ -230,10 +294,29 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         return true;
     }
     let text = clean(s);
-    ["draw a", "draw an", "draw the", "draw me a", "draw me an", "draw me the",
-        "sketch me a", "paint me a", "make me a", "create me a", "paint a", "sketch a", "open the",
-     "find the", "search for", "show me where", "make a", "create a", "like a"]
-        .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
+    [
+        "draw a",
+        "draw an",
+        "draw the",
+        "draw me a",
+        "draw me an",
+        "draw me the",
+        "sketch me a",
+        "paint me a",
+        "make me a",
+        "create me a",
+        "paint a",
+        "sketch a",
+        "open the",
+        "find the",
+        "search for",
+        "show me where",
+        "make a",
+        "create a",
+        "like a",
+    ]
+    .iter()
+    .any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,7 +340,9 @@ pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
     let mut text = english.as_deref().unwrap_or(&raw).trim();
     loop {
         let before = text;
-        for lead in ["okay ", "ok ", "alright ", "oh ", "ah ", "hey ", "yo ", "bro "] {
+        for lead in [
+            "okay ", "ok ", "alright ", "oh ", "ah ", "hey ", "yo ", "bro ",
+        ] {
             if let Some(rest) = text.strip_prefix(lead) {
                 text = rest.trim_start_matches([' ', ',']);
             }
@@ -355,7 +440,9 @@ pub(crate) fn is_same_pending_intent(active_text: &str, incoming_text: &str) -> 
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    if b.iter().any(|w| matches!(w.as_str(), "scroll" | "down" | "up" | "left" | "right")) {
+    if b.iter()
+        .any(|w| matches!(w.as_str(), "scroll" | "down" | "up" | "left" | "right"))
+    {
         return false;
     }
     a == b || (b.len() <= 2 && b.iter().all(|w| a.contains(w)))
@@ -375,9 +462,9 @@ pub(crate) fn classify_route(active: &SteerEvent, ev: &SteerEvent) -> SpeechRout
     }
     match route(active, ev) {
         Some(Change::Stop) => SpeechRouteKind::Stop,
-        Some(Change::Replace(_) | Change::Discard | Change::DropPrevious | Change::DropOriginal) => {
-            SpeechRouteKind::Replacement
-        }
+        Some(
+            Change::Replace(_) | Change::Discard | Change::DropPrevious | Change::DropOriginal,
+        ) => SpeechRouteKind::Replacement,
         Some(Change::Interrupt(_)) => SpeechRouteKind::ExplicitDetour,
         Some(Change::Finished) | None => {
             if ev.extends(active) {
@@ -411,9 +498,11 @@ pub(crate) fn is_destructive_goal(goal: &str) -> bool {
 fn norm_words(s: &str) -> Vec<String> {
     s.split_whitespace()
         .map(|w| {
-            w.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '“' | '”'))
-                .replace('’', "'")
-                .to_ascii_lowercase()
+            w.trim_matches(|c: char| {
+                matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '“' | '”')
+            })
+            .replace('’', "'")
+            .to_ascii_lowercase()
         })
         .filter(|w| !w.is_empty())
         .collect()
@@ -450,8 +539,22 @@ fn suffix_changes_target_or_negates(prev_words: &[String], added_suffix: &[Strin
         let compound_shift = matches!(
             (last_prev, first),
             ("youtube", "music" | "studio" | "tv" | "kids" | "shorts")
-                | ("google", "docs" | "doc" | "sheets" | "slides" | "drive" | "maps" | "calendar" | "meet" | "mail")
-                | ("github", "copilot" | "desktop" | "gist" | "issues" | "pulls")
+                | (
+                    "google",
+                    "docs"
+                        | "doc"
+                        | "sheets"
+                        | "slides"
+                        | "drive"
+                        | "maps"
+                        | "calendar"
+                        | "meet"
+                        | "mail"
+                )
+                | (
+                    "github",
+                    "copilot" | "desktop" | "gist" | "issues" | "pulls"
+                )
                 | ("apple", "music" | "tv" | "maps")
         );
         if compound_shift {
@@ -502,8 +605,8 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
         if prev.is_empty() || next.is_empty() || prev == next {
             return false;
         }
-        let is_prefix_extension = next.len() >= prev.len()
-            && prev.iter().zip(next.iter()).all(|(a, b)| a == b);
+        let is_prefix_extension =
+            next.len() >= prev.len() && prev.iter().zip(next.iter()).all(|(a, b)| a == b);
         if !is_prefix_extension {
             // Equal-length target replacement, shortened hypothesis, or earlier token changed!
             return true;
@@ -516,16 +619,36 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
     let raw = clean(&ev.text);
     let english = buadive_core::to_english(&raw);
     let mut text = english.as_deref().unwrap_or(&raw);
-    while let Some(rest) = ["okay", "ok", "please", "uh", "um", "so", "well"].iter()
-        .find_map(|lead| text.strip_prefix(lead).filter(|rest| rest.starts_with([' ', ','])))
+    while let Some(rest) = ["okay", "ok", "please", "uh", "um", "so", "well"]
+        .iter()
+        .find_map(|lead| {
+            text.strip_prefix(lead)
+                .filter(|rest| rest.starts_with([' ', ',']))
+        })
     {
         text = rest.trim_start_matches([' ', ',']);
     }
     [
-        "make it ", "make that ", "change it ", "change the ", "use ", "click use ", "like use ",
-        "i meant ", "i mean ", "but ", "and don't ", "and do not ",
-        "i told you ", "don't click", "do not click", "not click", "don't say ", "do not say ",
-        "no, ", "no bro ",
+        "make it ",
+        "make that ",
+        "change it ",
+        "change the ",
+        "use ",
+        "click use ",
+        "like use ",
+        "i meant ",
+        "i mean ",
+        "but ",
+        "and don't ",
+        "and do not ",
+        "i told you ",
+        "don't click",
+        "do not click",
+        "not click",
+        "don't say ",
+        "do not say ",
+        "no, ",
+        "no bro ",
     ]
     .iter()
     .any(|start| text.starts_with(start))
@@ -587,7 +710,11 @@ fn extract_abandonment_pivot(raw_text: &str, normalized: &str) -> Option<Option<
 /// True when `incoming` is a dependent continuation clause, pronoun follow-up, VAD split
 /// fragment, or feedback/coaching line for `active` that MUST stay attached to the active
 /// workflow instead of pausing the prerequisite task and jumping ahead!
-fn is_dependent_continuation(active_text: &str, raw_incoming: &str, normalized_incoming: &str) -> bool {
+fn is_dependent_continuation(
+    active_text: &str,
+    raw_incoming: &str,
+    normalized_incoming: &str,
+) -> bool {
     let words: Vec<&str> = normalized_incoming.split_whitespace().collect();
     if words.is_empty() {
         return true;
@@ -598,7 +725,16 @@ fn is_dependent_continuation(active_text: &str, raw_incoming: &str, normalized_i
         let w = words[0];
         let is_standalone = matches!(
             w,
-            "stop" | "cancel" | "abort" | "pause" | "resume" | "scroll" | "back" | "close" | "quit" | "exit"
+            "stop"
+                | "cancel"
+                | "abort"
+                | "pause"
+                | "resume"
+                | "scroll"
+                | "back"
+                | "close"
+                | "quit"
+                | "exit"
         );
         if !is_standalone {
             return true;
@@ -695,7 +831,9 @@ fn is_dependent_continuation(active_text: &str, raw_incoming: &str, normalized_i
         return true;
     }
     // Short "bro ..." coaching remark while an active goal is running (unless launching a new app)
-    if (raw_incoming.starts_with("bro ") || raw_incoming.starts_with("bro, ") || raw_incoming.starts_with("no bro"))
+    if (raw_incoming.starts_with("bro ")
+        || raw_incoming.starts_with("bro, ")
+        || raw_incoming.starts_with("no bro"))
         && !["open ", "launch ", "go to ", "switch to "]
             .iter()
             .any(|v| normalized_incoming.starts_with(v))
@@ -830,7 +968,12 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
                 continue;
             }
             let rest = tail.trim_start_matches([' ', ',', '.']);
-            let rest = rest.strip_prefix("and ").or_else(|| rest.strip_prefix("и ")).or_else(|| rest.strip_prefix("și ")).unwrap_or(rest).trim();
+            let rest = rest
+                .strip_prefix("and ")
+                .or_else(|| rest.strip_prefix("и "))
+                .or_else(|| rest.strip_prefix("și "))
+                .unwrap_or(rest)
+                .trim();
             let rest_clean = rest
                 .trim_start_matches("scratches ")
                 .trim_start_matches("scratch ")
@@ -921,13 +1064,36 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     }
     // A self-contained correction replaces the earlier request. A new
     // attribute or constraint belongs to that request, never a detour.
-    if ["actually ", "actually, ", "no ", "no, ", "i said ", "i meant ", "i mean ", "wait, ", "wait "]
-        .iter().any(|prefix| raw.starts_with(prefix))
+    if [
+        "actually ",
+        "actually, ",
+        "no ",
+        "no, ",
+        "i said ",
+        "i meant ",
+        "i mean ",
+        "wait, ",
+        "wait ",
+    ]
+    .iter()
+    .any(|prefix| raw.starts_with(prefix))
     {
-        let request = ["i said ", "i meant ", "i mean "].iter()
-            .find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(text);
-        if ["open ", "launch ", "switch ", "go to ", "close ", "find ", "search ", "navigate "]
-            .iter().any(|verb| request.starts_with(verb))
+        let request = ["i said ", "i meant ", "i mean "]
+            .iter()
+            .find_map(|prefix| text.strip_prefix(prefix))
+            .unwrap_or(text);
+        if [
+            "open ",
+            "launch ",
+            "switch ",
+            "go to ",
+            "close ",
+            "find ",
+            "search ",
+            "navigate ",
+        ]
+        .iter()
+        .any(|verb| request.starts_with(verb))
         {
             return Some(Change::Replace(ev.clone()));
         }
@@ -940,8 +1106,11 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         }
     }
     // A second utterance requests another wheel action. Its final is still the same occurrence.
-    if active.session.is_some() && active.session == ev.session && active.utterance.is_some()
-        && ev.utterance > active.utterance && crate::local::is_scroll_command(&active.text)
+    if active.session.is_some()
+        && active.session == ev.session
+        && active.utterance.is_some()
+        && ev.utterance > active.utterance
+        && crate::local::is_scroll_command(&active.text)
         && crate::local::is_scroll_command(&ev.text)
     {
         return Some(Change::Replace(ev.clone()));
@@ -994,14 +1163,17 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             return Some(Change::Interrupt(ev.clone()));
         }
     }
-    if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text) {
+    if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text)
+    {
         return None;
     }
     if is_dependent_continuation(&active.text, &raw, text) {
         return None;
     }
     #[cfg(target_os = "linux")]
-    if buadive_voice::audience::follow_up(&raw) { return None; }
+    if buadive_voice::audience::follow_up(&raw) {
+        return None;
+    }
     // Refinements and the next clause of a spoken command stay with the active goal.
     if [
         "and ",
@@ -1058,7 +1230,11 @@ mod tests {
         assert_eq!(pending, ["draw a house", "play Cookie Clicker"]);
         pending.retain(|old| !retires_game(old, "Yes, Close Tetris and Cookie Clicker."));
         assert_eq!(pending, ["draw a house"]);
-        for request in ["why did you close Tetris?", "don't stop playing", "close my email"] {
+        for request in [
+            "why did you close Tetris?",
+            "don't stop playing",
+            "close my email",
+        ] {
             assert!(!retires_game(&first.text, request));
         }
     }
@@ -1092,18 +1268,48 @@ mod tests {
     #[test]
     fn changes_revise_the_plan_but_added_clauses_do_not() {
         let first = voice(1, "draw a house");
-        for text in ["Make it red.", "Okay use blue", "I meant the left one", "But don't send it", "and don't save it"] {
+        for text in [
+            "Make it red.",
+            "Okay use blue",
+            "I meant the left one",
+            "But don't send it",
+            "and don't save it",
+        ] {
             assert!(revises_plan(&first, &voice(2, text)), "{text}");
-            assert!(route(&first, &voice(2, text)).is_none(), "already handled: {text}");
+            assert!(
+                route(&first, &voice(2, text)).is_none(),
+                "already handled: {text}"
+            );
         }
-        for text in ["and use blue", "Then add a chimney", "also make it red", "with a door", "Okay.", "yes", "continue"] {
+        for text in [
+            "and use blue",
+            "Then add a chimney",
+            "also make it red",
+            "with a door",
+            "Okay.",
+            "yes",
+            "continue",
+        ] {
             assert!(!revises_plan(&first, &voice(2, text)), "{text}");
         }
         // The plan may start on the first words of a sentence. Its ending is not a change.
-        let part = SteerEvent::voice_partial("use the pencil", "use the pencil", 3).in_session(8).in_utterance(1);
-        assert!(!revises_plan(&part, &voice(1, "use the pencil and draw a house")));
-        assert!(!revises_plan(&first, &SteerEvent::voice_partial("make it", "make it", 2).in_session(8).in_utterance(2)));
-        assert!(revises_plan(&first, &SteerEvent::text_final("make it red", 3)));
+        let part = SteerEvent::voice_partial("use the pencil", "use the pencil", 3)
+            .in_session(8)
+            .in_utterance(1);
+        assert!(!revises_plan(
+            &part,
+            &voice(1, "use the pencil and draw a house")
+        ));
+        assert!(!revises_plan(
+            &first,
+            &SteerEvent::voice_partial("make it", "make it", 2)
+                .in_session(8)
+                .in_utterance(2)
+        ));
+        assert!(revises_plan(
+            &first,
+            &SteerEvent::text_final("make it red", 3)
+        ));
     }
 
     #[test]
@@ -1113,11 +1319,23 @@ mod tests {
             assert!(route(&first, &voice(2, text)).is_none(), "{text}");
         }
         for text in ["افتح الحاسبة", "وافتح Blender"] {
-            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+            assert!(
+                matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))),
+                "{text}"
+            );
         }
-        assert!(matches!(route(&first, &voice(2, "انسى هذا")), Some(Change::Discard)));
-        assert!(matches!(route(&first, &voice(2, "الغي المهمة السابقة")), Some(Change::DropPrevious)));
-        assert!(matches!(route(&first, &voice(2, "وقف كل شيء")), Some(Change::Stop)));
+        assert!(matches!(
+            route(&first, &voice(2, "انسى هذا")),
+            Some(Change::Discard)
+        ));
+        assert!(matches!(
+            route(&first, &voice(2, "الغي المهمة السابقة")),
+            Some(Change::DropPrevious)
+        ));
+        assert!(matches!(
+            route(&first, &voice(2, "وقف كل شيء")),
+            Some(Change::Stop)
+        ));
         assert!(route(&voice(1, "ارسم"), &voice(2, "بيت عند البحر")).is_none());
     }
 
@@ -1125,31 +1343,79 @@ mod tests {
     fn indonesian_stop_phrases_reach_the_right_task() {
         let first = voice(1, "Gambar rumah");
         for text in ["Berhenti", "Batal", "Hentikan semuanya"] {
-            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+            assert!(
+                matches!(route(&first, &voice(2, text)), Some(Change::Stop)),
+                "{text}"
+            );
         }
         for text in ["Batalkan", "Gak jadi deh"] {
-            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+            assert!(
+                matches!(route(&first, &voice(2, text)), Some(Change::Discard)),
+                "{text}"
+            );
         }
-        assert!(matches!(route(&first, &voice(2, "Batalkan tugas sebelumnya")), Some(Change::DropPrevious)));
-        for text in ["Jangan berhenti", "Jangan tutup jendela ini", "Batalkan pesanan terakhir"] {
-            assert!(!matches!(route(&first, &voice(2, text)),
-                Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)), "{text}");
+        assert!(matches!(
+            route(&first, &voice(2, "Batalkan tugas sebelumnya")),
+            Some(Change::DropPrevious)
+        ));
+        for text in [
+            "Jangan berhenti",
+            "Jangan tutup jendela ini",
+            "Batalkan pesanan terakhir",
+        ] {
+            assert!(
+                !matches!(
+                    route(&first, &voice(2, text)),
+                    Some(
+                        Change::Stop
+                            | Change::Discard
+                            | Change::DropPrevious
+                            | Change::DropOriginal
+                    )
+                ),
+                "{text}"
+            );
         }
     }
 
     #[test]
     fn russian_follow_ups_reach_the_right_task() {
         let first = voice(1, "Нарисуй дом");
-        for text in ["И добавь трубу", "Сделай его красным", "Да", "Продолжай", "Нарисуй дом."] {
+        for text in [
+            "И добавь трубу",
+            "Сделай его красным",
+            "Да",
+            "Продолжай",
+            "Нарисуй дом.",
+        ] {
             assert!(route(&first, &voice(2, text)).is_none(), "{text}");
         }
-        for text in ["Открой калькулятор", "Также открой Blender", "Не надо закрывать окно"] {
-            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        for text in [
+            "Открой калькулятор",
+            "Также открой Blender",
+            "Не надо закрывать окно",
+        ] {
+            assert!(
+                matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))),
+                "{text}"
+            );
         }
-        assert!(matches!(route(&first, &voice(2, "Забудь об этом")), Some(Change::Discard)));
-        assert!(matches!(route(&first, &voice(2, "Отмени предыдущую задачу")), Some(Change::DropPrevious)));
-        assert!(matches!(route(&first, &voice(2, "Останови всё")), Some(Change::Stop)));
-        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Забудь это, открой Paint")) else { panic!() };
+        assert!(matches!(
+            route(&first, &voice(2, "Забудь об этом")),
+            Some(Change::Discard)
+        ));
+        assert!(matches!(
+            route(&first, &voice(2, "Отмени предыдущую задачу")),
+            Some(Change::DropPrevious)
+        ));
+        assert!(matches!(
+            route(&first, &voice(2, "Останови всё")),
+            Some(Change::Stop)
+        ));
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Забудь это, открой Paint"))
+        else {
+            panic!()
+        };
         assert_eq!(ev.text, "открой Paint");
         assert!(route(&voice(1, "Нарисуй"), &voice(2, "дом у озера")).is_none());
     }
@@ -1157,36 +1423,82 @@ mod tests {
     #[test]
     fn romanian_follow_ups_reach_the_right_task() {
         let first = voice(1, "Desenează o casă");
-        for text in ["Și adaugă un coș", "Fă-o roșie", "Da", "Continuă", "Desenează o casă."] {
+        for text in [
+            "Și adaugă un coș",
+            "Fă-o roșie",
+            "Da",
+            "Continuă",
+            "Desenează o casă.",
+        ] {
             assert!(route(&first, &voice(2, text)).is_none(), "{text}");
         }
         for text in ["Deschide calculatorul", "Nu închide fereastra"] {
-            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+            assert!(
+                matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))),
+                "{text}"
+            );
         }
         for text in ["Oprește", "Oprește-te!", "Oprește tot", "Anulare"] {
-            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+            assert!(
+                matches!(route(&first, &voice(2, text)), Some(Change::Stop)),
+                "{text}"
+            );
         }
         for text in ["Anulează", "Las-o baltă", "Nu mai trebuie"] {
-            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+            assert!(
+                matches!(route(&first, &voice(2, text)), Some(Change::Discard)),
+                "{text}"
+            );
         }
-        assert!(matches!(route(&first, &voice(2, "Anulează sarcina anterioară")), Some(Change::DropPrevious)));
+        assert!(matches!(
+            route(&first, &voice(2, "Anulează sarcina anterioară")),
+            Some(Change::DropPrevious)
+        ));
         for text in ["Mulțumesc!", "Mersi mult.", "Super"] {
-            assert!(is_standalone_acknowledgment(text) && route(&first, &voice(2, text)).is_none(), "{text}");
+            assert!(
+                is_standalone_acknowledgment(text) && route(&first, &voice(2, text)).is_none(),
+                "{text}"
+            );
         }
-        assert!(!is_standalone_acknowledgment("Scrie un răspuns cu mulțumesc"));
-        for text in ["Anulează comanda de pe eMAG", "Nu te opri", "Oprește muzica"] {
-            assert!(!matches!(route(&first, &voice(2, text)),
-                Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)), "{text}");
+        assert!(!is_standalone_acknowledgment(
+            "Scrie un răspuns cu mulțumesc"
+        ));
+        for text in [
+            "Anulează comanda de pe eMAG",
+            "Nu te opri",
+            "Oprește muzica",
+        ] {
+            assert!(
+                !matches!(
+                    route(&first, &voice(2, text)),
+                    Some(
+                        Change::Stop
+                            | Change::Discard
+                            | Change::DropPrevious
+                            | Change::DropOriginal
+                    )
+                ),
+                "{text}"
+            );
         }
-        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Lasă asta, deschide Paint")) else { panic!() };
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Lasă asta, deschide Paint"))
+        else {
+            panic!()
+        };
         assert_eq!(ev.text, "deschide Paint");
         assert!(route(&voice(1, "Desenează o"), &voice(2, "casă lângă lac")).is_none());
     }
 
     #[test]
     fn voice_pause_before_the_subject_does_not_push_a_task() {
-        assert!(route(&voice(1,"Can you draw a"), &voice(2,"car like a")).is_none());
-        assert!(route(&voice(2,"Can you draw a car like a"), &voice(3,"Lamborghini")).is_none());
+        assert!(route(&voice(1, "Can you draw a"), &voice(2, "car like a")).is_none());
+        assert!(
+            route(
+                &voice(2, "Can you draw a car like a"),
+                &voice(3, "Lamborghini")
+            )
+            .is_none()
+        );
         assert!(!unfinished_request("Draw a Lamborghini"));
         assert!(route(&voice(1, "Draw me a..."), &voice(2, "Two-story house.")).is_none());
         assert!(!unfinished_request("Draw me a two-story house."));
@@ -1196,13 +1508,28 @@ mod tests {
     #[test]
     fn spoken_corrections_and_additions_keep_the_right_task() {
         let goal = voice(1, "Draw a house");
-        for text in ["Actually, make it blue", "I said red", "Also, give it a roof", "And, add a window"] {
+        for text in [
+            "Actually, make it blue",
+            "I said red",
+            "Also, give it a roof",
+            "And, add a window",
+        ] {
             assert!(route(&goal, &voice(2, text)).is_none(), "{text}");
         }
-        for correction in ["Actually, open a terminal", "No, open Firefox", "Wait, switch to workspace 2"] {
-            assert!(matches!(route(&goal, &voice(2, correction)), Some(Change::Replace(_))));
+        for correction in [
+            "Actually, open a terminal",
+            "No, open Firefox",
+            "Wait, switch to workspace 2",
+        ] {
+            assert!(matches!(
+                route(&goal, &voice(2, correction)),
+                Some(Change::Replace(_))
+            ));
         }
-        assert!(matches!(route(&goal, &voice(2,"Also, open a terminal")), Some(Change::Interrupt(_))));
+        assert!(matches!(
+            route(&goal, &voice(2, "Also, open a terminal")),
+            Some(Change::Interrupt(_))
+        ));
     }
 
     #[test]
@@ -1268,15 +1595,38 @@ mod tests {
     fn workflow_continuations_and_abandonment_pivots_prevent_zombie_tasks() {
         // 1. MrBeast -> "just copy the link and Paste it in docs." MUST stay attached (None),
         // NEVER pause the MrBeast search and jump ahead to copying youtube.com!
-        let mrbeast = voice(1, "Search, uh, Mr. Beast. and then go to his most popular video");
-        assert!(route(&mrbeast, &voice(2, "just copy the link and Paste it in docs.")).is_none());
-        assert!(route(&mrbeast, &SteerEvent::voice_partial("Just copy the", "Just copy the", 3).in_session(8).in_utterance(2)).is_none());
+        let mrbeast = voice(
+            1,
+            "Search, uh, Mr. Beast. and then go to his most popular video",
+        );
+        assert!(
+            route(
+                &mrbeast,
+                &voice(2, "just copy the link and Paste it in docs.")
+            )
+            .is_none()
+        );
+        assert!(
+            route(
+                &mrbeast,
+                &SteerEvent::voice_partial("Just copy the", "Just copy the", 3)
+                    .in_session(8)
+                    .in_utterance(2)
+            )
+            .is_none()
+        );
 
         // 2. Repo selection, highlight follow-ups, and 1-word VAD fragments MUST NOT stack detours!
         let repos = voice(1, "Uh, go to my repos");
         assert!(route(&repos, &voice(2, "the first repo.")).is_none());
         let first_repo = voice(2, "the first repo.");
-        assert!(route(&first_repo, &voice(3, "Yeah, highlight how many stars it has.")).is_none());
+        assert!(
+            route(
+                &first_repo,
+                &voice(3, "Yeah, highlight how many stars it has.")
+            )
+            .is_none()
+        );
         let tetris = voice(1, "Okay, you know what? Just search Tetris and play.");
         assert!(route(&tetris, &voice(2, "game.")).is_none());
         assert!(route(&tetris, &voice(3, "Yeah, play it.")).is_none());
@@ -1291,10 +1641,15 @@ mod tests {
         // 4. Explicit pivots replace and clear stale paused workflows!
         let docs = voice(1, "just copy the link and Paste it in docs.");
         assert!(matches!(
-            route(&docs, &voice(2, "Okay, cool. Now I want you to go to my GitHub profile.")),
+            route(
+                &docs,
+                &voice(2, "Okay, cool. Now I want you to go to my GitHub profile.")
+            ),
             Some(Change::Replace(_))
         ));
-        assert!(clears_pending_on_replace("Okay, cool. Now I want you to go to my GitHub profile."));
+        assert!(clears_pending_on_replace(
+            "Okay, cool. Now I want you to go to my GitHub profile."
+        ));
         assert!(matches!(
             route(&docs, &voice(2, "Okay, you know what's crap.")),
             Some(Change::Discard)
@@ -1302,12 +1657,17 @@ mod tests {
         let game = voice(1, "Bro, Fox, I want to win.");
         let Some(Change::Replace(ev)) = route(
             &game,
-            &voice(2, "You know what? Leave that. I'll click on the Tetris Online button."),
+            &voice(
+                2,
+                "You know what? Leave that. I'll click on the Tetris Online button.",
+            ),
         ) else {
             panic!("expected Replace on 'You know what? Leave that...'")
         };
         assert!(ev.text.to_ascii_lowercase().contains("tetris online"));
-        assert!(clears_pending_on_replace("You know what? Leave that. I'll click on the Tetris Online button."));
+        assert!(clears_pending_on_replace(
+            "You know what? Leave that. I'll click on the Tetris Online button."
+        ));
     }
 
     #[test]
@@ -1355,9 +1715,14 @@ mod tests {
         ));
         assert!(is_ephemeral_paused_goal("Can you open a browser?"));
         assert!(is_ephemeral_paused_goal("Open DR"));
-        assert!(clears_pending_on_replace("Oh, scratch everything. Go to notifications."));
+        assert!(clears_pending_on_replace(
+            "Oh, scratch everything. Go to notifications."
+        ));
         let active = voice(1, "Switch account to GameSome");
-        let Some(Change::Replace(ev)) = route(&active, &voice(2, "Oh, scratch everything. Go to notifications.")) else {
+        let Some(Change::Replace(ev)) = route(
+            &active,
+            &voice(2, "Oh, scratch everything. Go to notifications."),
+        ) else {
             panic!("expected Replace for 'Oh, scratch everything. Go to notifications.'")
         };
         assert_eq!(ev.text, "Go to notifications.");
@@ -1367,10 +1732,16 @@ mod tests {
 #[test]
 fn second_scroll_replaces_a_planning_turn_but_not_its_own_partial() {
     use buadive_core::SteerEvent;
-    let first = SteerEvent::voice_final("Scroll down.", 2).in_session(1).in_utterance(1);
-    let second = SteerEvent::voice_partial("Scroll down.", "Scroll down.", 2).in_session(1).in_utterance(2);
+    let first = SteerEvent::voice_final("Scroll down.", 2)
+        .in_session(1)
+        .in_utterance(1);
+    let second = SteerEvent::voice_partial("Scroll down.", "Scroll down.", 2)
+        .in_session(1)
+        .in_utterance(2);
     assert!(matches!(route(&first, &second), Some(Change::Replace(_))));
-    let end = SteerEvent::voice_final("Scroll down.", 2).in_session(1).in_utterance(2);
+    let end = SteerEvent::voice_final("Scroll down.", 2)
+        .in_session(1)
+        .in_utterance(2);
     assert!(route(&second, &end).is_none());
     assert!(crate::local::is_scroll_command("No, scroll down."));
     assert!(!crate::local::is_scroll_command("No, don't scroll down."));

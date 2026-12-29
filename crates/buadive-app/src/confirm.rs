@@ -20,15 +20,15 @@ use parking_lot::Mutex;
 #[cfg(windows)]
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
-#[cfg(windows)]
-use windows::core::w;
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+};
 #[cfg(windows)]
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
 };
 #[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -36,13 +36,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetMessageW, GetSystemMetrics, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, MSG,
+    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR,
     WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+#[cfg(windows)]
+use windows::core::w;
 
 const CARD_W: i32 = 432;
 const CARD_H: i32 = 164;
@@ -97,11 +99,19 @@ impl ConfirmRequest {
 pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
     // Before the English words, because "Okay, jangan" is a refusal.
     if let Some(approved) = buadive_core::indonesian::answer(transcript) {
-        return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
+        return Some(if approved {
+            ConfirmOutcome::Approved
+        } else {
+            ConfirmOutcome::Denied
+        });
     }
     // There is no Romanian phrase for turning confirmations off. That needs the button or the English one.
     if let Some(approved) = buadive_core::romanian::answer(transcript) {
-        return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
+        return Some(if approved {
+            ConfirmOutcome::Approved
+        } else {
+            ConfirmOutcome::Denied
+        });
     }
     let norm: String = transcript
         .to_ascii_lowercase()
@@ -139,7 +149,15 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
     let has_deny = tokens.iter().any(|t| {
         matches!(
             *t,
-            "no" | "nope" | "nah" | "deny" | "denied" | "cancel" | "stop" | "abort" | "reject" | "don't"
+            "no" | "nope"
+                | "nah"
+                | "deny"
+                | "denied"
+                | "cancel"
+                | "stop"
+                | "abort"
+                | "reject"
+                | "don't"
         )
     }) || clean.contains("do not")
         || clean.contains("never mind")
@@ -151,7 +169,19 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
     let has_allow = tokens.iter().any(|t| {
         matches!(
             *t,
-            "yes" | "yeah" | "yep" | "yup" | "allow" | "approve" | "approved" | "confirm" | "confirmed" | "okay" | "ok" | "sure" | "continue"
+            "yes"
+                | "yeah"
+                | "yep"
+                | "yup"
+                | "allow"
+                | "approve"
+                | "approved"
+                | "confirm"
+                | "confirmed"
+                | "okay"
+                | "ok"
+                | "sure"
+                | "continue"
         )
     }) || clean.contains("go ahead")
         || clean.contains("do it")
@@ -180,13 +210,19 @@ impl SpokenAnswer {
 
     fn update(&mut self, heard: &str, now: Instant) -> Option<ConfirmOutcome> {
         // The final transcript often differs only in punctuation, which must not restart the wait.
-        let words: String = heard.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+        let words: String = heard
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
         if words != self.words {
             self.words = words;
             self.since = Some(now);
         }
         let outcome = classify_voice_approval(heard)?;
-        let settled = self.since.is_some_and(|t| now.duration_since(t) >= Self::SETTLED);
+        let settled = self
+            .since
+            .is_some_and(|t| now.duration_since(t) >= Self::SETTLED);
         (outcome == ConfirmOutcome::Denied || settled).then_some(outcome)
     }
 }
@@ -253,7 +289,8 @@ fn btn_rects() -> (
 #[allow(dead_code)]
 fn hit_test(lx: f32, ly: f32) -> HitBtn {
     let (bypass, deny, allow) = btn_rects();
-    let in_rect = |(x, y, w, h): (f32, f32, f32, f32)| lx >= x && lx <= x + w && ly >= y && ly <= y + h;
+    let in_rect =
+        |(x, y, w, h): (f32, f32, f32, f32)| lx >= x && lx <= x + w && ly >= y && ly <= y + h;
     if in_rect(allow) {
         HitBtn::Allow
     } else if in_rect(deny) {
@@ -353,7 +390,11 @@ pub fn render_confirm_card_pixmap(
     shield.close();
     if let Some(p) = shield.finish() {
         paint.set_color(Color::from_rgba8(228, 228, 232, 230));
-        let st = Stroke { width: 1.35, line_join: LineJoin::Round, ..Stroke::default() };
+        let st = Stroke {
+            width: 1.35,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
         pm.stroke_path(&p, &paint, &st, tr, None);
     }
 
@@ -372,7 +413,12 @@ pub fn render_confirm_card_pixmap(
 
     // Right-side monochrome voice hint pill
     let hint_text = if !heard.trim().is_empty() {
-        truncate_to_width(&format!("Heard: \"{}\"", heard.trim()), 180.0 * scale, 10.5 * scale, font_reg)
+        truncate_to_width(
+            &format!("Heard: \"{}\"", heard.trim()),
+            180.0 * scale,
+            10.5 * scale,
+            font_reg,
+        )
     } else if voice_listening {
         "Say \"Yes\" or \"No\"".to_string()
     } else {
@@ -384,7 +430,16 @@ pub fn render_confirm_card_pixmap(
         paint.set_color(Color::from_rgba8(24, 24, 28, 255));
         pm.fill_path(&pill, &paint, FillRule::Winding, tr, None);
         paint.set_color(Color::from_rgba8(48, 48, 56, 255));
-        pm.stroke_path(&pill, &paint, &Stroke { width: 0.9, ..Stroke::default() }, tr, None);
+        pm.stroke_path(
+            &pill,
+            &paint,
+            &Stroke {
+                width: 0.9,
+                ..Stroke::default()
+            },
+            tr,
+            None,
+        );
     }
     if let Some(fr) = font_reg {
         draw_text(
@@ -394,7 +449,11 @@ pub fn render_confirm_card_pixmap(
             10.5 * scale,
             ((hint_x + 8.0) * scale).round() as i32,
             (28.0 * scale).round() as i32,
-            if voice_listening { (212, 212, 220) } else { (148, 148, 158) },
+            if voice_listening {
+                (212, 212, 220)
+            } else {
+                (148, 148, 158)
+            },
         );
     }
 
@@ -406,7 +465,11 @@ pub fn render_confirm_card_pixmap(
 
     // Action + Target lines
     let action_line = truncate_to_width(
-        if req.action.trim().is_empty() { "Consequential action" } else { req.action.trim() },
+        if req.action.trim().is_empty() {
+            "Consequential action"
+        } else {
+            req.action.trim()
+        },
         (lw - 36.0) * scale,
         13.2 * scale,
         font_bold,
@@ -454,7 +517,16 @@ pub fn render_confirm_card_pixmap(
         paint.set_color(bg);
         pm.fill_path(&p, &paint, FillRule::Winding, tr, None);
         paint.set_color(Color::from_rgba8(44, 44, 52, 255));
-        pm.stroke_path(&p, &paint, &Stroke { width: 1.0, ..Stroke::default() }, tr, None);
+        pm.stroke_path(
+            &p,
+            &paint,
+            &Stroke {
+                width: 1.0,
+                ..Stroke::default()
+            },
+            tr,
+            None,
+        );
     }
     if let Some(fr) = font_reg {
         let lbl = "Bypass all";
@@ -466,7 +538,11 @@ pub fn render_confirm_card_pixmap(
             11.5 * scale,
             ((bypass_r.0 + (bypass_r.2 - tw) * 0.5) * scale).round() as i32,
             ((bypass_r.1 + 19.0) * scale).round() as i32,
-            if hover == HitBtn::BypassAll { (236, 236, 240) } else { (152, 152, 162) },
+            if hover == HitBtn::BypassAll {
+                (236, 236, 240)
+            } else {
+                (152, 152, 162)
+            },
         );
     }
 
@@ -480,7 +556,16 @@ pub fn render_confirm_card_pixmap(
         paint.set_color(bg);
         pm.fill_path(&p, &paint, FillRule::Winding, tr, None);
         paint.set_color(Color::from_rgba8(64, 64, 74, 255));
-        pm.stroke_path(&p, &paint, &Stroke { width: 1.0, ..Stroke::default() }, tr, None);
+        pm.stroke_path(
+            &p,
+            &paint,
+            &Stroke {
+                width: 1.0,
+                ..Stroke::default()
+            },
+            tr,
+            None,
+        );
     }
     if let Some(fb) = font_bold {
         let lbl = "Deny";
@@ -527,13 +612,9 @@ pub fn render_confirm_card_pixmap(
 fn present_confirm_window(hwnd: HWND) {
     let guard = state_slot().lock();
     let Some(st) = guard.as_ref() else { return };
-    let Some(pm) = render_confirm_card_pixmap(
-        &st.req,
-        st.scale,
-        st.hover,
-        st.voice_listening,
-        &st.heard,
-    ) else {
+    let Some(pm) =
+        render_confirm_card_pixmap(&st.req, st.scale, st.hover, st.voice_listening, &st.heard)
+    else {
         return;
     };
     let w = pm.width() as i32;
@@ -867,7 +948,9 @@ pub fn request_human_confirmation_live(
             0,
             0,
             0,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+            SWP_NOACTIVATE
+                | SWP_SHOWWINDOW
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
                 | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
         );
         let _ = SetTimer(hwnd, TIMER_POLL_ID, 35, None);
@@ -892,14 +975,46 @@ mod tests {
 
     #[test]
     fn voice_yes_no_and_bypass_phrases_classify_accurately() {
-        for yes in ["Yes", "yeah go ahead", "allow it", "approve", "send it", "okay"] {
-            assert_eq!(classify_voice_approval(yes), Some(ConfirmOutcome::Approved), "{yes}");
+        for yes in [
+            "Yes",
+            "yeah go ahead",
+            "allow it",
+            "approve",
+            "send it",
+            "okay",
+        ] {
+            assert_eq!(
+                classify_voice_approval(yes),
+                Some(ConfirmOutcome::Approved),
+                "{yes}"
+            );
         }
-        for no in ["No", "nope", "cancel", "deny", "stop", "don't do it", "never mind"] {
-            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        for no in [
+            "No",
+            "nope",
+            "cancel",
+            "deny",
+            "stop",
+            "don't do it",
+            "never mind",
+        ] {
+            assert_eq!(
+                classify_voice_approval(no),
+                Some(ConfirmOutcome::Denied),
+                "{no}"
+            );
         }
-        for bypass in ["bypass all", "always allow", "stop asking", "bypass permissions"] {
-            assert_eq!(classify_voice_approval(bypass), Some(ConfirmOutcome::BypassAll), "{bypass}");
+        for bypass in [
+            "bypass all",
+            "always allow",
+            "stop asking",
+            "bypass permissions",
+        ] {
+            assert_eq!(
+                classify_voice_approval(bypass),
+                Some(ConfirmOutcome::BypassAll),
+                "{bypass}"
+            );
         }
         assert_eq!(classify_voice_approval("um let me see"), None);
     }
@@ -907,23 +1022,56 @@ mod tests {
     #[test]
     fn indonesian_refusals_win_over_an_english_yes() {
         for no in ["Okay, jangan", "Tidak ok", "Jangan confirm", "Jangan"] {
-            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+            assert_eq!(
+                classify_voice_approval(no),
+                Some(ConfirmOutcome::Denied),
+                "{no}"
+            );
         }
-        assert_eq!(classify_voice_approval("Ya, lanjutkan"), Some(ConfirmOutcome::Approved));
+        assert_eq!(
+            classify_voice_approval("Ya, lanjutkan"),
+            Some(ConfirmOutcome::Approved)
+        );
         assert_eq!(classify_voice_approval("Itu apa ya?"), None);
     }
 
     #[test]
     fn romanian_refusals_win_and_only_a_clear_yes_approves() {
         for no in [
-            "Nu", "Nu, mersi", "Okay, nu", "Da, nu trimite", "Anulează", "Oprește", "Nu mă mai întreba",
+            "Nu",
+            "Nu, mersi",
+            "Okay, nu",
+            "Da, nu trimite",
+            "Anulează",
+            "Oprește",
+            "Nu mă mai întreba",
             // How Parakeet Ultra writes a lone "Nu", "Stai" or "Oprește".
-            "No.", "Non.", "Ну.", "Стай.", "Стоп.", "Obrešte.",
+            "No.",
+            "Non.",
+            "Ну.",
+            "Стай.",
+            "Стоп.",
+            "Obrešte.",
         ] {
-            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+            assert_eq!(
+                classify_voice_approval(no),
+                Some(ConfirmOutcome::Denied),
+                "{no}"
+            );
         }
-        for yes in ["Da", "Да.", "Da, te rog", "Da, trimite-l", "Sigur", "De acord"] {
-            assert_eq!(classify_voice_approval(yes), Some(ConfirmOutcome::Approved), "{yes}");
+        for yes in [
+            "Da",
+            "Да.",
+            "Da, te rog",
+            "Da, trimite-l",
+            "Sigur",
+            "De acord",
+        ] {
+            assert_eq!(
+                classify_voice_approval(yes),
+                Some(ConfirmOutcome::Approved),
+                "{yes}"
+            );
         }
         for unclear in ["Da ce face asta?", "Trimite un mesaj", "Ce este asta"] {
             assert_eq!(classify_voice_approval(unclear), None, "{unclear}");
@@ -938,21 +1086,36 @@ mod tests {
         let mut answer = SpokenAnswer::default();
         assert_eq!(answer.update("", at(0)), None);
         assert_eq!(answer.update("Да", at(500)), None);
-        assert_eq!(answer.update("Dar nu", at(950)), Some(ConfirmOutcome::Denied), "a refusal counts at once");
+        assert_eq!(
+            answer.update("Dar nu", at(950)),
+            Some(ConfirmOutcome::Denied),
+            "a refusal counts at once"
+        );
 
         let mut answer = SpokenAnswer::default();
         assert_eq!(answer.update("Da", at(500)), None);
         assert_eq!(answer.update("Da ce face", at(950)), None);
-        assert_eq!(answer.update("Da ce face", at(5_000)), None, "a question is not an approval");
+        assert_eq!(
+            answer.update("Da ce face", at(5_000)),
+            None,
+            "a question is not an approval"
+        );
 
         let mut answer = SpokenAnswer::default();
         assert_eq!(answer.update("Da", at(500)), None);
         assert_eq!(answer.update("Da.", at(1_300)), None);
-        assert_eq!(answer.update("Da.", at(1_400)), Some(ConfirmOutcome::Approved), "punctuation does not restart the wait");
+        assert_eq!(
+            answer.update("Da.", at(1_400)),
+            Some(ConfirmOutcome::Approved),
+            "punctuation does not restart the wait"
+        );
 
         let mut answer = SpokenAnswer::default();
         assert_eq!(answer.update("always allow", at(0)), None);
-        assert_eq!(answer.update("always allow", at(900)), Some(ConfirmOutcome::BypassAll));
+        assert_eq!(
+            answer.update("always allow", at(900)),
+            Some(ConfirmOutcome::BypassAll)
+        );
     }
 
     #[cfg(target_os = "macos")]

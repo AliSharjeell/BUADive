@@ -50,7 +50,11 @@ fn minimum(kind: &ProviderKind) -> Option<Version> {
 fn parse_version(output: &str) -> Option<(String, Version)> {
     output.split_whitespace().find_map(|word| {
         let word = word.strip_prefix('v').unwrap_or(word);
-        let mut parts = word.split(['-', '+']).next()?.split('.').map(|n| n.parse().ok());
+        let mut parts = word
+            .split(['-', '+'])
+            .next()?
+            .split('.')
+            .map(|n| n.parse().ok());
         let version = (parts.next()??, parts.next()??, parts.next()??);
         Some((word.to_owned(), version))
     })
@@ -59,9 +63,15 @@ fn parse_version(output: &str) -> Option<(String, Version)> {
 /// Call this before any other command: old Codex and Claude releases have no sign-in subcommand
 /// and would treat `login status` or `auth status` as a prompt.
 pub async fn check_version(kind: &ProviderKind, path: &Path) -> CliVersion {
-    let Some(required) = minimum(kind) else { return CliVersion::Supported };
-    let Some((installed, version)) = read_version(kind, path).await else { return CliVersion::Unknown };
-    if version >= required { return CliVersion::Supported; }
+    let Some(required) = minimum(kind) else {
+        return CliVersion::Supported;
+    };
+    let Some((installed, version)) = read_version(kind, path).await else {
+        return CliVersion::Unknown;
+    };
+    if version >= required {
+        return CliVersion::Supported;
+    }
     CliVersion::Outdated(OutdatedCli {
         installed,
         required: format!("{}.{}.{}", required.0, required.1, required.2),
@@ -71,12 +81,22 @@ pub async fn check_version(kind: &ProviderKind, path: &Path) -> CliVersion {
 
 async fn read_version(kind: &ProviderKind, path: &Path) -> Option<(String, Version)> {
     let mut cmd = spawn_cli_command(path, &["--version"]);
-    cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, None).ok()?)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    cmd.current_dir(std::env::temp_dir())
+        .env_clear()
+        .envs(account_env(kind, None).ok()?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await.ok()?.ok()?;
-    if !out.status.success() { return None; }
+    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     parse_version(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -96,7 +116,10 @@ fn update_command(kind: &ProviderKind, path: &Path) -> String {
         return format!("brew update && brew upgrade --cask {cask}");
     }
     #[cfg(windows)]
-    if path.components().any(|dir| dir.as_os_str().eq_ignore_ascii_case("WinGet")) {
+    if path
+        .components()
+        .any(|dir| dir.as_os_str().eq_ignore_ascii_case("WinGet"))
+    {
         let id = match kind {
             ProviderKind::Codex => "OpenAI.Codex",
             ProviderKind::Claude => "Anthropic.ClaudeCode",
@@ -108,7 +131,9 @@ fn update_command(kind: &ProviderKind, path: &Path) -> String {
         if target.components().any(|dir| dir.as_os_str() == ".bun") {
             return format!("bun install -g {package}");
         }
-        if !cfg!(windows) && let Some(prefix) = npm_prefix(&target) {
+        if !cfg!(windows)
+            && let Some(prefix) = npm_prefix(&target)
+        {
             // npm's current prefix can differ from the one this copy lives in.
             return format!("npm install -g --prefix {} {package}", shell_quote(&prefix));
         }
@@ -129,18 +154,32 @@ fn update_command(kind: &ProviderKind, path: &Path) -> String {
 
 fn from_homebrew(path: &Path, target: &Path) -> bool {
     // npm packages installed with Homebrew's Node share its bin folder.
-    if target.components().any(|dir| dir.as_os_str() == "node_modules") { return false; }
-    path.starts_with("/opt/homebrew") || target.components().any(|dir| dir.as_os_str() == "Caskroom")
+    if target
+        .components()
+        .any(|dir| dir.as_os_str() == "node_modules")
+    {
+        return false;
+    }
+    path.starts_with("/opt/homebrew")
+        || target.components().any(|dir| dir.as_os_str() == "Caskroom")
 }
 
 /// `<prefix>/lib/node_modules/@openai/codex/…` → `<prefix>`
 fn npm_prefix(target: &Path) -> Option<PathBuf> {
-    target.ancestors().find(|dir| dir.ends_with("lib/node_modules"))?.ancestors().nth(2).map(Path::to_path_buf)
+    target
+        .ancestors()
+        .find(|dir| dir.ends_with("lib/node_modules"))?
+        .ancestors()
+        .nth(2)
+        .map(Path::to_path_buf)
 }
 
 fn shell_quote(path: &Path) -> String {
     let path = path.to_string_lossy();
-    if path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c)) {
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c))
+    {
         path.into_owned()
     } else {
         format!("'{}'", path.replace('\'', r"'\''"))
@@ -183,22 +222,65 @@ mod tests {
     fn update_command_matches_the_installer() {
         use ProviderKind::*;
         let command = |kind, path: &str| update_command(&kind, Path::new(path));
-        assert_eq!(command(Antigravity, "/Users/no one/.gemini/bin/agy"), "'/Users/no one/.gemini/bin/agy' update");
-        assert_eq!(command(Antigravity, "/opt/homebrew/bin/agy"), "brew update && brew upgrade --cask antigravity-cli");
-        assert_eq!(command(Codex, "/opt/homebrew/Caskroom/codex/0.9.0/codex"), "brew update && brew upgrade --cask codex");
-        assert_eq!(command(Codex, "/opt/homebrew/lib/node_modules/@openai/codex/dist/cli.js"),
-            "npm install -g --prefix /opt/homebrew @openai/codex@latest");
-        assert_eq!(command(Codex, "/Users/x/.bun/install/global/node_modules/@openai/codex/bin/codex.js"),
-            "bun install -g @openai/codex@latest");
-        assert_eq!(command(Codex, "/Users/x/bin/codex"), "npm install -g @openai/codex@latest");
-        assert_eq!(command(Claude, "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.mjs"),
-            "npm install -g --prefix /usr/local @anthropic-ai/claude-code@latest");
-        assert_eq!(command(Claude, "/Users/x/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.js"),
-            "bun install -g @anthropic-ai/claude-code@latest");
-        assert_eq!(command(Claude, "/opt/homebrew/bin/claude"), "brew update && brew upgrade --cask claude-code");
-        assert_eq!(command(Claude, "/opt/homebrew/Caskroom/claude-code@latest/2.1.40/claude"),
-            "brew update && brew upgrade --cask claude-code@latest");
-        assert_eq!(command(Claude, "/Users/x/.local/bin/claude"), "/Users/x/.local/bin/claude update");
+        assert_eq!(
+            command(Antigravity, "/Users/no one/.gemini/bin/agy"),
+            "'/Users/no one/.gemini/bin/agy' update"
+        );
+        assert_eq!(
+            command(Antigravity, "/opt/homebrew/bin/agy"),
+            "brew update && brew upgrade --cask antigravity-cli"
+        );
+        assert_eq!(
+            command(Codex, "/opt/homebrew/Caskroom/codex/0.9.0/codex"),
+            "brew update && brew upgrade --cask codex"
+        );
+        assert_eq!(
+            command(
+                Codex,
+                "/opt/homebrew/lib/node_modules/@openai/codex/dist/cli.js"
+            ),
+            "npm install -g --prefix /opt/homebrew @openai/codex@latest"
+        );
+        assert_eq!(
+            command(
+                Codex,
+                "/Users/x/.bun/install/global/node_modules/@openai/codex/bin/codex.js"
+            ),
+            "bun install -g @openai/codex@latest"
+        );
+        assert_eq!(
+            command(Codex, "/Users/x/bin/codex"),
+            "npm install -g @openai/codex@latest"
+        );
+        assert_eq!(
+            command(
+                Claude,
+                "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.mjs"
+            ),
+            "npm install -g --prefix /usr/local @anthropic-ai/claude-code@latest"
+        );
+        assert_eq!(
+            command(
+                Claude,
+                "/Users/x/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.js"
+            ),
+            "bun install -g @anthropic-ai/claude-code@latest"
+        );
+        assert_eq!(
+            command(Claude, "/opt/homebrew/bin/claude"),
+            "brew update && brew upgrade --cask claude-code"
+        );
+        assert_eq!(
+            command(
+                Claude,
+                "/opt/homebrew/Caskroom/claude-code@latest/2.1.40/claude"
+            ),
+            "brew update && brew upgrade --cask claude-code@latest"
+        );
+        assert_eq!(
+            command(Claude, "/Users/x/.local/bin/claude"),
+            "/Users/x/.local/bin/claude update"
+        );
     }
 
     #[cfg(windows)]
@@ -206,13 +288,29 @@ mod tests {
     fn update_command_matches_the_windows_installer() {
         use ProviderKind::*;
         let command = |kind, path: &str| update_command(&kind, Path::new(path));
-        assert_eq!(command(Claude, r"C:\Users\x\AppData\Local\Microsoft\WinGet\Links\claude.exe"),
-            "winget upgrade --exact --id Anthropic.ClaudeCode");
-        assert_eq!(command(Claude, r"C:\Users\x\AppData\Roaming\npm\claude.cmd"),
-            "npm install -g @anthropic-ai/claude-code@latest");
-        assert_eq!(command(Claude, r"C:\Users\x\.local\bin\claude.exe"), "claude update");
-        assert_eq!(command(Codex, r"C:\Users\x\AppData\Roaming\npm\codex.cmd"), "npm install -g @openai/codex@latest");
-        assert_eq!(command(Antigravity, r"C:\Users\x\AppData\Local\agy\bin\agy.exe"), "agy update");
+        assert_eq!(
+            command(
+                Claude,
+                r"C:\Users\x\AppData\Local\Microsoft\WinGet\Links\claude.exe"
+            ),
+            "winget upgrade --exact --id Anthropic.ClaudeCode"
+        );
+        assert_eq!(
+            command(Claude, r"C:\Users\x\AppData\Roaming\npm\claude.cmd"),
+            "npm install -g @anthropic-ai/claude-code@latest"
+        );
+        assert_eq!(
+            command(Claude, r"C:\Users\x\.local\bin\claude.exe"),
+            "claude update"
+        );
+        assert_eq!(
+            command(Codex, r"C:\Users\x\AppData\Roaming\npm\codex.cmd"),
+            "npm install -g @openai/codex@latest"
+        );
+        assert_eq!(
+            command(Antigravity, r"C:\Users\x\AppData\Local\agy\bin\agy.exe"),
+            "agy update"
+        );
     }
 
     #[cfg(not(windows))]
@@ -220,10 +318,25 @@ mod tests {
     async fn finds_old_npm_clis_through_their_symlinks() {
         use std::os::unix::fs::PermissionsExt;
         for (kind, name, package, old, required, new) in [
-            (ProviderKind::Codex, "codex", "@openai/codex", "0.1.2504161551", "0.100.0", "codex-cli 0.180.0"),
-            (ProviderKind::Claude, "claude", "@anthropic-ai/claude-code", "0.2.9", "2.1.41", "2.1.322 '(Claude Code)'"),
+            (
+                ProviderKind::Codex,
+                "codex",
+                "@openai/codex",
+                "0.1.2504161551",
+                "0.100.0",
+                "codex-cli 0.180.0",
+            ),
+            (
+                ProviderKind::Claude,
+                "claude",
+                "@anthropic-ai/claude-code",
+                "0.2.9",
+                "2.1.41",
+                "2.1.322 '(Claude Code)'",
+            ),
         ] {
-            let made = std::env::temp_dir().join(format!("buadive-{name}-{}", uuid::Uuid::new_v4()));
+            let made =
+                std::env::temp_dir().join(format!("buadive-{name}-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&made).unwrap();
             let root = made.canonicalize().unwrap();
             let files = root.join("lib/node_modules").join(package);
@@ -232,16 +345,31 @@ mod tests {
             let cli = files.join("cli.js");
             let release = |version: &str| {
                 // Anything but `--version` fails, like a prompt sent to a CLI without subcommands.
-                std::fs::write(&cli, format!("#!/bin/sh\n[ \"$*\" = --version ] || exit 9\necho {version}\n")).unwrap();
+                std::fs::write(
+                    &cli,
+                    format!("#!/bin/sh\n[ \"$*\" = --version ] || exit 9\necho {version}\n"),
+                )
+                .unwrap();
                 std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
             };
             let link = root.join("bin").join(name);
             std::os::unix::fs::symlink(&cli, &link).unwrap();
 
             release(old);
-            let CliVersion::Outdated(found) = check_version(&kind, &link).await else { panic!("{name} not outdated") };
-            assert_eq!((found.installed.as_str(), found.required.as_str()), (old, required));
-            assert_eq!(found.update_command, format!("npm install -g --prefix {} {package}@latest", root.display()));
+            let CliVersion::Outdated(found) = check_version(&kind, &link).await else {
+                panic!("{name} not outdated")
+            };
+            assert_eq!(
+                (found.installed.as_str(), found.required.as_str()),
+                (old, required)
+            );
+            assert_eq!(
+                found.update_command,
+                format!(
+                    "npm install -g --prefix {} {package}@latest",
+                    root.display()
+                )
+            );
 
             release(new);
             assert_eq!(check_version(&kind, &link).await, CliVersion::Supported);

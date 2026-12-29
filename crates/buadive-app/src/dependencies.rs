@@ -1,13 +1,14 @@
 //! Only install the provider chosen by the user. Leave sign-in to the vendor CLI.
-#[cfg(unix)]
-use std::{collections::HashMap, path::Path};
 use anyhow::{Context, Result, ensure};
 use buadive_core::ProviderKind;
 use buadive_cursor::AppCatalog;
 use buadive_providers::{
+    CliVersion, check_version,
     discovery::{account_env, command_for_provider, login_command_for_provider, signed_in},
-    CliVersion, check_version, resolve_executable,
+    resolve_executable,
 };
+#[cfg(unix)]
+use std::{collections::HashMap, path::Path};
 
 #[cfg(windows)]
 pub const INSTALL_NOTE: &str = "Windows Package Manager will install the CLI and dependencies.";
@@ -49,7 +50,10 @@ fn guide(kind: &ProviderKind) -> Option<&'static str> {
 fn already_installed(code: Option<i32>) -> bool {
     const UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002B_u32 as i32;
     const PACKAGE_ALREADY_INSTALLED: i32 = 0x8A15_0061_u32 as i32;
-    matches!(code, Some(UPDATE_NOT_APPLICABLE | PACKAGE_ALREADY_INSTALLED))
+    matches!(
+        code,
+        Some(UPDATE_NOT_APPLICABLE | PACKAGE_ALREADY_INSTALLED)
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -81,11 +85,12 @@ async fn install_package(package: &str) -> Result<()> {
     let status = tokio::time::timeout(BREW_INSTALL_TIMEOUT, child.wait())
         .await
         .map_err(|_| {
-            anyhow::anyhow!(
-                "Homebrew install timed out. Run `brew install {package}` in Terminal."
-            )
+            anyhow::anyhow!("Homebrew install timed out. Run `brew install {package}` in Terminal.")
         })??;
-    ensure!(status.success(), "Homebrew could not install it. Run `brew install {package}` in Terminal.");
+    ensure!(
+        status.success(),
+        "Homebrew could not install it. Run `brew install {package}` in Terminal."
+    );
     Ok(())
 }
 
@@ -130,25 +135,34 @@ pub async fn speech_runtime() -> Result<()> {
         std::env::var_os("SystemRoot").context("Missing Windows directory")?,
     )
     .join("System32");
-    let missing = || [
-        "vcruntime140.dll",
-        "vcruntime140_1.dll",
-        "msvcp140.dll",
-        "msvcp140_1.dll",
-    ]
-    .iter()
-    .any(|name| !system.join(name).is_file());
+    let missing = || {
+        [
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+        ]
+        .iter()
+        .any(|name| !system.join(name).is_file())
+    };
     if missing() {
         install_package("Microsoft.VCRedist.2015+.x64").await?;
-        ensure!(!missing(), "Visual C++ Runtime files are missing. Repair it in Windows Settings, then retry.");
+        ensure!(
+            !missing(),
+            "Visual C++ Runtime files are missing. Repair it in Windows Settings, then retry."
+        );
     }
     Ok(())
 }
 
 /// Ensures `llama-server` (`ggml.llamacpp` / Homebrew `llama.cpp`) is installed for local Dive Vision models.
 pub async fn ensure_llama_server() -> Result<()> {
-    if buadive_providers::discover_dive_vision().server_exe.is_some()
-        || buadive_providers::discover_local_reflex().server_exe.is_some()
+    if buadive_providers::discover_dive_vision()
+        .server_exe
+        .is_some()
+        || buadive_providers::discover_local_reflex()
+            .server_exe
+            .is_some()
     {
         return Ok(());
     }
@@ -162,17 +176,26 @@ pub async fn ensure_llama_server() -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        anyhow::bail!("Install llama.cpp (`llama-server`) with your system package manager, then retry.");
+        anyhow::bail!(
+            "Install llama.cpp (`llama-server`) with your system package manager, then retry."
+        );
     }
     ensure!(
-        buadive_providers::discover_dive_vision().server_exe.is_some()
+        buadive_providers::discover_dive_vision()
+            .server_exe
+            .is_some()
             || resolve_executable("llama-server").is_some(),
         "llama.cpp installed. Restart BUA Dive to finish loading it."
     );
     Ok(())
 }
 
-pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core::Uuid>, logout: bool) -> Result<String> {
+pub async fn setup(
+    kind: &ProviderKind,
+    installed: bool,
+    id: Option<buadive_core::Uuid>,
+    logout: bool,
+) -> Result<String> {
     ensure!(installed || !logout, "Provider not installed.");
     let command = command_for_provider(kind);
     if !installed {
@@ -215,7 +238,10 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
         }
     };
     let confirmed = signed_in(kind, &path, id).await;
-    ensure!(confirmed.map_or(exit == Some(0), |yes| yes != logout), unfinished(kind, logout, exit));
+    ensure!(
+        confirmed.map_or(exit == Some(0), |yes| yes != logout),
+        unfinished(kind, logout, exit)
+    );
     let label = match (logout, confirmed) {
         (_, None) => "account window closed. Check your provider to confirm.",
         (true, _) => "signed out.",
@@ -226,13 +252,22 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
 
 /// The vendor's own error is only visible in its window, so say what failed and where to look.
 fn unfinished(kind: &ProviderKind, logout: bool, exit: Option<i32>) -> String {
-    let (name, action) = (kind.short_name(), if logout { "sign-out" } else { "sign-in" });
+    let (name, action) = (
+        kind.short_name(),
+        if logout { "sign-out" } else { "sign-in" },
+    );
     match exit {
         Some(code) if code != 0 => {
-            let look = if cfg!(target_os = "macos") { " The Terminal window shows why." } else { "" };
+            let look = if cfg!(target_os = "macos") {
+                " The Terminal window shows why."
+            } else {
+                ""
+            };
             format!("{name} {action} failed (exit code {code}).{look} Fix that, then try again.")
         }
-        Some(_) => format!("The {name} window closed, but the {action} did not go through. Try again."),
+        Some(_) => {
+            format!("The {name} window closed, but the {action} did not go through. Try again.")
+        }
         None => format!("{name} {action} timed out. Try again."),
     }
 }
@@ -240,10 +275,14 @@ fn unfinished(kind: &ProviderKind, logout: bool, exit: Option<i32>) -> String {
 /// Runs the vendor's command in its own console and returns its exit code.
 #[cfg(windows)]
 async fn account_window(
-    path: std::path::PathBuf, args: Vec<&'static str>, env: std::collections::HashMap<String, String>,
+    path: std::path::PathBuf,
+    args: Vec<&'static str>,
+    env: std::collections::HashMap<String, String>,
 ) -> Result<Option<i32>> {
     let mut cmd = buadive_providers::discovery::spawn_cli_command(&path, &args);
-    cmd.current_dir(std::env::temp_dir()).env_clear().envs(env)
+    cmd.current_dir(std::env::temp_dir())
+        .env_clear()
+        .envs(env)
         .creation_flags(0x00000010); // CREATE_NEW_CONSOLE
     let mut child = cmd.spawn().context("Could not open the provider window")?;
     Ok(child.wait().await?.code())
@@ -252,10 +291,13 @@ async fn account_window(
 /// Runs the vendor's command in a terminal and returns its exit code, or `None` after 15 minutes.
 #[cfg(unix)]
 async fn account_window(
-    path: std::path::PathBuf, args: Vec<&'static str>, env: HashMap<String, String>,
+    path: std::path::PathBuf,
+    args: Vec<&'static str>,
+    env: HashMap<String, String>,
 ) -> Result<Option<i32>> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let dir = std::env::temp_dir().join(format!("buadive-account-{}", buadive_core::Uuid::new_v4()));
+    let dir =
+        std::env::temp_dir().join(format!("buadive-account-{}", buadive_core::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let (script, status) = (dir.join("BUA Dive account.command"), dir.join("status"));
     std::fs::write(&script, account_script(&path, &args, &env, &status))?;
@@ -288,14 +330,20 @@ async fn account_window(
         }
         cmd.envs(&env).arg("sh").arg(&script).status().await?
     };
-    #[cfg(target_os="macos")]
-    let opened = tokio::process::Command::new("/usr/bin/open").args(["-a", "Terminal"]).arg(&script).status().await?;
+    #[cfg(target_os = "macos")]
+    let opened = tokio::process::Command::new("/usr/bin/open")
+        .args(["-a", "Terminal"])
+        .arg(&script)
+        .status()
+        .await?;
     ensure!(opened.success(), "Could not open Terminal");
     let started = std::time::Instant::now();
     let code = loop {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let code = std::fs::read_to_string(&status).unwrap_or_default();
-        if code.ends_with('\n') || started.elapsed().as_secs() > 15 * 60 { break code; }
+        if code.ends_with('\n') || started.elapsed().as_secs() > 15 * 60 {
+            break code;
+        }
     };
     let _ = std::fs::remove_dir_all(dir);
     Ok(code.trim().parse().ok())
@@ -304,30 +352,55 @@ async fn account_window(
 /// Starts from an empty environment like the other provider calls. Only values this app changed
 /// are written out, so inherited secrets never reach the file.
 #[cfg(unix)]
-fn account_script(path: &Path, args: &[&str], env: &HashMap<String, String>, status: &Path) -> String {
+fn account_script(
+    path: &Path,
+    args: &[&str],
+    env: &HashMap<String, String>,
+    status: &Path,
+) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
-    let mut changed: Vec<_> = env.iter()
-        .filter(|(k, v)| std::env::var(k).ok().as_ref() != Some(v) || *k == "PATH"
-            || cfg!(target_os = "linux") && matches!(k.as_str(), "DISPLAY" | "WAYLAND_DISPLAY"
-                | "XDG_RUNTIME_DIR" | "DBUS_SESSION_BUS_ADDRESS" | "XDG_CONFIG_HOME"
-                | "XDG_DATA_HOME" | "XDG_CACHE_HOME" | "XAUTHORITY"))
+    let mut changed: Vec<_> = env
+        .iter()
+        .filter(|(k, v)| {
+            std::env::var(k).ok().as_ref() != Some(v)
+                || *k == "PATH"
+                || cfg!(target_os = "linux")
+                    && matches!(
+                        k.as_str(),
+                        "DISPLAY"
+                            | "WAYLAND_DISPLAY"
+                            | "XDG_RUNTIME_DIR"
+                            | "DBUS_SESSION_BUS_ADDRESS"
+                            | "XDG_CONFIG_HOME"
+                            | "XDG_DATA_HOME"
+                            | "XDG_CACHE_HOME"
+                            | "XAUTHORITY"
+                    )
+        })
         .map(|(k, v)| quote(&format!("{k}={v}")))
         .collect();
     changed.sort();
     let command: Vec<_> = std::iter::once(path.to_string_lossy().into_owned())
-        .chain(args.iter().map(|a| a.to_string())).map(|a| quote(&a)).collect();
+        .chain(args.iter().map(|a| a.to_string()))
+        .map(|a| quote(&a))
+        .collect();
     format!(
         "#!/bin/sh\nSTATUS={}\ntrap 'echo $? > \"$STATUS\"' EXIT\ntrap 'exit 1' HUP INT TERM\ncd \"$HOME\"\n\
          env -i HOME=\"$HOME\" USER=\"$USER\" LOGNAME=\"$LOGNAME\" SHELL=\"$SHELL\" TERM=\"$TERM\" \
          TMPDIR=\"$TMPDIR\" LANG=\"${{LANG:-en_US.UTF-8}}\" {} {}\n",
-        quote(&status.to_string_lossy()), changed.join(" "), command.join(" "),
+        quote(&status.to_string_lossy()),
+        changed.join(" "),
+        command.join(" "),
     )
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn brew_install_disables_auto_update() {
-    let cmd = brew_install_command(Path::new("/opt/homebrew/bin/brew"), "--cask antigravity-cli");
+    let cmd = brew_install_command(
+        Path::new("/opt/homebrew/bin/brew"),
+        "--cask antigravity-cli",
+    );
     let std_cmd = cmd.as_std();
     let args: Vec<_> = std_cmd.get_args().map(|a| a.to_string_lossy()).collect();
     assert_eq!(args, ["install", "--cask", "antigravity-cli"]);
@@ -336,9 +409,18 @@ fn brew_install_disables_auto_update() {
         .filter_map(|(k, v)| Some((k.to_string_lossy(), v?.to_string_lossy())))
         .collect();
     assert_eq!(envs.get("NONINTERACTIVE").map(AsRef::as_ref), Some("1"));
-    assert_eq!(envs.get("HOMEBREW_NO_AUTO_UPDATE").map(AsRef::as_ref), Some("1"));
-    assert_eq!(envs.get("HOMEBREW_NO_INSTALL_CLEANUP").map(AsRef::as_ref), Some("1"));
-    assert_eq!(envs.get("HOMEBREW_NO_ENV_HINTS").map(AsRef::as_ref), Some("1"));
+    assert_eq!(
+        envs.get("HOMEBREW_NO_AUTO_UPDATE").map(AsRef::as_ref),
+        Some("1")
+    );
+    assert_eq!(
+        envs.get("HOMEBREW_NO_INSTALL_CLEANUP").map(AsRef::as_ref),
+        Some("1")
+    );
+    assert_eq!(
+        envs.get("HOMEBREW_NO_ENV_HINTS").map(AsRef::as_ref),
+        Some("1")
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -348,9 +430,23 @@ fn account_script_passes_arguments_and_reports_the_exit_code() {
     std::fs::create_dir_all(&dir).unwrap();
     let (script, status) = (dir.join("run"), dir.join("status"));
     let env = HashMap::from([("CODEX_HOME".to_string(), "/tmp/it's here".to_string())]);
-    for (test, code) in [("test \"$CODEX_HOME\" = \"/tmp/it's here\" && test -z \"$BUA_LEAK\"", "0\n"), ("exit 3", "3\n")] {
-        std::fs::write(&script, account_script(Path::new("/bin/sh"), &["-c", test], &env, &status)).unwrap();
-        std::process::Command::new("/bin/sh").arg(&script).env("BUA_LEAK", "1").status().unwrap();
+    for (test, code) in [
+        (
+            "test \"$CODEX_HOME\" = \"/tmp/it's here\" && test -z \"$BUA_LEAK\"",
+            "0\n",
+        ),
+        ("exit 3", "3\n"),
+    ] {
+        std::fs::write(
+            &script,
+            account_script(Path::new("/bin/sh"), &["-c", test], &env, &status),
+        )
+        .unwrap();
+        std::process::Command::new("/bin/sh")
+            .arg(&script)
+            .env("BUA_LEAK", "1")
+            .status()
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&status).unwrap(), code);
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -359,10 +455,20 @@ fn account_script_passes_arguments_and_reports_the_exit_code() {
 fn auth_args(kind: &ProviderKind, logout: bool) -> Result<Vec<&'static str>> {
     ensure!(!kind.is_byok(), "Use API settings for this provider.");
     // Pi uses interactive /login and /logout commands inside its terminal.
-    if *kind == ProviderKind::Pi { return Ok(vec![]); }
-    let mut args: Vec<_> = login_command_for_provider(kind).split_whitespace().skip(1).collect();
-    ensure!(args.last() == Some(&"login"), "Unsupported authentication command.");
-    if logout { *args.last_mut().unwrap() = "logout"; }
+    if *kind == ProviderKind::Pi {
+        return Ok(vec![]);
+    }
+    let mut args: Vec<_> = login_command_for_provider(kind)
+        .split_whitespace()
+        .skip(1)
+        .collect();
+    ensure!(
+        args.last() == Some(&"login"),
+        "Unsupported authentication command."
+    );
+    if logout {
+        *args.last_mut().unwrap() = "logout";
+    }
     Ok(args)
 }
 
@@ -386,21 +492,41 @@ fn outdated_cli_is_never_asked_to_sign_in() {
     use std::os::unix::fs::PermissionsExt;
     const ROOT: &str = "BUADIVE_OUTDATED_TEST";
     if std::env::var_os(ROOT).is_some() {
-        let err = tokio::runtime::Runtime::new().unwrap()
-            .block_on(setup(&ProviderKind::Codex, true, None, false)).unwrap_err().to_string();
-        assert!(err.contains("0.1.2504161551 is too old") && err.contains("npm install -g"), "{err}");
+        let err = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(setup(&ProviderKind::Codex, true, None, false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("0.1.2504161551 is too old") && err.contains("npm install -g"),
+            "{err}"
+        );
         return;
     }
     // Use a new process so no other tests inherit the fixture PATH.
-    let root = std::env::temp_dir().join(format!("buadive-outdated-{}", buadive_core::Uuid::new_v4()));
+    let root =
+        std::env::temp_dir().join(format!("buadive-outdated-{}", buadive_core::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
     let (cli, calls) = (root.join("codex"), root.join("calls"));
-    std::fs::write(&cli, format!("#!/bin/sh\necho \"$*\" >> '{}'\necho 0.1.2504161551\n", calls.display())).unwrap();
+    std::fs::write(
+        &cli,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho 0.1.2504161551\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "dependencies::outdated_cli_is_never_asked_to_sign_in"])
-        .env("PATH", format!("{}:/usr/bin:/bin", root.display())).env("HOME", &root).env(ROOT, "1")
-        .status().unwrap();
+        .args([
+            "--exact",
+            "dependencies::outdated_cli_is_never_asked_to_sign_in",
+        ])
+        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .env("HOME", &root)
+        .env(ROOT, "1")
+        .status()
+        .unwrap();
     assert!(status.success());
     assert_eq!(std::fs::read_to_string(&calls).unwrap(), "--version\n");
     std::fs::remove_dir_all(root).unwrap();
@@ -409,8 +535,13 @@ fn outdated_cli_is_never_asked_to_sign_in() {
 #[test]
 fn unfinished_sign_in_says_what_failed() {
     let failed = unfinished(&ProviderKind::Antigravity, false, Some(2));
-    assert!(failed.starts_with("Antigravity sign-in failed (exit code 2)."), "{failed}");
-    assert!(unfinished(&ProviderKind::Codex, true, Some(0)).contains("sign-out did not go through"));
+    assert!(
+        failed.starts_with("Antigravity sign-in failed (exit code 2)."),
+        "{failed}"
+    );
+    assert!(
+        unfinished(&ProviderKind::Codex, true, Some(0)).contains("sign-out did not go through")
+    );
     assert!(unfinished(&ProviderKind::Codex, false, None).contains("timed out"));
 }
 

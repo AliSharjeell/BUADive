@@ -9,99 +9,388 @@
 /// Phrases that mean the same thing as a whole utterance.
 /// A bare "anulează" is not a hard cancel: it is also how "anulează comanda" (cancel the order) starts.
 const PHRASES: &[(&str, &[&str])] = &[
-    ("stop", &[
-        "opreste", "opreste te", "opriti", "opriti va", "opreste asta", "opreste acum", "stop acum", "ajunge",
-        "inceteaza", "nu mai desena", "nu mai scrie", "nu mai da click",
-    ]),
+    (
+        "stop",
+        &[
+            "opreste",
+            "opreste te",
+            "opriti",
+            "opriti va",
+            "opreste asta",
+            "opreste acum",
+            "stop acum",
+            "ajunge",
+            "inceteaza",
+            "nu mai desena",
+            "nu mai scrie",
+            "nu mai da click",
+        ],
+    ),
     ("cancel", &["anulare"]),
-    ("stop everything", &["opreste tot", "opreste totul", "anuleaza tot", "anuleaza totul"]),
-    ("wait", &[
-        "stai", "stai asa", "stai putin", "stai un pic", "asteapta", "asteapta putin", "asteapta un pic",
-        "stoi", "stoj", "staic", "staig", "stoig", "o secunda", "un moment", "o clipa", "stai o secunda", "asteapta o secunda", "asteapta un moment",
-    ]),
-    ("scratch that", &[
-        "anuleaza", "anulaza", "anuleaza asta", "renunta", "renunta la asta", "las o balta", "lasa o balta", "lasa asta",
-        "uita de asta", "uita asta",
-    ]),
-    ("never mind", &["lasa", "nu conteaza", "nu mai conteaza", "nu mai trebuie", "nu mai e nevoie", "nu i nimic"]),
-    ("cancel previous task", &[
-        "anuleaza sarcina anterioara", "anuleaza sarcina precedenta", "uita de sarcina anterioara",
-    ]),
-    ("cancel first task", &["anuleaza prima sarcina", "uita de prima sarcina"]),
-    ("continue", &["continua", "mai departe", "mergi mai departe"]),
+    (
+        "stop everything",
+        &[
+            "opreste tot",
+            "opreste totul",
+            "anuleaza tot",
+            "anuleaza totul",
+        ],
+    ),
+    (
+        "wait",
+        &[
+            "stai",
+            "stai asa",
+            "stai putin",
+            "stai un pic",
+            "asteapta",
+            "asteapta putin",
+            "asteapta un pic",
+            "stoi",
+            "stoj",
+            "staic",
+            "staig",
+            "stoig",
+            "o secunda",
+            "un moment",
+            "o clipa",
+            "stai o secunda",
+            "asteapta o secunda",
+            "asteapta un moment",
+        ],
+    ),
+    (
+        "scratch that",
+        &[
+            "anuleaza",
+            "anulaza",
+            "anuleaza asta",
+            "renunta",
+            "renunta la asta",
+            "las o balta",
+            "lasa o balta",
+            "lasa asta",
+            "uita de asta",
+            "uita asta",
+        ],
+    ),
+    (
+        "never mind",
+        &[
+            "lasa",
+            "nu conteaza",
+            "nu mai conteaza",
+            "nu mai trebuie",
+            "nu mai e nevoie",
+            "nu i nimic",
+        ],
+    ),
+    (
+        "cancel previous task",
+        &[
+            "anuleaza sarcina anterioara",
+            "anuleaza sarcina precedenta",
+            "uita de sarcina anterioara",
+        ],
+    ),
+    (
+        "cancel first task",
+        &["anuleaza prima sarcina", "uita de prima sarcina"],
+    ),
+    (
+        "continue",
+        &["continua", "mai departe", "mergi mai departe"],
+    ),
     ("yes", &["da"]),
     ("no", &["nu", "non"]),
     ("okay", &["bine", "in regula", "e bine"]),
-    ("go back", &["inapoi", "mergi inapoi", "du te inapoi", "da inapoi", "pagina anterioara", "pagina precedenta"]),
+    (
+        "go back",
+        &[
+            "inapoi",
+            "mergi inapoi",
+            "du te inapoi",
+            "da inapoi",
+            "pagina anterioara",
+            "pagina precedenta",
+        ],
+    ),
     ("go forward", &["inainte", "mergi inainte", "du te inainte"]),
-    ("refresh page", &[
-        "reincarca", "reincarca pagina", "actualizeaza pagina", "reimprospateaza pagina", "da refresh", "da un refresh",
-    ]),
-    ("close tab", &["inchide tabul", "inchide tab", "inchide fila", "inchide tabul asta", "inchide acest tab"]),
-    ("new tab", &["tab nou", "fila noua", "deschide un tab nou", "deschide un tabnou", "deschide tab nou", "deschide o fila noua"]),
-    ("next tab", &["tabul urmator", "urmatorul tab", "fila urmatoare", "mergi la tabul urmator"]),
-    ("previous tab", &["tabul anterior", "tabul precedent", "fila anterioara", "mergi la tabul anterior"]),
-    ("reopen closed tab", &["redeschide tabul", "redeschide fila", "redeschide tabul inchis", "redeschide ultimul tab"]),
-    ("undo", &["anuleaza ultima actiune", "anuleaza actiunea", "anuleaza modificarea", "da undo"]),
+    (
+        "refresh page",
+        &[
+            "reincarca",
+            "reincarca pagina",
+            "actualizeaza pagina",
+            "reimprospateaza pagina",
+            "da refresh",
+            "da un refresh",
+        ],
+    ),
+    (
+        "close tab",
+        &[
+            "inchide tabul",
+            "inchide tab",
+            "inchide fila",
+            "inchide tabul asta",
+            "inchide acest tab",
+        ],
+    ),
+    (
+        "new tab",
+        &[
+            "tab nou",
+            "fila noua",
+            "deschide un tab nou",
+            "deschide un tabnou",
+            "deschide tab nou",
+            "deschide o fila noua",
+        ],
+    ),
+    (
+        "next tab",
+        &[
+            "tabul urmator",
+            "urmatorul tab",
+            "fila urmatoare",
+            "mergi la tabul urmator",
+        ],
+    ),
+    (
+        "previous tab",
+        &[
+            "tabul anterior",
+            "tabul precedent",
+            "fila anterioara",
+            "mergi la tabul anterior",
+        ],
+    ),
+    (
+        "reopen closed tab",
+        &[
+            "redeschide tabul",
+            "redeschide fila",
+            "redeschide tabul inchis",
+            "redeschide ultimul tab",
+        ],
+    ),
+    (
+        "undo",
+        &[
+            "anuleaza ultima actiune",
+            "anuleaza actiunea",
+            "anuleaza modificarea",
+            "da undo",
+        ],
+    ),
     ("redo", &["refa", "refa actiunea", "da redo"]),
     ("copy", &["copiaza", "copiaza asta"]),
     ("paste", &["lipeste", "lipeste aici", "lipeste asta"]),
     ("cut", &["decupeaza", "decupeaza asta", "taie asta"]),
     ("select all", &["selecteaza tot", "selecteaza totul"]),
-    ("save", &["salveaza", "salveaza asta", "salveaza fisierul", "salveaza documentul"]),
-    ("zoom in", &["mareste zoomul", "da zoom in", "apropie imaginea"]),
-    ("zoom out", &["micsoreaza zoomul", "da zoom out", "departeaza imaginea"]),
+    (
+        "save",
+        &[
+            "salveaza",
+            "salveaza asta",
+            "salveaza fisierul",
+            "salveaza documentul",
+        ],
+    ),
+    (
+        "zoom in",
+        &["mareste zoomul", "da zoom in", "apropie imaginea"],
+    ),
+    (
+        "zoom out",
+        &["micsoreaza zoomul", "da zoom out", "departeaza imaginea"],
+    ),
     ("reset zoom", &["reseteaza zoomul", "zoom normal"]),
     ("find on page", &["cauta in pagina", "cauta pe pagina"]),
     ("press enter", &["apasa enter", "da enter"]),
     ("press escape", &["apasa escape", "apasa esc"]),
-    ("volume up", &["mai tare", "da mai tare", "mareste volumul", "creste volumul", "da volumul mai tare"]),
+    (
+        "volume up",
+        &[
+            "mai tare",
+            "da mai tare",
+            "mareste volumul",
+            "creste volumul",
+            "da volumul mai tare",
+        ],
+    ),
     // A bare "mai încet" also means "slower".
-    ("volume down", &["da mai incet", "micsoreaza volumul", "scade volumul", "redu volumul", "da volumul mai incet"]),
-    ("next track", &["melodia urmatoare", "urmatoarea melodie", "piesa urmatoare", "urmatoarea piesa"]),
-    ("previous track", &["melodia anterioara", "melodia precedenta", "piesa anterioara", "piesa precedenta"]),
+    (
+        "volume down",
+        &[
+            "da mai incet",
+            "micsoreaza volumul",
+            "scade volumul",
+            "redu volumul",
+            "da volumul mai incet",
+        ],
+    ),
+    (
+        "next track",
+        &[
+            "melodia urmatoare",
+            "urmatoarea melodie",
+            "piesa urmatoare",
+            "urmatoarea piesa",
+        ],
+    ),
+    (
+        "previous track",
+        &[
+            "melodia anterioara",
+            "melodia precedenta",
+            "piesa anterioara",
+            "piesa precedenta",
+        ],
+    ),
     ("minimize window", &["minimizeaza fereastra", "minimizeaza"]),
-    ("maximize window", &["maximizeaza fereastra", "maximizeaza", "fereastra pe tot ecranul"]),
+    (
+        "maximize window",
+        &[
+            "maximizeaza fereastra",
+            "maximizeaza",
+            "fereastra pe tot ecranul",
+        ],
+    ),
     ("page down", &["o pagina in jos", "o pagina mai jos"]),
     ("page up", &["o pagina in sus", "o pagina mai sus"]),
     // "my jos", "maisus", "anulaza", "stoj" and "merge la" are how Parakeet Ultra writes these short commands.
-    ("scroll down", &["mai jos", "mai in jos", "coboara", "my jos", "maijos"]),
-    ("scroll up", &["mai sus", "mai in sus", "urca", "my sus", "maisus"]),
+    (
+        "scroll down",
+        &["mai jos", "mai in jos", "coboara", "my jos", "maijos"],
+    ),
+    (
+        "scroll up",
+        &["mai sus", "mai in sus", "urca", "my sus", "maisus"],
+    ),
 ];
 
 const SCROLL_VERBS: &[&str] = &[
-    "deruleaza", "deruleaza pagina", "derulati", "gliseaza", "scroleaza", "scrolleaza", "scroll", "da scroll",
-    "fa scroll", "da pagina", "muta pagina", "mergi", "merge", "merg", "du te", "coboara", "urca",
+    "deruleaza",
+    "deruleaza pagina",
+    "derulati",
+    "gliseaza",
+    "scroleaza",
+    "scrolleaza",
+    "scroll",
+    "da scroll",
+    "fa scroll",
+    "da pagina",
+    "muta pagina",
+    "mergi",
+    "merge",
+    "merg",
+    "du te",
+    "coboara",
+    "urca",
 ];
 
 const SCROLL: &[(&str, &[&str])] = &[
-    ("scroll down", &["in jos", "mai jos", "mai in jos", "inca in jos", "jos"]),
-    ("scroll down a bit", &[
-        "putin in jos", "un pic in jos", "in jos putin", "in jos un pic", "putin mai jos", "un pic mai jos",
-        "mai jos putin", "mai jos un pic",
-    ]),
-    ("scroll up", &["in sus", "mai sus", "mai in sus", "inca in sus", "sus"]),
-    ("scroll up a bit", &[
-        "putin in sus", "un pic in sus", "in sus putin", "in sus un pic", "putin mai sus", "un pic mai sus",
-        "mai sus putin", "mai sus un pic",
-    ]),
+    (
+        "scroll down",
+        &["in jos", "mai jos", "mai in jos", "inca in jos", "jos"],
+    ),
+    (
+        "scroll down a bit",
+        &[
+            "putin in jos",
+            "un pic in jos",
+            "in jos putin",
+            "in jos un pic",
+            "putin mai jos",
+            "un pic mai jos",
+            "mai jos putin",
+            "mai jos un pic",
+        ],
+    ),
+    (
+        "scroll up",
+        &["in sus", "mai sus", "mai in sus", "inca in sus", "sus"],
+    ),
+    (
+        "scroll up a bit",
+        &[
+            "putin in sus",
+            "un pic in sus",
+            "in sus putin",
+            "in sus un pic",
+            "putin mai sus",
+            "un pic mai sus",
+            "mai sus putin",
+            "mai sus un pic",
+        ],
+    ),
     ("scroll left", &["la stanga", "spre stanga", "in stanga"]),
-    ("scroll right", &["la dreapta", "spre dreapta", "in dreapta"]),
-    ("scroll to the top", &["la inceput", "la inceputul paginii", "la inceputul paginei", "pana sus", "sus de tot", "pana la inceput"]),
-    ("scroll to the bottom", &[
-        "la sfarsit", "la final", "la sfarsitul paginii", "la sfarsitul paginei", "la finalul paginii", "pana jos", "jos de tot",
-        "pana la capat", "pana la sfarsit", "pana la final",
-    ]),
+    (
+        "scroll right",
+        &["la dreapta", "spre dreapta", "in dreapta"],
+    ),
+    (
+        "scroll to the top",
+        &[
+            "la inceput",
+            "la inceputul paginii",
+            "la inceputul paginei",
+            "pana sus",
+            "sus de tot",
+            "pana la inceput",
+        ],
+    ),
+    (
+        "scroll to the bottom",
+        &[
+            "la sfarsit",
+            "la final",
+            "la sfarsitul paginii",
+            "la sfarsitul paginei",
+            "la finalul paginii",
+            "pana jos",
+            "jos de tot",
+            "pana la capat",
+            "pana la sfarsit",
+            "pana la final",
+        ],
+    ),
 ];
 
 const OPEN_VERBS: &[&str] = &[
-    "deschide", "deschideti", "deschizi", "deschid", "opan", "porneste", "pornesti", "lanseaza", "acceseaza", "intra pe",
-    "intra in", "intra la", "mergi pe", "mergi la", "mergi in", "du te pe", "du te la", "du te in",
+    "deschide",
+    "deschideti",
+    "deschizi",
+    "deschid",
+    "opan",
+    "porneste",
+    "pornesti",
+    "lanseaza",
+    "acceseaza",
+    "intra pe",
+    "intra in",
+    "intra la",
+    "mergi pe",
+    "mergi la",
+    "mergi in",
+    "du te pe",
+    "du te la",
+    "du te in",
 ];
 
 const RETURN_VERBS: &[&str] = &[
-    "intoarce te la", "intoarce te in", "intoarce te pe", "revino la", "revino in", "revino pe", "comuta la",
-    "treci la", "treci pe", "treci in",
+    "intoarce te la",
+    "intoarce te in",
+    "intoarce te pe",
+    "revino la",
+    "revino in",
+    "revino pe",
+    "comuta la",
+    "treci la",
+    "treci pe",
+    "treci in",
 ];
 
 /// "deschide documentul" and "deschide videoclipul cu pisici" are requests for the model, so every
@@ -109,8 +398,14 @@ const RETURN_VERBS: &[&str] = &[
 const TARGETS: &[(&str, &[&str])] = &[
     ("calculator", &["calculator", "aplicatia calculator"]),
     ("notepad", &["notepad", "blocnotes", "bloc notes"]),
-    ("explorer", &["explorer", "file explorer", "exploratorul de fisiere"]),
-    ("settings", &["setari", "setarile", "setarile windows", "setari windows"]),
+    (
+        "explorer",
+        &["explorer", "file explorer", "exploratorul de fisiere"],
+    ),
+    (
+        "settings",
+        &["setari", "setarile", "setarile windows", "setari windows"],
+    ),
     ("terminal", &["terminal"]),
     ("paint", &["paint"]),
     ("blender", &["blender"]),
@@ -122,14 +417,34 @@ const TARGETS: &[(&str, &[&str])] = &[
     ("edge", &["edge", "microsoft edge"]),
     ("word", &["word", "microsoft word"]),
     ("excel", &["excel", "microsoft excel"]),
-    ("powerpoint", &["powerpoint", "power point", "microsoft powerpoint"]),
+    (
+        "powerpoint",
+        &["powerpoint", "power point", "microsoft powerpoint"],
+    ),
     ("outlook", &["outlook"]),
     ("telegram", &["telegram"]),
     ("steam", &["steam"]),
     ("vlc", &["vlc"]),
     ("visual studio code", &["visual studio code", "vs code"]),
-    ("downloads", &["downloads", "descarcari", "descarcarile", "folderul descarcari", "folderul downloads"]),
-    ("documents", &["documente", "documentele", "documentele mele", "folderul documente"]),
+    (
+        "downloads",
+        &[
+            "downloads",
+            "descarcari",
+            "descarcarile",
+            "folderul descarcari",
+            "folderul downloads",
+        ],
+    ),
+    (
+        "documents",
+        &[
+            "documente",
+            "documentele",
+            "documentele mele",
+            "folderul documente",
+        ],
+    ),
     ("desktop", &["desktop"]),
     // "deschide muzica" usually goes on: "... de ieri". Require the word "folder" here.
     ("pictures", &["folderul imagini", "folderul poze"]),
@@ -137,12 +452,28 @@ const TARGETS: &[(&str, &[&str])] = &[
     ("music", &["folderul muzica"]),
     ("youtube", &["youtube", "you tube", "iutub"]),
     ("google", &["google"]),
-    ("google docs", &["google docs", "documente google", "documentele google"]),
-    ("google sheets", &["google sheets", "foi de calcul google", "foile de calcul google"]),
-    ("google slides", &["google slides", "prezentari google", "prezentarile google"]),
+    (
+        "google docs",
+        &["google docs", "documente google", "documentele google"],
+    ),
+    (
+        "google sheets",
+        &[
+            "google sheets",
+            "foi de calcul google",
+            "foile de calcul google",
+        ],
+    ),
+    (
+        "google slides",
+        &["google slides", "prezentari google", "prezentarile google"],
+    ),
     ("google drive", &["google drive"]),
     ("google calendar", &["google calendar", "calendarul google"]),
-    ("google maps", &["google maps", "harti google", "hartile google"]),
+    (
+        "google maps",
+        &["google maps", "harti google", "hartile google"],
+    ),
     ("gmail", &["gmail"]),
     ("github", &["github"]),
     ("whatsapp", &["whatsapp", "whats app"]),
@@ -221,30 +552,117 @@ const SHARED_LEADS: &[&str] = &["nu", "nu,", "si", "cu", "dar", "iar", "modifica
 /// Only words that are not English words or names. "ai", "la" and "o" would swallow "search AI",
 /// "LA" and "press O".
 const FILLERS: &[&str] = &[
-    "pai", "deci", "hai", "haide", "gata", "bun", "uite", "auzi", "asculta", "ok", "okay", "te rog", "va rog",
-    "salutare", "salut", "buna ziua", "buna", "poti sa", "poti", "ai putea sa", "ai putea", "as vrea sa", "vreau sa", "vrei sa", "mi", "imi",
+    "pai",
+    "deci",
+    "hai",
+    "haide",
+    "gata",
+    "bun",
+    "uite",
+    "auzi",
+    "asculta",
+    "ok",
+    "okay",
+    "te rog",
+    "va rog",
+    "salutare",
+    "salut",
+    "buna ziua",
+    "buna",
+    "poti sa",
+    "poti",
+    "ai putea sa",
+    "ai putea",
+    "as vrea sa",
+    "vreau sa",
+    "vrei sa",
+    "mi",
+    "imi",
 ];
 
 const WEAK_WORDS: &[&str] = &[
-    "pai", "deci", "hai", "haide", "uite", "auzi", "rog", "poti", "putea", "vrei", "vreau", "imi", "niste", "adica",
-    "si", "sa",
+    "pai", "deci", "hai", "haide", "uite", "auzi", "rog", "poti", "putea", "vrei", "vreau", "imi",
+    "niste", "adica", "si", "sa",
 ];
 
 const BARE_VERBS: &[&str] = &[
-    "deschide", "deschideti", "deschizi", "porneste", "lanseaza", "inchide", "deseneaza", "creeaza", "construieste",
-    "adauga", "apasa", "scrie", "tasteaza", "introdu", "cauta", "gaseste", "pune", "reda", "arata", "deruleaza",
-    "trage", "trimite", "fa", "mergi", "intra", "selecteaza", "schimba", "sterge", "muta", "citeste", "ruleaza",
-    "redenumeste", "descarca", "instaleaza", "acceseaza",
+    "deschide",
+    "deschideti",
+    "deschizi",
+    "porneste",
+    "lanseaza",
+    "inchide",
+    "deseneaza",
+    "creeaza",
+    "construieste",
+    "adauga",
+    "apasa",
+    "scrie",
+    "tasteaza",
+    "introdu",
+    "cauta",
+    "gaseste",
+    "pune",
+    "reda",
+    "arata",
+    "deruleaza",
+    "trage",
+    "trimite",
+    "fa",
+    "mergi",
+    "intra",
+    "selecteaza",
+    "schimba",
+    "sterge",
+    "muta",
+    "citeste",
+    "ruleaza",
+    "redenumeste",
+    "descarca",
+    "instaleaza",
+    "acceseaza",
 ];
 
 /// A pause after one of these comes before the object: "Desenează o... casă".
-const DANGLING: &[&str] = &["un", "o", "niste", "pe", "la", "in", "cu", "despre", "pentru", "de"];
+const DANGLING: &[&str] = &[
+    "un", "o", "niste", "pe", "la", "in", "cu", "despre", "pentru", "de",
+];
 
 /// Common words that show a sentence is Romanian even without diacritics.
 const MARKERS: &[&str] = &[
-    "asta", "aceasta", "acest", "acesta", "sunt", "este", "vreau", "trebuie", "fereastra", "pagina", "fisierul",
-    "rosu", "rosie", "albastru", "albastra", "verde", "galben", "galbena", "negru", "neagra", "alb", "alba",
-    "mare", "mic", "mica", "doua", "trei", "primul", "prima", "ultimul", "ultima", "celalalt", "cealalta",
+    "asta",
+    "aceasta",
+    "acest",
+    "acesta",
+    "sunt",
+    "este",
+    "vreau",
+    "trebuie",
+    "fereastra",
+    "pagina",
+    "fisierul",
+    "rosu",
+    "rosie",
+    "albastru",
+    "albastra",
+    "verde",
+    "galben",
+    "galbena",
+    "negru",
+    "neagra",
+    "alb",
+    "alba",
+    "mare",
+    "mic",
+    "mica",
+    "doua",
+    "trei",
+    "primul",
+    "prima",
+    "ultimul",
+    "ultima",
+    "celalalt",
+    "cealalta",
 ];
 
 /// Lower case without Romanian diacritics, one character for one. Other accents stay, so words in
@@ -313,7 +731,10 @@ fn from_cyrillic(raw: &str) -> Option<String> {
 /// Text from a speech model, written with Romanian letters. Parakeet Ultra picks the alphabet by itself,
 /// so "Stop" can come back as "Стоп" and "în jos" as "gandžius". Only for people who speak Romanian.
 pub fn spelled(raw: &str) -> String {
-    if raw.chars().all(|c| c.is_ascii() || "ăâîșțĂÂÎȘȚ„”–—’…".contains(c)) {
+    if raw
+        .chars()
+        .all(|c| c.is_ascii() || "ăâîșțĂÂÎȘȚ„”–—’…".contains(c))
+    {
         return raw.into();
     }
     let raw = raw.replace("Ютуб", "YouTube").replace("ютуб", "YouTube");
@@ -324,16 +745,55 @@ pub fn spelled(raw: &str) -> String {
         let starts = i == 0 || !letters[i - 1].is_alphabetic();
         let soft = letters.get(i + 1).is_some_and(|n| "еёиіяюьЕИ".contains(*n));
         let latin = match small {
-            'а' => "a", 'б' => "b", 'в' => "v", 'д' => "d", 'е' | 'ё' => "e", 'ж' => "j", 'з' => "z",
-            'и' | 'й' | 'і' => "i", 'л' => "l", 'м' => "m", 'н' => "n", 'о' => "o", 'п' => "p", 'р' => "r",
-            'с' => "s", 'т' => "t", 'у' | 'ў' => "u", 'ф' => "f", 'х' => "h", 'ц' => "ț", 'ш' => "ș", 'щ' => "șt",
-            'г' if soft => "gh", 'г' => "g", 'к' if soft => "ch", 'к' => "c", 'ч' if soft => "c", 'ч' => "ci",
-            'ъ' | 'э' => "ă", 'ы' if starts => "î", 'ы' => "â", 'ь' => "", 'ю' => "iu",
-            'я' if starts => "ia", 'я' => "ea",
-            'ş' | 'š' | 'ś' => "ș", 'ţ' => "ț", 'ž' | 'ż' => "j", 'ź' => "z", 'č' | 'ć' => "c", 'ł' | 'ľ' | 'ļ' => "l",
-            'ė' | 'ę' | 'ē' | 'ě' | 'è' | 'é' | 'ê' | 'ë' => "e", 'ą' | 'ā' | 'á' | 'à' | 'ä' | 'å' | 'ã' => "a",
-            'į' | 'ī' | 'í' | 'ì' | 'ï' => "i", 'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ő' => "o",
-            'ų' | 'ū' | 'ú' | 'ù' | 'ü' | 'ű' | 'ů' => "u", 'ñ' | 'ń' | 'ň' | 'ņ' => "n", 'ř' => "r", 'ý' => "i",
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'д' => "d",
+            'е' | 'ё' => "e",
+            'ж' => "j",
+            'з' => "z",
+            'и' | 'й' | 'і' => "i",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' | 'ў' => "u",
+            'ф' => "f",
+            'х' => "h",
+            'ц' => "ț",
+            'ш' => "ș",
+            'щ' => "șt",
+            'г' if soft => "gh",
+            'г' => "g",
+            'к' if soft => "ch",
+            'к' => "c",
+            'ч' if soft => "c",
+            'ч' => "ci",
+            'ъ' | 'э' => "ă",
+            'ы' if starts => "î",
+            'ы' => "â",
+            'ь' => "",
+            'ю' => "iu",
+            'я' if starts => "ia",
+            'я' => "ea",
+            'ş' | 'š' | 'ś' => "ș",
+            'ţ' => "ț",
+            'ž' | 'ż' => "j",
+            'ź' => "z",
+            'č' | 'ć' => "c",
+            'ł' | 'ľ' | 'ļ' => "l",
+            'ė' | 'ę' | 'ē' | 'ě' | 'è' | 'é' | 'ê' | 'ë' => "e",
+            'ą' | 'ā' | 'á' | 'à' | 'ä' | 'å' | 'ã' => "a",
+            'į' | 'ī' | 'í' | 'ì' | 'ï' => "i",
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ő' => "o",
+            'ų' | 'ū' | 'ú' | 'ù' | 'ü' | 'ű' | 'ů' => "u",
+            'ñ' | 'ń' | 'ň' | 'ņ' => "n",
+            'ř' => "r",
+            'ý' => "i",
             _ => {
                 out.push(c);
                 continue;
@@ -341,7 +801,11 @@ pub fn spelled(raw: &str) -> String {
         };
         let mut latin = latin.chars();
         if let Some(first) = latin.next() {
-            if c == small { out.push(first) } else { out.extend(first.to_uppercase()) }
+            if c == small {
+                out.push(first)
+            } else {
+                out.extend(first.to_uppercase())
+            }
             out.extend(latin);
         }
     }
@@ -352,7 +816,11 @@ pub fn spelled(raw: &str) -> String {
 /// as "Obrešte", "Oprezte", "Oprechte" or "O preste", so compare the sounds of the whole utterance.
 fn sounds_like_stop(folded: &str) -> Option<&'static str> {
     let mut sounds = String::new();
-    for c in folded.replace("ch", "s").chars().filter(|c| c.is_alphanumeric()) {
+    for c in folded
+        .replace("ch", "s")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+    {
         let c = match c {
             'š' | 'ž' | 'z' | 'j' => 's',
             'b' => 'p',
@@ -366,7 +834,11 @@ fn sounds_like_stop(folded: &str) -> Option<&'static str> {
         }
     }
     let text = sounds.strip_prefix("gata").unwrap_or(&sounds);
-    let rest = text.strip_prefix(['o', 'u'])?.strip_prefix("pr")?.strip_prefix(['e', 'i'])?.strip_prefix('s')?;
+    let rest = text
+        .strip_prefix(['o', 'u'])?
+        .strip_prefix("pr")?
+        .strip_prefix(['e', 'i'])?
+        .strip_prefix('s')?;
     match rest {
         "te" | "ti" | "t" | "tes" | "c" | "tete" | "tite" | "tet" => Some("stop"),
         "tetot" | "titot" | "tot" => Some("stop everything"),
@@ -381,14 +853,26 @@ fn sounds_like_moving(folded: &str) -> Option<&'static str> {
         return None;
     }
     let all = words(folded);
-    if all.iter().any(|w| matches!(*w, "nu" | "no" | "non" | "not")) {
+    if all
+        .iter()
+        .any(|w| matches!(*w, "nu" | "no" | "non" | "not"))
+    {
         return None;
     }
-    let sounds: Vec<char> = all.concat().replace("jio", "jo").chars().map(|c| if c == 'y' { 'i' } else { c }).collect();
+    let sounds: Vec<char> = all
+        .concat()
+        .replace("jio", "jo")
+        .chars()
+        .map(|c| if c == 'y' { 'i' } else { c })
+        .collect();
     let far = |phrase: &str| edits(&sounds, phrase);
     let (down, up) = (far("deruleazainjos"), far("deruleazainsus"));
     if down.min(up) <= 2 && down.abs_diff(up) >= 2 {
-        return Some(if down < up { "scroll down" } else { "scroll up" });
+        return Some(if down < up {
+            "scroll down"
+        } else {
+            "scroll up"
+        });
     }
     (far("inapoi") <= 1 || far("iunapoi") == 0).then_some("go back")
 }
@@ -399,7 +883,9 @@ fn edits(a: &[char], b: &str) -> usize {
     for (i, y) in b.chars().enumerate() {
         let mut diagonal = std::mem::replace(&mut row[0], i + 1);
         for (j, x) in a.iter().enumerate() {
-            let best = (diagonal + usize::from(*x != y)).min(row[j] + 1).min(row[j + 1] + 1);
+            let best = (diagonal + usize::from(*x != y))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
             diagonal = std::mem::replace(&mut row[j + 1], best);
         }
     }
@@ -407,12 +893,16 @@ fn edits(a: &[char], b: &str) -> usize {
 }
 
 fn words(folded: &str) -> Vec<&str> {
-    folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect()
+    folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
 }
 
 /// `rest` of `text` after the whole word or phrase `prefix`.
 fn after<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    text.strip_prefix(prefix).filter(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '-'))
+    text.strip_prefix(prefix)
+        .filter(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '-'))
 }
 
 fn without_fillers(mut text: &str) -> &str {
@@ -434,7 +924,10 @@ fn without_fillers(mut text: &str) -> &str {
 }
 
 fn lookup(table: &[(&'static str, &[&str])], text: &str) -> Option<&'static str> {
-    table.iter().find(|(_, forms)| forms.contains(&text)).map(|(english, _)| *english)
+    table
+        .iter()
+        .find(|(_, forms)| forms.contains(&text))
+        .map(|(english, _)| *english)
 }
 
 fn target(text: &str) -> Option<&'static str> {
@@ -451,9 +944,16 @@ fn target(text: &str) -> Option<&'static str> {
 
 /// "emag.ro" keeps its dots. Leave full URLs alone: their case matters.
 fn web_address(raw: &str) -> Option<String> {
-    let last = raw.split_whitespace().next_back()?.trim_end_matches(['.', '!', '?', ',', '…']);
+    let last = raw
+        .split_whitespace()
+        .next_back()?
+        .trim_end_matches(['.', '!', '?', ',', '…']);
     let (name, end) = last.rsplit_once('.')?;
-    let valid = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'));
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    };
     (valid(name) && (2..=6).contains(&end.len()) && end.chars().all(|c| c.is_ascii_alphabetic()))
         .then(|| last.to_ascii_lowercase())
 }
@@ -465,7 +965,9 @@ pub fn command(raw: &str) -> Option<String> {
         let mut all = words(&latin);
         all.dedup();
         // "Ну" is how many Russian sentences start, so it is not "no" here.
-        return lookup(PHRASES, &all.join(" ")).filter(|c| *c != "no").map(Into::into);
+        return lookup(PHRASES, &all.join(" "))
+            .filter(|c| *c != "no")
+            .map(Into::into);
     }
     let folded = fold(raw);
     if let Some(english) = sounds_like_stop(&folded) {
@@ -485,8 +987,13 @@ pub fn command(raw: &str) -> Option<String> {
         return Some(english.into());
     }
     // "Deschide, te rog, calculatorul"
-    let text = &text.replacen(" te rog ", " ", 1).replacen(" va rog ", " ", 1);
-    if let Some(english) = SCROLL_VERBS.iter().find_map(|v| lookup(SCROLL, after(text, v)?.trim_start())) {
+    let text = &text
+        .replacen(" te rog ", " ", 1)
+        .replacen(" va rog ", " ", 1);
+    if let Some(english) = SCROLL_VERBS
+        .iter()
+        .find_map(|v| lookup(SCROLL, after(text, v)?.trim_start()))
+    {
         return Some(english.into());
     }
     if let Some(name) = RETURN_VERBS.iter().find_map(|v| target(after(text, v)?)) {
@@ -508,30 +1015,51 @@ pub fn command(raw: &str) -> Option<String> {
 /// Whether the whole text stops, pauses or drops the task. "Bine" and "Da" can be a dictated reply.
 pub fn is_control(raw: &str) -> bool {
     command(raw).is_some_and(|c| {
-        matches!(c.as_str(), "stop" | "cancel" | "stop everything" | "wait" | "scratch that" | "never mind"
-            | "cancel previous task" | "cancel first task")
+        matches!(
+            c.as_str(),
+            "stop"
+                | "cancel"
+                | "stop everything"
+                | "wait"
+                | "scratch that"
+                | "never mind"
+                | "cancel previous task"
+                | "cancel first task"
+        )
     })
 }
 
 /// Whether the text has a letter or a word that only makes sense in Romanian.
 fn looks_romanian(raw: &str) -> bool {
     raw.contains(['ă', 'Ă', 'ș', 'Ș', 'ş', 'Ş', 'ț', 'Ț', 'ţ', 'Ţ'])
-        || words(&fold(raw)).iter().any(|w| MARKERS.contains(w) || (*w != "fa" && BARE_VERBS.contains(w)))
+        || words(&fold(raw))
+            .iter()
+            .any(|w| MARKERS.contains(w) || (*w != "fa" && BARE_VERBS.contains(w)))
 }
 
 /// Translate only the opening of a longer sentence: "fă-o roșie" -> "make it roșie".
 pub fn lead(raw: &str) -> Option<String> {
-    let clean = raw.trim().trim_end_matches(['.', '!', '?', ',', '…']).to_lowercase();
+    let clean = raw
+        .trim()
+        .trim_end_matches(['.', '!', '?', ',', '…'])
+        .to_lowercase();
     let folded = fold(&clean);
     let mut text = folded.as_str();
     for filler in ["pai", "deci", "hai", "uite", "ok", "okay"] {
-        if let Some(rest) = after(text, filler).map(|r| r.trim_start_matches([' ', ','])).filter(|r| !r.is_empty()) {
+        if let Some(rest) = after(text, filler)
+            .map(|r| r.trim_start_matches([' ', ',']))
+            .filter(|r| !r.is_empty())
+        {
             text = rest;
         }
     }
     let (rest, romanian, english) = LEADS.iter().find_map(|(ro, en)| {
         // "nu," already ends in punctuation, so a word may follow it directly.
-        let rest = if ro.ends_with(',') { text.strip_prefix(ro) } else { after(text, ro) }?;
+        let rest = if ro.ends_with(',') {
+            text.strip_prefix(ro)
+        } else {
+            after(text, ro)
+        }?;
         Some((rest, *ro, *en))
     })?;
     if SHARED_LEADS.contains(&romanian) && !looks_romanian(raw) {
@@ -580,19 +1108,46 @@ pub fn is_unfinished(text: &str) -> bool {
 /// "Deschide setările" may continue with "... browserului". Wait for the end of the phrase.
 pub fn may_continue(raw: &str) -> bool {
     command(raw).is_some_and(|c| {
-        ["settings", "documents", "downloads", "desktop"].iter().any(|t| c.ends_with(t))
+        ["settings", "documents", "downloads", "desktop"]
+            .iter()
+            .any(|t| c.ends_with(t))
     })
 }
 
 const REFUSALS: &[&str] = &[
-    "nu", "non", "opreste", "anuleaza", "anulaza", "anulare", "refuz", "renunta", "stai", "asteapta", "lasa", "niciodata",
+    "nu",
+    "non",
+    "opreste",
+    "anuleaza",
+    "anulaza",
+    "anulare",
+    "refuz",
+    "renunta",
+    "stai",
+    "asteapta",
+    "lasa",
+    "niciodata",
 ];
 const APPROVALS: &[&str] = &[
-    "da", "sigur", "desigur", "confirm", "confirma", "aprob", "aproba", "accept", "continua", "bine", "trimite", "ok",
-    "okay",
+    "da", "sigur", "desigur", "confirm", "confirma", "aprob", "aproba", "accept", "continua",
+    "bine", "trimite", "ok", "okay",
 ];
 /// Allowed next to an approval, but not an answer on their own.
-const POLITE: &[&str] = &["te", "rog", "va", "l", "o", "le", "acum", "de", "acord", "in", "regula", "mersi", "multumesc"];
+const POLITE: &[&str] = &[
+    "te",
+    "rog",
+    "va",
+    "l",
+    "o",
+    "le",
+    "acum",
+    "de",
+    "acord",
+    "in",
+    "regula",
+    "mersi",
+    "multumesc",
+];
 
 /// The answer to a yes or no question. One refusal is enough, but an approval must contain nothing
 /// else, because "da" also starts ordinary sentences: "Da ce face asta?"
@@ -603,17 +1158,23 @@ pub fn answer(raw: &str) -> Option<bool> {
     let words = words(&folded);
     // In Cyrillic, "ну" is a refusal only on its own: "Ну да" is a Russian yes.
     let only_no = !words.is_empty() && words.iter().all(|w| *w == "nu");
-    let refuses = |w: &&str| if cyrillic {
-        *w == "stop" || only_no || (*w != "nu" && REFUSALS.contains(w))
-    } else {
-        REFUSALS.contains(w)
+    let refuses = |w: &&str| {
+        if cyrillic {
+            *w == "stop" || only_no || (*w != "nu" && REFUSALS.contains(w))
+        } else {
+            REFUSALS.contains(w)
+        }
     };
     if sounds_like_stop(&folded).is_some() || words.iter().any(refuses) {
         return Some(false);
     }
     let agreed = matches!(words.join(" ").as_str(), "de acord" | "in regula")
         || words.iter().any(|w| APPROVALS.contains(w));
-    (agreed && words.iter().all(|w| APPROVALS.contains(w) || POLITE.contains(w))).then_some(true)
+    (agreed
+        && words
+            .iter()
+            .all(|w| APPROVALS.contains(w) || POLITE.contains(w)))
+    .then_some(true)
 }
 
 #[cfg(test)]
@@ -722,8 +1283,15 @@ mod tests {
             assert_eq!(lead(ro).as_deref(), Some(en), "{ro}");
         }
         for text in [
-            "Fă o casă", "Făină și ouă", "Nucă", "Sigur", "make it red", "Nu skal du åbne den", "Si vous voulez",
-            "Curs valutar", "Acumulator",
+            "Fă o casă",
+            "Făină și ouă",
+            "Nucă",
+            "Sigur",
+            "make it red",
+            "Nu skal du åbne den",
+            "Si vous voulez",
+            "Curs valutar",
+            "Acumulator",
         ] {
             assert_eq!(lead(text), None, "{text}");
         }
@@ -735,10 +1303,21 @@ mod tests {
         for word in ["AI", "la", "o", "um", "calculator", "un"] {
             assert!(!is_filler(word), "{word}");
         }
-        for text in ["Deschide", "Poți să desenezi... desenează", "Desenează o", "Caută pe"] {
+        for text in [
+            "Deschide",
+            "Poți să desenezi... desenează",
+            "Desenează o",
+            "Caută pe",
+        ] {
             assert!(is_unfinished(text), "{text}");
         }
-        for text in ["Copiază", "Desenează o casă", "Search for LA", "", "Oprește"] {
+        for text in [
+            "Copiază",
+            "Desenează o casă",
+            "Search for LA",
+            "",
+            "Oprește",
+        ] {
             assert!(!is_unfinished(text), "{text}");
         }
         assert!(may_continue("Deschide setările.") && !may_continue("Deschide calculatorul."));
@@ -747,14 +1326,41 @@ mod tests {
 
     #[test]
     fn a_refusal_wins_and_an_approval_must_stand_alone() {
-        for text in ["Nu", "Nu, mersi", "Da, nu trimite", "Nu trimite", "Anulează", "Oprește!", "Oprešte.", "Ok, nu", "Bine, stai"] {
+        for text in [
+            "Nu",
+            "Nu, mersi",
+            "Da, nu trimite",
+            "Nu trimite",
+            "Anulează",
+            "Oprește!",
+            "Oprešte.",
+            "Ok, nu",
+            "Bine, stai",
+        ] {
             assert_eq!(answer(text), Some(false), "{text}");
         }
-        for text in ["Da", "Da, te rog.", "Da, trimite-l", "Sigur", "Sunt de acord", "De acord", "În regulă", "Confirmă"] {
+        for text in [
+            "Da",
+            "Da, te rog.",
+            "Da, trimite-l",
+            "Sigur",
+            "Sunt de acord",
+            "De acord",
+            "În regulă",
+            "Confirmă",
+        ] {
             let want = (text != "Sunt de acord").then_some(true);
             assert_eq!(answer(text), want, "{text}");
         }
-        for text in ["", "...", "Da ce face asta?", "Te rog", "Trimite un mesaj", "Yes", "Go ahead"] {
+        for text in [
+            "",
+            "...",
+            "Da ce face asta?",
+            "Te rog",
+            "Trimite un mesaj",
+            "Yes",
+            "Go ahead",
+        ] {
             assert_eq!(answer(text), None, "{text}");
         }
     }
@@ -763,16 +1369,50 @@ mod tests {
     fn a_misheard_stop_still_stops() {
         // Each of these is what Parakeet Ultra returned for a spoken "Oprește", "Oprește-te" or "Oprește tot".
         for text in [
-            "Oprezte.", "Oprechte.", "Oprejte.", "Oprezti.", "Opresc.", "Obreșke.", "O preșkej.", "O plește.", "Gata, uprește.",
-            "Oprešte.", "Oprežte.", "Obrešte.", "O prešte!", "O preste.", "Obrește de.", "Opreștete!", "Oprež te de.",
-            "Gata, o preste!", "Gata, o oprește.", "O oprește tot.",
+            "Oprezte.",
+            "Oprechte.",
+            "Oprejte.",
+            "Oprezti.",
+            "Opresc.",
+            "Obreșke.",
+            "O preșkej.",
+            "O plește.",
+            "Gata, uprește.",
+            "Oprešte.",
+            "Oprežte.",
+            "Obrešte.",
+            "O prešte!",
+            "O preste.",
+            "Obrește de.",
+            "Opreștete!",
+            "Oprež te de.",
+            "Gata, o preste!",
+            "Gata, o oprește.",
+            "O oprește tot.",
         ] {
-            assert!(command(text).is_some_and(|c| c.starts_with("stop")), "{text}");
+            assert!(
+                command(text).is_some_and(|c| c.starts_with("stop")),
+                "{text}"
+            );
             assert!(is_control(text), "{text}");
             assert_eq!(answer(text), Some(false), "{text}");
         }
-        for text in ["Oprește muzica", "O prăjitură", "O presă", "O priză", "Oprește-l", "Peste", "O poveste", "Gata", "Press the button", "Operate"] {
-            assert!(command(text).is_none_or(|c| !c.starts_with("stop")), "{text}");
+        for text in [
+            "Oprește muzica",
+            "O prăjitură",
+            "O presă",
+            "O priză",
+            "Oprește-l",
+            "Peste",
+            "O poveste",
+            "Gata",
+            "Press the button",
+            "Operate",
+        ] {
+            assert!(
+                command(text).is_none_or(|c| !c.starts_with("stop")),
+                "{text}"
+            );
         }
     }
 
@@ -780,15 +1420,29 @@ mod tests {
     fn harmless_moves_survive_a_wrong_letter() {
         // Returned for a real voice through a laptop microphone.
         for (text, english) in [
-            ("Deruliazan jos.", "scroll down"), ("Deruliazanjios.", "scroll down"), ("Se rulează în jos.", "scroll down"), ("Se rulează în sus.", "scroll up"),
-            ("Un apoy.", "go back"), ("Yunapoi.", "go back"), ("Napoi.", "go back"),
-            ("Merge la începutul paginei.", "scroll to the top"), ("Stoj.", "wait"), ("Non.", "no"),
+            ("Deruliazan jos.", "scroll down"),
+            ("Deruliazanjios.", "scroll down"),
+            ("Se rulează în jos.", "scroll down"),
+            ("Se rulează în sus.", "scroll up"),
+            ("Un apoy.", "go back"),
+            ("Yunapoi.", "go back"),
+            ("Napoi.", "go back"),
+            ("Merge la începutul paginei.", "scroll to the top"),
+            ("Stoj.", "wait"),
+            ("Non.", "no"),
         ] {
             assert_eq!(command(text).as_deref(), Some(english), "{text}");
         }
         for text in [
-            "Nu derula în jos", "Nu derulează în jos", "Rulează în joc", "Derulează în", "Apoi", "Derulează în jos până la comentarii",
-            "Înapoi la treabă", "Merge", "Not point.",
+            "Nu derula în jos",
+            "Nu derulează în jos",
+            "Rulează în joc",
+            "Derulează în",
+            "Apoi",
+            "Derulează în jos până la comentarii",
+            "Înapoi la treabă",
+            "Merge",
+            "Not point.",
         ] {
             assert!(command(text).is_none(), "{text} -> {:?}", command(text));
         }
@@ -797,9 +1451,16 @@ mod tests {
     #[test]
     fn a_romanian_speaker_gets_romanian_letters() {
         for (heard, text) in [
-            ("Стоп.", "Stop."), ("Да.", "Da."), ("Ну", "Nu"), ("Опен Ютуб.", "Open YouTube."), ("Oprežte.", "Oprejte."),
-            ("Oprešte", "Oprește"), ("Аштяптэ", "Așteaptă"), ("Кеамэ-л пе Ион", "Cheamă-l pe Ion"),
-            ("Închide fereastra – „acum”.", "Închide fereastra – „acum”."), ("Şterge", "Șterge"),
+            ("Стоп.", "Stop."),
+            ("Да.", "Da."),
+            ("Ну", "Nu"),
+            ("Опен Ютуб.", "Open YouTube."),
+            ("Oprežte.", "Oprejte."),
+            ("Oprešte", "Oprește"),
+            ("Аштяптэ", "Așteaptă"),
+            ("Кеамэ-л пе Ион", "Cheamă-l pe Ion"),
+            ("Închide fereastra – „acum”.", "Închide fereastra – „acum”."),
+            ("Şterge", "Șterge"),
         ] {
             assert_eq!(spelled(heard), text, "{heard}");
         }
@@ -810,17 +1471,36 @@ mod tests {
     #[test]
     fn short_words_written_in_cyrillic_keep_their_meaning() {
         for (text, english) in [
-            ("Стай.", "wait"), ("Опреште!", "stop"), ("Стай, стай!", "wait"), ("Аштяптэ.", "wait"), ("Анулязэ", "scratch that"),
+            ("Стай.", "wait"),
+            ("Опреште!", "stop"),
+            ("Стай, стай!", "wait"),
+            ("Аштяптэ.", "wait"),
+            ("Анулязэ", "scratch that"),
         ] {
             assert_eq!(command(text).as_deref(), Some(english), "{text}");
             assert!(is_control(text), "{text}");
         }
-        for text in ["Ну", "Ну, ну", "Ну ладно", "Открой калькулятор", "Стая птиц", "Нарисуй дом"] {
+        for text in [
+            "Ну",
+            "Ну, ну",
+            "Ну ладно",
+            "Открой калькулятор",
+            "Стая птиц",
+            "Нарисуй дом",
+        ] {
             assert_eq!(command(text), None, "{text}");
         }
         for (text, want) in [
-            ("Да.", Some(true)), ("Да, да", Some(true)), ("Ну.", Some(false)), ("Ну, ну", Some(false)), ("Стай.", Some(false)),
-            ("Стоп.", Some(false)), ("Да, стоп", Some(false)), ("Ну да", None), ("Да, но потом", None), ("Отправь", None),
+            ("Да.", Some(true)),
+            ("Да, да", Some(true)),
+            ("Ну.", Some(false)),
+            ("Ну, ну", Some(false)),
+            ("Стай.", Some(false)),
+            ("Стоп.", Some(false)),
+            ("Да, стоп", Some(false)),
+            ("Ну да", None),
+            ("Да, но потом", None),
+            ("Отправь", None),
         ] {
             assert_eq!(answer(text), want, "{text}");
         }
@@ -830,7 +1510,13 @@ mod tests {
 
     #[test]
     fn folding_keeps_the_length_and_leaves_other_languages_alone() {
-        for (raw, folded) in [("ȘTERGE", "sterge"), ("Plăteşte", "plateste"), ("Înțeles", "inteles"), ("Wyślij", "wyślij"), ("Sí", "sí")] {
+        for (raw, folded) in [
+            ("ȘTERGE", "sterge"),
+            ("Plăteşte", "plateste"),
+            ("Înțeles", "inteles"),
+            ("Wyślij", "wyślij"),
+            ("Sí", "sí"),
+        ] {
             assert_eq!(fold(raw), folded, "{raw}");
             assert_eq!(fold(raw).chars().count(), raw.chars().count(), "{raw}");
         }

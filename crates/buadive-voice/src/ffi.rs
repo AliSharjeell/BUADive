@@ -1,6 +1,6 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use libloading::Library;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -136,28 +136,18 @@ type FnOpen = unsafe extern "C" fn(
     *mut *mut c_void,
 ) -> c_int;
 type FnClose = unsafe extern "C" fn(*mut c_void);
-type FnRun = unsafe extern "C" fn(
-    *mut c_void,
-    *const f32,
-    c_int,
-    *const TranscribeRunParams,
-) -> c_int;
+type FnRun =
+    unsafe extern "C" fn(*mut c_void, *const f32, c_int, *const TranscribeRunParams) -> c_int;
 type FnFullText = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type FnStreamBegin = unsafe extern "C" fn(
     *mut c_void,
     *const TranscribeRunParams,
     *const TranscribeStreamParams,
 ) -> c_int;
-type FnStreamFeed = unsafe extern "C" fn(
-    *mut c_void,
-    *const f32,
-    c_int,
-    *mut TranscribeStreamUpdate,
-) -> c_int;
-type FnStreamFinalize =
-    unsafe extern "C" fn(*mut c_void, *mut TranscribeStreamUpdate) -> c_int;
-type FnStreamGetText =
-    unsafe extern "C" fn(*mut c_void, *mut TranscribeStreamText) -> c_int;
+type FnStreamFeed =
+    unsafe extern "C" fn(*mut c_void, *const f32, c_int, *mut TranscribeStreamUpdate) -> c_int;
+type FnStreamFinalize = unsafe extern "C" fn(*mut c_void, *mut TranscribeStreamUpdate) -> c_int;
+type FnStreamGetText = unsafe extern "C" fn(*mut c_void, *mut TranscribeStreamText) -> c_int;
 type FnStreamReset = unsafe extern "C" fn(*mut c_void);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,8 +179,15 @@ impl SttModelFamily {
 
     /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
     fn is_windowed(self) -> bool {
-        matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra
-            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu)
+        matches!(
+            self,
+            Self::CohereTranscribe2
+                | Self::MoonshineStreaming
+                | Self::ParakeetUltra
+                | Self::GigaAm
+                | Self::Qwen3Asr
+                | Self::WhisperUrdu
+        )
     }
 
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
@@ -200,7 +197,10 @@ impl SttModelFamily {
         match self {
             Self::WhisperUrdu => Some(c"ur"),
             Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
-            Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra | Self::GigaAm
+            Self::CohereTranscribe2
+            | Self::MoonshineStreaming
+            | Self::ParakeetUltra
+            | Self::GigaAm
             | Self::Qwen3Asr => None,
             Self::ParakeetNemotron | Self::Generic => Some(c"en"),
         }
@@ -209,7 +209,8 @@ impl SttModelFamily {
     /// When output starts looping, the engine drops the repeats and keeps the text before them.
     /// Qwen3 does this now and then on real speech, and losing the whole window would be worse.
     fn has_transcript(self, status: c_int) -> bool {
-        status == TRANSCRIBE_OK || (self == Self::Qwen3Asr && status == TRANSCRIBE_ERR_OUTPUT_REPETITION)
+        status == TRANSCRIBE_OK
+            || (self == Self::Qwen3Asr && status == TRANSCRIBE_ERR_OUTPUT_REPETITION)
     }
 
     /// Longest window to decode in one go. Qwen3 needs over a second for 12 s of audio even on a fast CPU.
@@ -243,7 +244,11 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu) || self.uses_cohere_tail() {
+        if matches!(
+            self,
+            Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu
+        ) || self.uses_cohere_tail()
+        {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -278,10 +283,17 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
         };
         (SttModelFamily::MoonshineStreaming, label.to_string())
     } else if lower.contains("gigaam") {
-        let label = if lower.contains("v4") { "GigaAM v4" } else { "GigaAM" };
+        let label = if lower.contains("v4") {
+            "GigaAM v4"
+        } else {
+            "GigaAM"
+        };
         (SttModelFamily::GigaAm, label.to_string())
     } else if lower == "whisper-small-q5_k_m" {
-        (SttModelFamily::WhisperUrdu, "Whisper Small (Urdu, Pakistan)".to_string())
+        (
+            SttModelFamily::WhisperUrdu,
+            "Whisper Small (Urdu, Pakistan)".to_string(),
+        )
     } else if lower.contains("qwen3-asr") {
         (SttModelFamily::Qwen3Asr, "Qwen3-ASR".to_string())
     } else if lower.contains("parakeet-ultra") {
@@ -356,7 +368,9 @@ impl MoonshineWindowedStream {
             // Even soft voiced audio invalidates an earlier tail decode. The
             // RMS-based breath detector alone cannot establish that here.
             #[cfg(target_os = "linux")]
-            { self.last_voiced_end = self.window_pcm.len(); }
+            {
+                self.last_voiced_end = self.window_pcm.len();
+            }
         }
         let energy = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
         if !voiced || energy.sqrt() < 0.0020 {
@@ -368,7 +382,11 @@ impl MoonshineWindowedStream {
 
     /// Samples worth decoding: everything except silence at the end that only confuses the model.
     fn speech_len(&self, family: SttModelFamily) -> usize {
-        self.window_pcm.len() - self.quiet_samples.saturating_sub(family.max_quiet_tail()).min(self.window_pcm.len())
+        self.window_pcm.len()
+            - self
+                .quiet_samples
+                .saturating_sub(family.max_quiet_tail())
+                .min(self.window_pcm.len())
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -469,9 +487,17 @@ impl TranscribeEngine {
         Ok(engine)
     }
 
-    pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
+    pub fn load(
+        dll_path: &Path,
+        model_path: &Path,
+        n_threads: i32,
+        use_vulkan: bool,
+    ) -> Result<Self> {
         if !dll_path.is_file() {
-            return Err(anyhow!("Speech library not found at {}", dll_path.display()));
+            return Err(anyhow!(
+                "Speech library not found at {}",
+                dll_path.display()
+            ));
         }
         if !model_path.is_file() {
             return Err(anyhow!("STT model not found at {}", model_path.display()));
@@ -496,22 +522,57 @@ impl TranscribeEngine {
 
         unsafe {
             let fn_abi_size: FnAbiStructSize = *lib.get(b"transcribe_abi_struct_size\0")?;
-            verify_struct_size(fn_abi_size, "transcribe_model_load_params", TRANSCRIBE_ABI_MODEL_LOAD_PARAMS, std::mem::size_of::<TranscribeModelLoadParams>())?;
-            verify_struct_size(fn_abi_size, "transcribe_session_params", TRANSCRIBE_ABI_SESSION_PARAMS, std::mem::size_of::<TranscribeSessionParams>())?;
-            verify_struct_size(fn_abi_size, "transcribe_run_params", TRANSCRIBE_ABI_RUN_PARAMS, std::mem::size_of::<TranscribeRunParams>())?;
-            verify_struct_size(fn_abi_size, "transcribe_stream_params", TRANSCRIBE_ABI_STREAM_PARAMS, std::mem::size_of::<TranscribeStreamParams>())?;
-            verify_struct_size(fn_abi_size, "transcribe_stream_update", TRANSCRIBE_ABI_STREAM_UPDATE, std::mem::size_of::<TranscribeStreamUpdate>())?;
-            verify_struct_size(fn_abi_size, "transcribe_stream_text", TRANSCRIBE_ABI_STREAM_TEXT, std::mem::size_of::<TranscribeStreamText>())?;
+            verify_struct_size(
+                fn_abi_size,
+                "transcribe_model_load_params",
+                TRANSCRIBE_ABI_MODEL_LOAD_PARAMS,
+                std::mem::size_of::<TranscribeModelLoadParams>(),
+            )?;
+            verify_struct_size(
+                fn_abi_size,
+                "transcribe_session_params",
+                TRANSCRIBE_ABI_SESSION_PARAMS,
+                std::mem::size_of::<TranscribeSessionParams>(),
+            )?;
+            verify_struct_size(
+                fn_abi_size,
+                "transcribe_run_params",
+                TRANSCRIBE_ABI_RUN_PARAMS,
+                std::mem::size_of::<TranscribeRunParams>(),
+            )?;
+            verify_struct_size(
+                fn_abi_size,
+                "transcribe_stream_params",
+                TRANSCRIBE_ABI_STREAM_PARAMS,
+                std::mem::size_of::<TranscribeStreamParams>(),
+            )?;
+            verify_struct_size(
+                fn_abi_size,
+                "transcribe_stream_update",
+                TRANSCRIBE_ABI_STREAM_UPDATE,
+                std::mem::size_of::<TranscribeStreamUpdate>(),
+            )?;
+            verify_struct_size(
+                fn_abi_size,
+                "transcribe_stream_text",
+                TRANSCRIBE_ABI_STREAM_TEXT,
+                std::mem::size_of::<TranscribeStreamText>(),
+            )?;
 
             let fn_init_backends: FnInitBackends = *lib.get(b"transcribe_init_backends\0")?;
             let fn_version: FnVersion = *lib.get(b"transcribe_version\0")?;
             let fn_status_string: FnStatusString = *lib.get(b"transcribe_status_string\0")?;
-            let fn_load_init: FnModelLoadParamsInit = *lib.get(b"transcribe_model_load_params_init\0")?;
-            let fn_sess_init: FnSessionParamsInit = *lib.get(b"transcribe_session_params_init\0")?;
+            let fn_load_init: FnModelLoadParamsInit =
+                *lib.get(b"transcribe_model_load_params_init\0")?;
+            let fn_sess_init: FnSessionParamsInit =
+                *lib.get(b"transcribe_session_params_init\0")?;
             let fn_run_params_init: FnRunParamsInit = *lib.get(b"transcribe_run_params_init\0")?;
-            let fn_stream_params_init: FnStreamParamsInit = *lib.get(b"transcribe_stream_params_init\0")?;
-            let fn_stream_update_init: FnStreamUpdateInit = *lib.get(b"transcribe_stream_update_init\0")?;
-            let fn_stream_text_init: FnStreamTextInit = *lib.get(b"transcribe_stream_text_init\0")?;
+            let fn_stream_params_init: FnStreamParamsInit =
+                *lib.get(b"transcribe_stream_params_init\0")?;
+            let fn_stream_update_init: FnStreamUpdateInit =
+                *lib.get(b"transcribe_stream_update_init\0")?;
+            let fn_stream_text_init: FnStreamTextInit =
+                *lib.get(b"transcribe_stream_text_init\0")?;
             let fn_moonshine_ext_init: Option<FnMoonshineExtInit> = lib
                 .get::<FnMoonshineExtInit>(b"transcribe_moonshine_streaming_stream_ext_init\0")
                 .ok()
@@ -522,10 +583,7 @@ impl TranscribeEngine {
                 .map(|sym| *sym);
             let fn_open: FnOpen = *lib.get(b"transcribe_open\0")?;
             let fn_close: FnClose = *lib.get(b"transcribe_close\0")?;
-            let fn_run: Option<FnRun> = lib
-                .get::<FnRun>(b"transcribe_run\0")
-                .ok()
-                .map(|sym| *sym);
+            let fn_run: Option<FnRun> = lib.get::<FnRun>(b"transcribe_run\0").ok().map(|sym| *sym);
             let fn_full_text: Option<FnFullText> = lib
                 .get::<FnFullText>(b"transcribe_full_text\0")
                 .ok()
@@ -616,14 +674,14 @@ impl TranscribeEngine {
     /// Fuzzy name matching only knows which English words to leave alone, so it could turn an
     /// Indonesian or Romanian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
-        !matches!(self.model_family,
-            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu)
+        !matches!(
+            self.model_family,
+            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu
+        )
     }
 
     fn uses_windowed_run(&self) -> bool {
-        self.model_family.is_windowed()
-            && self.fn_run.is_some()
-            && self.fn_full_text.is_some()
+        self.model_family.is_windowed() && self.fn_run.is_some() && self.fn_full_text.is_some()
     }
 
     fn run_oneshot(&mut self, samples_16k: &[f32]) -> Result<String> {
@@ -812,7 +870,9 @@ impl TranscribeEngine {
             }
 
             if self.moonshine_window.partial_due(self.model_family) {
-                let pcm = self.moonshine_window.window_pcm[..self.moonshine_window.speech_len(self.model_family)].to_vec();
+                let pcm = self.moonshine_window.window_pcm
+                    [..self.moonshine_window.speech_len(self.model_family)]
+                    .to_vec();
                 let started = Instant::now();
                 let decoded = self.run_oneshot(&pcm)?;
                 self.moonshine_window.last_decode = started.elapsed();
@@ -913,8 +973,10 @@ impl TranscribeEngine {
                 return Ok(String::new());
             }
             let text = if st.full_text_bytes > 0 {
-                let slice =
-                    std::slice::from_raw_parts(st.full_text as *const u8, st.full_text_bytes as usize);
+                let slice = std::slice::from_raw_parts(
+                    st.full_text as *const u8,
+                    st.full_text_bytes as usize,
+                );
                 String::from_utf8_lossy(slice).trim().to_string()
             } else {
                 CStr::from_ptr(st.full_text)
@@ -972,15 +1034,46 @@ mod tests {
     #[test]
     fn model_family_comes_from_the_file_name() {
         for (file, family, label) in [
-            ("cohere-transcribe-2.0-nano-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2 Nano"),
-            ("cohere-transcribe-2.0-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2"),
-            ("gigaam-v4-e2e-rnnt-Q8_0.gguf", SttModelFamily::GigaAm, "GigaAM v4"),
-            ("Qwen3-ASR-0.6B-Q4_K_M.gguf", SttModelFamily::Qwen3Asr, "Qwen3-ASR"),
-            ("parakeet-ultra-Q4_K_M.gguf", SttModelFamily::ParakeetUltra, "Parakeet Ultra"),
-            ("parakeet-tdt-0.6b-v3-Q4_K_M.gguf", SttModelFamily::ParakeetNemotron, "Parakeet Streaming"),
-            ("moonshine-streaming-medium-Q8_0.gguf", SttModelFamily::MoonshineStreaming, "Moonshine Medium Streaming"),
+            (
+                "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+                SttModelFamily::CohereTranscribe2,
+                "Cohere Transcribe 2 Nano",
+            ),
+            (
+                "cohere-transcribe-2.0-Q4_K_M.gguf",
+                SttModelFamily::CohereTranscribe2,
+                "Cohere Transcribe 2",
+            ),
+            (
+                "gigaam-v4-e2e-rnnt-Q8_0.gguf",
+                SttModelFamily::GigaAm,
+                "GigaAM v4",
+            ),
+            (
+                "Qwen3-ASR-0.6B-Q4_K_M.gguf",
+                SttModelFamily::Qwen3Asr,
+                "Qwen3-ASR",
+            ),
+            (
+                "parakeet-ultra-Q4_K_M.gguf",
+                SttModelFamily::ParakeetUltra,
+                "Parakeet Ultra",
+            ),
+            (
+                "parakeet-tdt-0.6b-v3-Q4_K_M.gguf",
+                SttModelFamily::ParakeetNemotron,
+                "Parakeet Streaming",
+            ),
+            (
+                "moonshine-streaming-medium-Q8_0.gguf",
+                SttModelFamily::MoonshineStreaming,
+                "Moonshine Medium Streaming",
+            ),
         ] {
-            assert_eq!(detect_model_family_and_label(Path::new(file)), (family, label.to_string()));
+            assert_eq!(
+                detect_model_family_and_label(Path::new(file)),
+                (family, label.to_string())
+            );
         }
     }
 
@@ -988,7 +1081,11 @@ mod tests {
     fn qwen3_detects_the_language_and_decodes_short_windows() {
         let qwen = SttModelFamily::Qwen3Asr;
         assert!(qwen.is_windowed());
-        assert_eq!(qwen.language(false), None, "a fixed language makes it translate");
+        assert_eq!(
+            qwen.language(false),
+            None,
+            "a fixed language makes it translate"
+        );
         assert_eq!(qwen.first_decode_len(), 16_000);
         assert_eq!(qwen.max_window_len(), 128_000);
     }
@@ -1029,10 +1126,17 @@ mod tests {
 
     #[test]
     fn vietnamese_only_changes_cohere_source_language() {
-        assert_eq!(SttModelFamily::CohereTranscribe2.language(true), Some(c"vi"));
+        assert_eq!(
+            SttModelFamily::CohereTranscribe2.language(true),
+            Some(c"vi")
+        );
         for family in [
-            SttModelFamily::MoonshineStreaming, SttModelFamily::GigaAm, SttModelFamily::ParakeetUltra,
-            SttModelFamily::Qwen3Asr, SttModelFamily::ParakeetNemotron, SttModelFamily::Generic,
+            SttModelFamily::MoonshineStreaming,
+            SttModelFamily::GigaAm,
+            SttModelFamily::ParakeetUltra,
+            SttModelFamily::Qwen3Asr,
+            SttModelFamily::ParakeetNemotron,
+            SttModelFamily::Generic,
         ] {
             assert_eq!(family.language(true), family.language(false));
         }
@@ -1048,7 +1152,11 @@ mod tests {
             (SttModelFamily::ParakeetNemotron, false, Some(c"en")),
             (SttModelFamily::Generic, false, Some(c"en")),
         ] {
-            assert_eq!((family.is_windowed(), family.language(false)), (windowed, language), "{family:?}");
+            assert_eq!(
+                (family.is_windowed(), family.language(false)),
+                (windowed, language),
+                "{family:?}"
+            );
             assert_eq!(family.max_window_len(), 192_000, "{family:?}");
         }
     }
@@ -1056,16 +1164,36 @@ mod tests {
     #[test]
     fn adaptive_cadence_applies_to_qwen3_parakeet_ultra_and_linux_cohere() {
         let (fast, slow) = (Duration::from_millis(100), Duration::from_secs(1));
-        for family in [SttModelFamily::Qwen3Asr, SttModelFamily::CohereTranscribe2, SttModelFamily::MoonshineStreaming] {
+        for family in [
+            SttModelFamily::Qwen3Asr,
+            SttModelFamily::CohereTranscribe2,
+            SttModelFamily::MoonshineStreaming,
+        ] {
             for (window, expected) in [(48_000, 6_720), (80_000, 11_200), (80_001, 16_000)] {
                 assert_eq!(family.decode_cadence(window, fast), expected, "{family:?}");
             }
         }
-        assert_eq!(SttModelFamily::Qwen3Asr.decode_cadence(48_000, slow), 24_000);
-        assert_eq!(SttModelFamily::ParakeetUltra.decode_cadence(48_000, slow), 24_000);
-        let cohere = if cfg!(target_os = "linux") { 24_000 } else { 6_720 };
-        assert_eq!(SttModelFamily::CohereTranscribe2.decode_cadence(48_000, slow), cohere);
-        assert_eq!(SttModelFamily::MoonshineStreaming.decode_cadence(48_000, slow), 6_720);
+        assert_eq!(
+            SttModelFamily::Qwen3Asr.decode_cadence(48_000, slow),
+            24_000
+        );
+        assert_eq!(
+            SttModelFamily::ParakeetUltra.decode_cadence(48_000, slow),
+            24_000
+        );
+        let cohere = if cfg!(target_os = "linux") {
+            24_000
+        } else {
+            6_720
+        };
+        assert_eq!(
+            SttModelFamily::CohereTranscribe2.decode_cadence(48_000, slow),
+            cohere
+        );
+        assert_eq!(
+            SttModelFamily::MoonshineStreaming.decode_cadence(48_000, slow),
+            6_720
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1126,7 +1254,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<TranscribeStreamParams>(), 24);
         assert_eq!(std::mem::size_of::<TranscribeStreamUpdate>(), 48);
         assert_eq!(std::mem::size_of::<TranscribeStreamText>(), 64);
-        assert_eq!(std::mem::size_of::<TranscribeMoonshineStreamingStreamExt>(), 24);
+        assert_eq!(
+            std::mem::size_of::<TranscribeMoonshineStreamingStreamExt>(),
+            24
+        );
         assert_eq!(std::mem::size_of::<TranscribeParakeetStreamExt>(), 24);
     }
 }

@@ -252,15 +252,29 @@ static TOUCH: buadive_core::linux::Worker =
 /// A touch contact is independent of the Wayland mouse. Prepare may wait for
 /// hotplug. If this future is cancelled during that wait no input is dispatched.
 pub async fn independent_tap(
-    window: &buadive_uia::WindowInfo, x: i32, y: i32, cancelled: impl Fn() -> bool,
+    window: &buadive_uia::WindowInfo,
+    x: i32,
+    y: i32,
+    cancelled: impl Fn() -> bool,
 ) -> Result<()> {
     let r = window.rect;
-    ensure!(window.hwnd != 0 && window.is_foreground && !buadive_uia::is_self_window(window)
-        && r.contains_point(x, y), "Independent tap needs the active window");
+    ensure!(
+        window.hwnd != 0
+            && window.is_foreground
+            && !buadive_uia::is_self_window(window)
+            && r.contains_point(x, y),
+        "Independent tap needs the active window"
+    );
     require_access()?;
     ensure!(!cancelled(), "Cancelled by user");
-    let request = json!(["prepare", window.hwnd, window.title,
-        [r.left, r.top, r.width(), r.height()], x, y]);
+    let request = json!([
+        "prepare",
+        window.hwnd,
+        window.title,
+        [r.left, r.top, r.width(), r.height()],
+        x,
+        y
+    ]);
     let ticket = tokio::task::spawn_blocking(move || TOUCH.call::<u64>(request)).await??;
     require_access()?;
     ensure!(!cancelled(), "Cancelled by user");
@@ -272,20 +286,48 @@ pub async fn independent_tap(
 /// ticket. The caller must verify the live score and the centered BGRA crop
 /// (144x144) immediately before each commit, including the first contact.
 pub async fn independent_score_tap(
-    window: &buadive_uia::WindowInfo, x: i32, y: i32, address: &str,
+    window: &buadive_uia::WindowInfo,
+    x: i32,
+    y: i32,
+    address: &str,
     wait_for_change: Option<u64>,
     confirm: impl FnOnce(u64, &[u8]) -> Result<bool>,
 ) -> Result<(String, bool)> {
     let r = window.rect;
-    let radius = 180.min(x - r.left).min(r.right - x).min(y - r.top).min(r.bottom - y);
-    ensure!(window.hwnd != 0 && window.is_foreground && !buadive_uia::is_self_window(window)
-        && radius >= 96, "Game target outside the active window");
-    require_access()?;
-    let request = json!(["prepare", window.hwnd, window.title,
-        [r.left, r.top, r.width(), r.height()], x, y, address, wait_for_change]);
-    let capture = move || crate::screenshot::capture_scaled_bgra(
-        None, x - radius, y - radius, radius * 2, radius * 2, 144, 144,
+    let radius = 180
+        .min(x - r.left)
+        .min(r.right - x)
+        .min(y - r.top)
+        .min(r.bottom - y);
+    ensure!(
+        window.hwnd != 0
+            && window.is_foreground
+            && !buadive_uia::is_self_window(window)
+            && radius >= 96,
+        "Game target outside the active window"
     );
+    require_access()?;
+    let request = json!([
+        "prepare",
+        window.hwnd,
+        window.title,
+        [r.left, r.top, r.width(), r.height()],
+        x,
+        y,
+        address,
+        wait_for_change
+    ]);
+    let capture = move || {
+        crate::screenshot::capture_scaled_bgra(
+            None,
+            x - radius,
+            y - radius,
+            radius * 2,
+            radius * 2,
+            144,
+            144,
+        )
+    };
     for attempt in 0..2 {
         // Overlap compositor checks with the small visual crop during a burst.
         // On first use wait for hotplug, and on an idle score skip capture.
@@ -293,14 +335,19 @@ pub async fn independent_score_tap(
         let start = Instant::now();
         let image = parallel.then(|| tokio::task::spawn_blocking(capture));
         let req = request.clone();
-        let (ticket, pinned, score) = tokio::task::spawn_blocking(move ||
-            TOUCH.call::<(u64, String, u64)>(req)).await??;
+        let (ticket, pinned, score) =
+            tokio::task::spawn_blocking(move || TOUCH.call::<(u64, String, u64)>(req)).await??;
         if ticket == 0 {
-            ensure!(!confirm(score, &[])?, "No contact authorized during score poll");
+            ensure!(
+                !confirm(score, &[])?,
+                "No contact authorized during score poll"
+            );
             return Ok((pinned, false));
         }
         let since = if parallel { start } else { Instant::now() };
-        let pixels = image.unwrap_or_else(|| tokio::task::spawn_blocking(capture)).await??;
+        let pixels = image
+            .unwrap_or_else(|| tokio::task::spawn_blocking(capture))
+            .await??;
         // A slow frame must never queue a late tap. Revalidate once before
         // asking for permission. Never retry a commit, even if delivery fails.
         if since.elapsed() >= Duration::from_millis(105) {

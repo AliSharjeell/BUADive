@@ -41,7 +41,11 @@ impl QuietMic {
                 let _ = tx.try_send(samples);
             }
         })?;
-        Ok(Self { unit, audio, devices: (microphone.to_owned(), get_default_device_id(false)) })
+        Ok(Self {
+            unit,
+            audio,
+            devices: (microphone.to_owned(), get_default_device_id(false)),
+        })
     }
 
     /// False once another microphone is wanted or sound plays somewhere else, such as in headphones.
@@ -80,7 +84,8 @@ impl Drop for Listening<'_> {
 }
 
 fn open(microphone: &str, mut on_audio: impl FnMut(&[f32]) + Send + 'static) -> Result<AudioUnit> {
-    let mut unit = AudioUnit::new(IOType::VoiceProcessingIO).context("voice processing is unavailable")?;
+    let mut unit =
+        AudioUnit::new(IOType::VoiceProcessingIO).context("voice processing is unavailable")?;
     unit.uninitialize()?;
     unit.set_property(ENABLE_IO, Scope::Input, Element::Input, Some(&1u32))?;
     let device = get_device_id_from_name(microphone).context("microphone not found")?;
@@ -88,27 +93,43 @@ fn open(microphone: &str, mut on_audio: impl FnMut(&[f32]) + Send + 'static) -> 
     // Automatic gain turns faint leftovers of a video into words.
     unit.set_property(AUTOMATIC_GAIN, Scope::Global, Element::Output, Some(&0u32))?;
     // Keep other apps as loud as macOS allows. Before macOS 14 this can't be changed.
-    let _ = unit.set_property(OTHER_AUDIO_DUCKING, Scope::Global, Element::Output, Some(&Ducking { advanced: 0, level: 10 }));
+    let _ = unit.set_property(
+        OTHER_AUDIO_DUCKING,
+        Scope::Global,
+        Element::Output,
+        Some(&Ducking {
+            advanced: 0,
+            level: 10,
+        }),
+    );
 
     let mono = StreamFormat {
         sample_rate: RATE as f64,
         sample_format: SampleFormat::F32,
-        flags: LinearPcmFlags::IS_FLOAT | LinearPcmFlags::IS_PACKED | LinearPcmFlags::IS_NON_INTERLEAVED,
+        flags: LinearPcmFlags::IS_FLOAT
+            | LinearPcmFlags::IS_PACKED
+            | LinearPcmFlags::IS_NON_INTERLEAVED,
         channels: 1,
     };
     let mono = mono.to_asbd();
     unit.set_property(STREAM_FORMAT, Scope::Output, Element::Input, Some(&mono))?;
     unit.set_property(STREAM_FORMAT, Scope::Input, Element::Output, Some(&mono))?;
-    unit.set_render_callback(|mut args: render_callback::Args<data::NonInterleaved<f32>>| {
-        args.data.channels_mut().for_each(|channel| channel.fill(0.));
-        Ok(())
-    })?;
-    unit.set_input_callback(move |args: render_callback::Args<data::NonInterleaved<f32>>| {
-        if let Some(samples) = args.data.channels().next() {
-            on_audio(samples);
-        }
-        Ok(())
-    })?;
+    unit.set_render_callback(
+        |mut args: render_callback::Args<data::NonInterleaved<f32>>| {
+            args.data
+                .channels_mut()
+                .for_each(|channel| channel.fill(0.));
+            Ok(())
+        },
+    )?;
+    unit.set_input_callback(
+        move |args: render_callback::Args<data::NonInterleaved<f32>>| {
+            if let Some(samples) = args.data.channels().next() {
+                on_audio(samples);
+            }
+            Ok(())
+        },
+    )?;
     unit.initialize()?;
     Ok(unit)
 }
@@ -121,7 +142,9 @@ unsafe extern "C" {
 /// Setting up a microphone without this makes macOS ask for it.
 pub(crate) fn microphone_allowed() -> bool {
     const AUTHORIZED: isize = 3;
-    let status: isize = unsafe { msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: AVMediaTypeAudio] };
+    let status: isize = unsafe {
+        msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: AVMediaTypeAudio]
+    };
     status == AUTHORIZED
 }
 

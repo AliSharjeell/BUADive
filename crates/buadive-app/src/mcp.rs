@@ -10,9 +10,9 @@
 use anyhow::{Context, Result};
 use buadive_agent::ToolExecutor;
 use buadive_core::{AppConfig, SteeringHub};
-use buadive_cursor::{emergency_release_all_inputs, AppCatalog, DiveLensStore};
+use buadive_cursor::{AppCatalog, DiveLensStore, emergency_release_all_inputs};
 use buadive_uia::UiaEngine;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -162,7 +162,10 @@ async fn dispatch_tool_call(
                     "excluded": cfg.is_app_excluded(&w.process_name, &w.title)
                 }))
             });
-            tool_text_result(serde_json::to_string_pretty(&payload).unwrap_or_default(), false)
+            tool_text_result(
+                serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                false,
+            )
         }
         "desktop_lens" => match lens.current() {
             Some(sel) => tool_text_result(
@@ -199,7 +202,11 @@ async fn dispatch_tool_call(
             }
         }
         "desktop_act" => {
-            let Some(tool) = args.get("tool").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            let Some(tool) = args
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
                 return tool_text_result("Missing required string field 'tool'.", true);
             };
             let tool_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -241,10 +248,7 @@ async fn dispatch_tool_call(
                     );
                 }
             }
-            match executor
-                .execute(tool, &tool_args, snap.as_ref(), cfg)
-                .await
-            {
+            match executor.execute(tool, &tool_args, snap.as_ref(), cfg).await {
                 Ok(exec) => tool_text_result(
                     format!("{} ({}ms)\n{}", exec.summary, exec.duration_ms, exec.output),
                     false,
@@ -379,8 +383,7 @@ fn is_loopback_host(host: &str) -> bool {
         return ip == "::1";
     }
     let without_port = h.split(':').next().unwrap_or("");
-    matches!(without_port, "localhost" | "127.0.0.1")
-        || without_port.starts_with("127.")
+    matches!(without_port, "localhost" | "127.0.0.1") || without_port.starts_with("127.")
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -451,10 +454,15 @@ pub fn authorize_http_request(
     let provided = req
         .authorization
         .as_deref()
-        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+        .and_then(|h| {
+            h.strip_prefix("Bearer ")
+                .or_else(|| h.strip_prefix("bearer "))
+        })
         .map(str::trim)
         .unwrap_or("");
-    if expected_token.is_empty() || !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
+    if expected_token.is_empty()
+        || !constant_time_eq(provided.as_bytes(), expected_token.as_bytes())
+    {
         return Err((
             "401 Unauthorized",
             r#"{"error":"Missing or invalid Authorization: Bearer token"}"#.into(),
@@ -494,7 +502,9 @@ pub async fn run_http_server(bind_addr: &str) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("Failed to bind MCP Streamable HTTP server on {bind_addr}"))?;
-    tracing::info!("BUA Dive MCP Streamable HTTP listening on http://{bind_addr}/mcp (Bearer auth enabled)");
+    tracing::info!(
+        "BUA Dive MCP Streamable HTTP listening on http://{bind_addr}/mcp (Bearer auth enabled)"
+    );
     eprintln!("BUA Dive MCP Streamable HTTP listening on http://{bind_addr}/mcp");
     if generated {
         eprintln!("BUA Dive MCP Bearer Token (pass as Authorization: Bearer <token>): {token}");
@@ -656,21 +666,36 @@ mod tests {
             b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 2\r\n\r\n{}",
         )
         .unwrap();
-        assert_eq!(authorize_http_request(&no_tok, "secret123", false).unwrap_err().0, "401 Unauthorized");
+        assert_eq!(
+            authorize_http_request(&no_tok, "secret123", false)
+                .unwrap_err()
+                .0,
+            "401 Unauthorized"
+        );
 
         // 3. DNS-rebinding Host -> 403
         let rebind = parse_http_request_full(
             b"POST /mcp HTTP/1.1\r\nHost: evil.example:8787\r\nAuthorization: Bearer secret123\r\nContent-Length: 2\r\n\r\n{}",
         )
         .unwrap();
-        assert_eq!(authorize_http_request(&rebind, "secret123", false).unwrap_err().0, "403 Forbidden");
+        assert_eq!(
+            authorize_http_request(&rebind, "secret123", false)
+                .unwrap_err()
+                .0,
+            "403 Forbidden"
+        );
 
         // 4. Foreign Origin -> 403
         let foreign_origin = parse_http_request_full(
             b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://attacker.site\r\nAuthorization: Bearer secret123\r\nContent-Length: 2\r\n\r\n{}",
         )
         .unwrap();
-        assert_eq!(authorize_http_request(&foreign_origin, "secret123", false).unwrap_err().0, "403 Forbidden");
+        assert_eq!(
+            authorize_http_request(&foreign_origin, "secret123", false)
+                .unwrap_err()
+                .0,
+            "403 Forbidden"
+        );
 
         // 5. Valid loopback Host + Bearer token (+ optional loopback Origin) -> Ok
         let good = parse_http_request_full(

@@ -122,7 +122,10 @@ impl ProviderKind {
     pub fn is_byok(&self) -> bool {
         matches!(
             self,
-            ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok | ProviderKind::FreebuffByok
+            ProviderKind::OpenAiByok
+                | ProviderKind::AnthropicByok
+                | ProviderKind::GeminiByok
+                | ProviderKind::FreebuffByok
         )
     }
 
@@ -284,9 +287,15 @@ pub struct CustomSttApiConfig {
 fn default_custom_stt_endpoint() -> String {
     "https://api.openai.com/v1/audio/transcriptions".to_string()
 }
-fn default_custom_stt_model() -> String { "whisper-1".to_string() }
-fn default_custom_stt_key_env() -> String { "BUADIVE_STT_API_KEY".to_string() }
-fn default_custom_stt_timeout() -> u64 { 90 }
+fn default_custom_stt_model() -> String {
+    "whisper-1".to_string()
+}
+fn default_custom_stt_key_env() -> String {
+    "BUADIVE_STT_API_KEY".to_string()
+}
+fn default_custom_stt_timeout() -> u64 {
+    90
+}
 
 impl Default for CustomSttApiConfig {
     fn default() -> Self {
@@ -376,8 +385,8 @@ fn default_voice_paths() -> [String; 3] {
     let vad = pack.join("silero_vad.onnx");
     let dll = pack.join("transcribe.dll");
     let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
-    let installed =
-        pack_runtime && (cohere_pack.is_file() || moonshine_pack.is_file() || legacy_model.is_file());
+    let installed = pack_runtime
+        && (cohere_pack.is_file() || moonshine_pack.is_file() || legacy_model.is_file());
 
     // Default cleanly to the per-user voice-0.6 pack directory (never hardcoded maintainer paths!).
     // Probe Handy's installed DLL only if it actually exists on this machine.
@@ -472,7 +481,11 @@ impl SpeechModel {
     }
 
     pub fn from_path(path: &str) -> Self {
-        let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+        let name = path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(path)
+            .to_ascii_lowercase();
         if name.eq_ignore_ascii_case(Self::WhisperUrdu.file_name()) {
             Self::WhisperUrdu
         } else if name.contains("cohere") {
@@ -587,8 +600,9 @@ pub fn find_cohere_2_nano() -> Option<String> {
         }
     }
     let profile = std::env::var("USERPROFILE").ok()?;
-    let snapshots = PathBuf::from(profile)
-        .join(r".cache\huggingface\hub\models--handy-computer--cohere-transcribe-2.0-nano-gguf\snapshots");
+    let snapshots = PathBuf::from(profile).join(
+        r".cache\huggingface\hub\models--handy-computer--cohere-transcribe-2.0-nano-gguf\snapshots",
+    );
     let entries = std::fs::read_dir(snapshots).ok()?;
     for entry in entries.flatten() {
         for fname in [
@@ -618,7 +632,8 @@ pub fn find_moonshine_medium() -> Option<String> {
             }
         }
     }
-    let snapshots = huggingface_snapshots("models--handy-computer--moonshine-streaming-medium-gguf")?;
+    let snapshots =
+        huggingface_snapshots("models--handy-computer--moonshine-streaming-medium-gguf")?;
     let entries = std::fs::read_dir(snapshots).ok()?;
     for entry in entries.flatten() {
         let candidate = entry.path().join("moonshine-streaming-medium-Q8_0.gguf");
@@ -630,7 +645,14 @@ pub fn find_moonshine_medium() -> Option<String> {
 }
 
 fn huggingface_snapshots(repo: &str) -> Option<PathBuf> {
-    Some(crate::paths::home_dir()?.join(".cache").join("huggingface").join("hub").join(repo).join("snapshots"))
+    Some(
+        crate::paths::home_dir()?
+            .join(".cache")
+            .join("huggingface")
+            .join("hub")
+            .join(repo)
+            .join("snapshots"),
+    )
 }
 
 pub fn moonshine_medium_installed() -> bool {
@@ -638,10 +660,13 @@ pub fn moonshine_medium_installed() -> bool {
 }
 
 fn find_handy_q8_nemotron() -> Option<String> {
-    let snapshots = huggingface_snapshots("models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf")?;
+    let snapshots =
+        huggingface_snapshots("models--handy-computer--nemotron-3.5-asr-streaming-0.6b-gguf")?;
     let entries = std::fs::read_dir(snapshots).ok()?;
     for entry in entries.flatten() {
-        let candidate = entry.path().join("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf");
+        let candidate = entry
+            .path()
+            .join("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf");
         if candidate.is_file() {
             return Some(candidate.to_string_lossy().into_owned());
         }
@@ -913,20 +938,32 @@ impl AppConfig {
     }
 
     pub fn api(&self) -> &ByokConfig {
-        self.account(&self.provider).filter(|a| a.kind.is_byok()).map_or(&self.byok, |a| &a.api)
+        self.account(&self.provider)
+            .filter(|a| a.kind.is_byok())
+            .map_or(&self.byok, |a| &a.api)
     }
 
     pub fn api_mut(&mut self) -> &mut ByokConfig {
-        let account = self.accounts.iter_mut().find(|a| a.kind.is_byok() && a.kind == self.provider && a.selected);
+        let account = self
+            .accounts
+            .iter_mut()
+            .find(|a| a.kind.is_byok() && a.kind == self.provider && a.selected);
         account.map_or(&mut self.byok, |a| &mut a.api)
     }
 
     pub fn save_model(&mut self) {
-        if let Some(a) = self.accounts.iter_mut().find(|a| a.kind == self.provider && a.selected) {
+        if let Some(a) = self
+            .accounts
+            .iter_mut()
+            .find(|a| a.kind == self.provider && a.selected)
+        {
             a.model = self.model.clone();
             a.effort = self.reasoning_effort;
         } else {
-            self.default_models.insert(self.provider.clone(), (self.model.clone(), self.reasoning_effort));
+            self.default_models.insert(
+                self.provider.clone(),
+                (self.model.clone(), self.reasoning_effort),
+            );
         }
     }
 
@@ -935,7 +972,9 @@ impl AppConfig {
         for a in self.accounts.iter_mut().filter(|a| a.kind == kind) {
             a.selected = Some(a.id) == id;
         }
-        let (model, effort) = self.account(&kind).map(|a| (a.model.clone(), a.effort))
+        let (model, effort) = self
+            .account(&kind)
+            .map(|a| (a.model.clone(), a.effort))
             .or_else(|| self.default_models.get(&kind).cloned())
             .unwrap_or((fallback.to_string(), self.reasoning_effort));
         self.provider = kind;
@@ -945,20 +984,36 @@ impl AppConfig {
 
     pub fn add_account(&mut self, kind: ProviderKind, name: &str, model: &str) -> Result<()> {
         let name = name.trim();
-        anyhow::ensure!(!name.is_empty() && name.chars().count() <= 40, "Enter a name of up to 40 characters.");
-        anyhow::ensure!(!name.eq_ignore_ascii_case("Default") && !self.accounts.iter()
-            .any(|a| a.kind == kind && a.name.eq_ignore_ascii_case(name)), "Choose another account name.");
+        anyhow::ensure!(
+            !name.is_empty() && name.chars().count() <= 40,
+            "Enter a name of up to 40 characters."
+        );
+        anyhow::ensure!(
+            !name.eq_ignore_ascii_case("Default")
+                && !self
+                    .accounts
+                    .iter()
+                    .any(|a| a.kind == kind && a.name.eq_ignore_ascii_case(name)),
+            "Choose another account name."
+        );
         let id = uuid::Uuid::new_v4();
         self.accounts.push(ProviderAccount {
-            id, name: name.into(), kind: kind.clone(), selected: false, model: model.into(),
-            effort: self.reasoning_effort, api: ByokConfig::default(),
+            id,
+            name: name.into(),
+            kind: kind.clone(),
+            selected: false,
+            model: model.into(),
+            effort: self.reasoning_effort,
+            api: ByokConfig::default(),
         });
         self.select_account(kind, Some(id), model);
         Ok(())
     }
 
     pub fn config_path() -> PathBuf {
-        crate::paths::config_root().join("BUADive-Computer").join("config.json")
+        crate::paths::config_root()
+            .join("BUADive-Computer")
+            .join("config.json")
     }
 
     pub fn load() -> Self {
@@ -967,7 +1022,9 @@ impl AppConfig {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
                 cfg.normalize_model_variant();
                 // Retire the original 24-round default for existing installations.
-                if cfg.max_steps == 24 { cfg.max_steps = 0; }
+                if cfg.max_steps == 24 {
+                    cfg.max_steps = 0;
+                }
                 // Upgrade legacy 512ms VAD silence (which chopped natural sentences mid-clause)
                 if cfg.voice.vad_silence_ms <= 512 {
                     cfg.voice.vad_silence_ms = 780;
@@ -993,7 +1050,9 @@ impl AppConfig {
                     }
                 }
                 if cfg.provider == ProviderKind::OpenCode
-                    && cfg.model.eq_ignore_ascii_case("opencode/glm-5.3-flash-free")
+                    && cfg
+                        .model
+                        .eq_ignore_ascii_case("opencode/glm-5.3-flash-free")
                 {
                     cfg.model = "default".to_string();
                 }
@@ -1010,7 +1069,9 @@ impl AppConfig {
         let [def_dll, def_model, def_vad] = default_voice_paths();
         let is_legacy_maintainer = |p: &str| {
             let low = p.to_ascii_lowercase();
-            (low.contains(r"\localjarvis\") || low.contains("/localjarvis/") || low.contains(r"\users\alish\"))
+            (low.contains(r"\localjarvis\")
+                || low.contains("/localjarvis/")
+                || low.contains(r"\users\alish\"))
                 && !std::path::Path::new(p).is_file()
         };
         if is_legacy_maintainer(&self.voice.transcribe_dll_path) {
@@ -1033,10 +1094,14 @@ impl AppConfig {
             ProviderKind::Antigravity if low.starts_with("gpt-") || low.is_empty() => {
                 self.model = "gemini-helium".to_string();
             }
-            ProviderKind::Codex if low.starts_with("gemini-") || low.starts_with("claude-") || low.is_empty() => {
+            ProviderKind::Codex
+                if low.starts_with("gemini-") || low.starts_with("claude-") || low.is_empty() =>
+            {
                 self.model = "gpt-6.3-astra".to_string();
             }
-            ProviderKind::Claude if low.starts_with("gemini-") || low.starts_with("gpt-") || low.is_empty() => {
+            ProviderKind::Claude
+                if low.starts_with("gemini-") || low.starts_with("gpt-") || low.is_empty() =>
+            {
                 self.model = "claude-sonnet-5-6".to_string();
             }
             _ => {}
@@ -1063,7 +1128,11 @@ impl AppConfig {
         let kind = ProviderKind::GeminiByok;
         let current = (self.provider == kind).then_some(&mut self.model);
         let default = self.default_models.get_mut(&kind).map(|(model, _)| model);
-        let accounts = self.accounts.iter_mut().filter(|a| a.kind == kind).map(|a| &mut a.model);
+        let accounts = self
+            .accounts
+            .iter_mut()
+            .filter(|a| a.kind == kind)
+            .map(|a| &mut a.model);
         for model in current.into_iter().chain(default).chain(accounts) {
             match model.trim() {
                 "gemini-2.5-flash" => *model = "gemini-3.5-flash-lite".to_string(),
@@ -1131,7 +1200,12 @@ impl AppConfig {
     }
 
     pub fn model_pill_label(&self) -> String {
-        format!("{} · {}", self.account(&self.provider).map_or(self.provider.short_name(), |a| a.name.as_str()), self.model_effort_label())
+        format!(
+            "{} · {}",
+            self.account(&self.provider)
+                .map_or(self.provider.short_name(), |a| a.name.as_str()),
+            self.model_effort_label()
+        )
     }
 }
 
@@ -1168,7 +1242,8 @@ mod tests {
         let mut voice: VoiceConfig = serde_json::from_value(saved).unwrap();
         assert!(!voice.cohere_vietnamese);
         voice.cohere_vietnamese = true;
-        let loaded: VoiceConfig = serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
+        let loaded: VoiceConfig =
+            serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
         assert!(loaded.cohere_vietnamese);
     }
 
@@ -1177,15 +1252,20 @@ mod tests {
         let mut c = AppConfig::default();
         c.provider = ProviderKind::Codex;
         c.model = "gpt-6-luna".into();
-        c.add_account(ProviderKind::Codex, "Work", "gpt-6-astra").unwrap();
-        assert!(c.add_account(ProviderKind::Codex, "work", "duplicate").is_err());
+        c.add_account(ProviderKind::Codex, "Work", "gpt-6-astra")
+            .unwrap();
+        assert!(
+            c.add_account(ProviderKind::Codex, "work", "duplicate")
+                .is_err()
+        );
         let id = c.account_id(&ProviderKind::Codex);
         c.select_account(ProviderKind::Codex, None, "unused");
         assert_eq!(c.model, "gpt-6-luna");
         c.select_account(ProviderKind::Codex, id, "unused");
         assert_eq!(c.model, "gpt-6-astra");
         c.byok.openai_api_key = "default-only".into();
-        c.add_account(ProviderKind::OpenAiByok, "Gateway", "custom").unwrap();
+        c.add_account(ProviderKind::OpenAiByok, "Gateway", "custom")
+            .unwrap();
         let c: AppConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert!(c.api().openai_api_key.is_empty());
         assert_eq!(c.account_id(&ProviderKind::Codex), id);
@@ -1194,13 +1274,19 @@ mod tests {
     #[test]
     fn reasoning_effort_none_roundtrips_and_parses_aliases() {
         for alias in ["none", "off", "Off", "no-think", "nothink", "disabled", "0"] {
-            assert_eq!(ReasoningEffort::from_str_loose(alias), Some(ReasoningEffort::None));
+            assert_eq!(
+                ReasoningEffort::from_str_loose(alias),
+                Some(ReasoningEffort::None)
+            );
         }
         assert_eq!(ReasoningEffort::None.as_str(), "none");
         assert_eq!(ReasoningEffort::None.label(), "Off");
         let json = serde_json::to_string(&ReasoningEffort::None).unwrap();
         assert_eq!(json, "\"none\"");
-        assert_eq!(serde_json::from_str::<ReasoningEffort>(&json).unwrap(), ReasoningEffort::None);
+        assert_eq!(
+            serde_json::from_str::<ReasoningEffort>(&json).unwrap(),
+            ReasoningEffort::None
+        );
     }
 
     #[test]
@@ -1217,7 +1303,11 @@ mod tests {
         cfg.provider = ProviderKind::Claude;
         assert!(!cfg.codex_fast_enabled());
         let saved = serde_json::to_value(cfg).unwrap();
-        assert!(serde_json::from_value::<AppConfig>(saved).unwrap().codex_fast);
+        assert!(
+            serde_json::from_value::<AppConfig>(saved)
+                .unwrap()
+                .codex_fast
+        );
     }
 
     #[test]
@@ -1232,21 +1322,41 @@ mod tests {
     #[test]
     fn default_voice_paths_never_hardcode_maintainer_paths_and_migration_heals_them() {
         let voice = VoiceConfig::default();
-        for p in [&voice.transcribe_dll_path, &voice.stt_model_path, &voice.vad_model_path] {
+        for p in [
+            &voice.transcribe_dll_path,
+            &voice.stt_model_path,
+            &voice.vad_model_path,
+        ] {
             let low = p.to_ascii_lowercase();
-            assert!(!low.contains("localjarvis"), "hardcoded LocalJarvis path leaked: {p}");
+            assert!(
+                !low.contains("localjarvis"),
+                "hardcoded LocalJarvis path leaked: {p}"
+            );
         }
         let mut cfg = AppConfig::default();
         cfg.voice.vad_model_path = r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".into();
         cfg.voice.transcribe_dll_path = r"C:\AppsNew\LocalJarvis\.venv\transcribe.dll".into();
         cfg.repair_legacy_voice_paths();
-        assert!(!cfg.voice.vad_model_path.to_ascii_lowercase().contains("localjarvis"));
-        assert!(!cfg.voice.transcribe_dll_path.to_ascii_lowercase().contains("localjarvis"));
+        assert!(
+            !cfg.voice
+                .vad_model_path
+                .to_ascii_lowercase()
+                .contains("localjarvis")
+        );
+        assert!(
+            !cfg.voice
+                .transcribe_dll_path
+                .to_ascii_lowercase()
+                .contains("localjarvis")
+        );
     }
 
     #[test]
     fn cli_isolation_survives_reload_and_only_applies_to_codex_and_claude() {
-        let cfg = AppConfig { cli_isolation: true, ..AppConfig::default() };
+        let cfg = AppConfig {
+            cli_isolation: true,
+            ..AppConfig::default()
+        };
         let saved = serde_json::to_value(cfg).unwrap();
         assert_eq!(saved["cli_isolation"], true);
         let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
@@ -1310,11 +1420,15 @@ mod tests {
             ..Default::default()
         };
         cfg.save_model();
-        cfg.add_account(ProviderKind::GeminiByok, "Work", "gemini-2.5-pro").unwrap();
+        cfg.add_account(ProviderKind::GeminiByok, "Work", "gemini-2.5-pro")
+            .unwrap();
         cfg.replace_retired_gemini_models();
         assert_eq!(cfg.model, "gemini-3.8-flash");
         assert_eq!(cfg.accounts[0].model, "gemini-3.8-flash");
-        assert_eq!(cfg.default_models[&ProviderKind::GeminiByok].0, "gemini-3.5-flash-lite");
+        assert_eq!(
+            cfg.default_models[&ProviderKind::GeminiByok].0,
+            "gemini-3.5-flash-lite"
+        );
 
         for model in ["gemini-3.5-flash-lite", "gemini-4-carbon"] {
             cfg.model = model.into();
@@ -1355,7 +1469,10 @@ mod tests {
     #[test]
     fn speech_model_follows_the_configured_file() {
         for model in SpeechModel::ALL {
-            assert_eq!(SpeechModel::from_path(&format!(r"C:\gigaam\models\{}", model.file_name())), model);
+            assert_eq!(
+                SpeechModel::from_path(&format!(r"C:\gigaam\models\{}", model.file_name())),
+                model
+            );
         }
         assert_eq!(
             SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"),
@@ -1373,7 +1490,12 @@ mod tests {
     #[test]
     fn privacy_excluded_apps_block_password_managers_and_survive_old_configs() {
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
-        assert!(old.as_object_mut().unwrap().remove("excluded_apps").is_some());
+        assert!(
+            old.as_object_mut()
+                .unwrap()
+                .remove("excluded_apps")
+                .is_some()
+        );
         let cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(cfg.is_app_excluded("1Password.exe", "Personal Vault"));
         assert!(cfg.is_app_excluded("Bitwarden.exe", ""));

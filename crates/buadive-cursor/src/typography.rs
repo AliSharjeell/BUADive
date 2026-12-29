@@ -272,7 +272,11 @@ pub fn shape_visual(text: &str) -> Cow<'_, str> {
         if dirs[idx] != Dir::Neutral {
             continue;
         }
-        let left = dirs[..idx].iter().rev().copied().find(|&d| d != Dir::Neutral);
+        let left = dirs[..idx]
+            .iter()
+            .rev()
+            .copied()
+            .find(|&d| d != Dir::Neutral);
         let right = dirs[idx + 1..].iter().copied().find(|&d| d != Dir::Neutral);
         dirs[idx] = match (left, right) {
             (Some(l), Some(r)) if l == r => l,
@@ -303,7 +307,11 @@ pub fn shape_visual(text: &str) -> Cow<'_, str> {
             end += 1;
         }
         let s: String = if dir == Dir::Rtl {
-            shaped[start..end].iter().rev().map(|&c| mirror(c)).collect()
+            shaped[start..end]
+                .iter()
+                .rev()
+                .map(|&c| mirror(c))
+                .collect()
         } else {
             shaped[start..end].iter().collect()
         };
@@ -466,7 +474,10 @@ mod tests {
         assert_eq!(shape_visual("لا").as_ref(), "\u{FEFB}");
         // Mixed Arabic + English keeps English run intact left-to-right
         let mixed = shape_visual("افتح GitHub الآن");
-        assert!(mixed.contains("GitHub"), "expected intact LTR run in {mixed:?}");
+        assert!(
+            mixed.contains("GitHub"),
+            "expected intact LTR run in {mixed:?}"
+        );
         assert!(mixed.chars().any(is_arabic_presentation));
         // On macOS/Windows system fallback font resolves Arabic glyphs instead of .notdef
         if let Some(fb) = arabic_fallback() {
@@ -480,7 +491,10 @@ mod tests {
         for bold in [false, true] {
             let primary = inter(bold).unwrap();
             let (face, used_fb) = face_for(primary, '한');
-            assert!(used_fb, "Korean should resolve via system CJK fallback font");
+            assert!(
+                used_fb,
+                "Korean should resolve via system CJK fallback font"
+            );
             assert_ne!(face.lookup_glyph_index('한'), 0);
             let (metrics, bitmap) = face.rasterize('한', 24.0);
             assert!(metrics.width > 0 && metrics.height > 0);
@@ -504,7 +518,17 @@ mod tests {
 /// Position and size are in points.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_outlined(pixmap: &mut Pixmap, font: &Font, text: &str, px: f32, scale: f32, x: f32, baseline: f32, face: (u8, u8, u8), edge: (u8, u8, u8)) {
+pub(crate) fn draw_outlined(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    text: &str,
+    px: f32,
+    scale: f32,
+    x: f32,
+    baseline: f32,
+    face: (u8, u8, u8),
+    edge: (u8, u8, u8),
+) {
     let (x, y) = ((x * scale) as i32, (baseline * scale) as i32);
     let radius = (1.6 * scale).round() as i32;
     for dy in -radius..=radius {
@@ -521,7 +545,17 @@ pub(crate) fn draw_outlined(pixmap: &mut Pixmap, font: &Font, text: &str, px: f3
 #[test]
 fn outlined_text_has_a_light_face_and_dark_edge_but_no_box() {
     let mut pixmap = Pixmap::new(200, 60).unwrap();
-    draw_outlined(&mut pixmap, inter(true).unwrap(), "Save", 15., 2., 10., 20., (255, 255, 255), (14, 14, 16));
+    draw_outlined(
+        &mut pixmap,
+        inter(true).unwrap(),
+        "Save",
+        15.,
+        2.,
+        10.,
+        20.,
+        (255, 255, 255),
+        (14, 14, 16),
+    );
     let pixels = pixmap.pixels();
     assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() > 240));
     assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() < 30));

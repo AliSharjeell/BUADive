@@ -260,13 +260,18 @@ impl RunMetrics {
     /// Count frames in assembled provider requests, never just a local capture.
     /// This metric is not a transport or server acknowledgment.
     pub fn mark_image_requested(&mut self, hash: u64) {
-        if let Some(image) = self.image_telemetry.iter_mut().rev()
+        if let Some(image) = self
+            .image_telemetry
+            .iter_mut()
+            .rev()
             .find(|i| i.hash_fnv64 == hash && !i.provider_delivered)
         {
             image.provider_delivered = true;
             image.request_bytes = Some(image.encoded_bytes);
             self.provider_images_count += 1;
-            self.provider_image_bytes = self.provider_image_bytes.saturating_add(image.encoded_bytes);
+            self.provider_image_bytes = self
+                .provider_image_bytes
+                .saturating_add(image.encoded_bytes);
         }
     }
 
@@ -371,7 +376,12 @@ pub struct TraceEvent {
 }
 
 impl TraceEvent {
-    pub fn new(step: usize, kind: TraceEventKind, title: impl Into<String>, content: impl Into<String>) -> Self {
+    pub fn new(
+        step: usize,
+        kind: TraceEventKind,
+        title: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
             step,
@@ -495,38 +505,71 @@ impl RunTrace {
             out.push_str(&format!("- **Total Duration**: `{} ms`\n", ms));
         }
         if let Some(ok) = self.success {
-            out.push_str(&format!("- **Outcome**: {}\n", if ok { "SUCCESS" } else { "FAILED" }));
+            out.push_str(&format!(
+                "- **Outcome**: {}\n",
+                if ok { "SUCCESS" } else { "FAILED" }
+            ));
         }
         if let Some(summary) = &self.summary {
             out.push_str(&format!("- **Summary**: {}\n", summary));
         }
         if self.dropped_events > 0 {
-            out.push_str(&format!("- **Compacted Older Events**: `{}`\n", self.dropped_events));
+            out.push_str(&format!(
+                "- **Compacted Older Events**: `{}`\n",
+                self.dropped_events
+            ));
         }
         if self.metrics.has_any_timing() {
             let m = &self.metrics;
             let mut parts = Vec::new();
-            if let Some(v) = m.readiness_ms { parts.push(format!("readiness={}ms", v)); }
-            if let Some(v) = m.first_output_ms { parts.push(format!("first_output={}ms", v)); }
-            if let Some(v) = m.first_valid_command_ms { parts.push(format!("first_cmd={}ms", v)); }
-            if let Some(v) = m.first_dispatch_ms { parts.push(format!("first_dispatch={}ms", v)); }
-            if let Some(v) = m.first_effect_ms { parts.push(format!("first_effect={}ms", v)); }
-            if let Some(v) = m.execution_ms { parts.push(format!("exec={}ms", v)); }
-            if let Some(v) = m.verification_ms { parts.push(format!("verify={}ms", v)); }
-            if let Some(v) = m.cancel_ack_ms { parts.push(format!("cancel_ack={}ms", v)); }
+            if let Some(v) = m.readiness_ms {
+                parts.push(format!("readiness={}ms", v));
+            }
+            if let Some(v) = m.first_output_ms {
+                parts.push(format!("first_output={}ms", v));
+            }
+            if let Some(v) = m.first_valid_command_ms {
+                parts.push(format!("first_cmd={}ms", v));
+            }
+            if let Some(v) = m.first_dispatch_ms {
+                parts.push(format!("first_dispatch={}ms", v));
+            }
+            if let Some(v) = m.first_effect_ms {
+                parts.push(format!("first_effect={}ms", v));
+            }
+            if let Some(v) = m.execution_ms {
+                parts.push(format!("exec={}ms", v));
+            }
+            if let Some(v) = m.verification_ms {
+                parts.push(format!("verify={}ms", v));
+            }
+            if let Some(v) = m.cancel_ack_ms {
+                parts.push(format!("cancel_ack={}ms", v));
+            }
             parts.push(format!("calls={}", m.model_calls));
-            if m.local_actions > 0 { parts.push(format!("local={}", m.local_actions)); }
-            if m.streamed_actions > 0 { parts.push(format!("streamed={}", m.streamed_actions)); }
+            if m.local_actions > 0 {
+                parts.push(format!("local={}", m.local_actions));
+            }
+            if m.streamed_actions > 0 {
+                parts.push(format!("streamed={}", m.streamed_actions));
+            }
             if m.provider_images_count > 0 {
-                parts.push(format!("provider_imgs={}({}B)", m.provider_images_count, m.provider_image_bytes));
+                parts.push(format!(
+                    "provider_imgs={}({}B)",
+                    m.provider_images_count, m.provider_image_bytes
+                ));
             } else if m.screenshot_bytes > 0 {
                 parts.push(format!("screenshots={}B", m.screenshot_bytes));
             }
             if m.full_uia_count > 0 || m.targeted_uia_count > 0 {
                 parts.push(format!("uia={}/{}", m.full_uia_count, m.targeted_uia_count));
             }
-            if m.local_cv_checks > 0 { parts.push(format!("cv={}", m.local_cv_checks)); }
-            if m.started_before_speech_end { parts.push("pre_speech_end=true".into()); }
+            if m.local_cv_checks > 0 {
+                parts.push(format!("cv={}", m.local_cv_checks));
+            }
+            if m.started_before_speech_end {
+                parts.push("pre_speech_end=true".into());
+            }
             parts.push(format!("state={}", m.verification_state.label()));
             out.push_str(&format!("- **Metrics**: `{}`\n", parts.join(" | ")));
         }
@@ -742,7 +785,13 @@ impl TraceStore {
 
     /// Marks any still-open attempt spans as `Incomplete` or `Cancelled` when a run stops early,
     /// guaranteeing every started attempt terminates explicitly (D4.0).
-    pub fn close_open_attempts(&self, run_id: &str, outcome: AttemptOutcome, completed_ms: u64, note: &str) {
+    pub fn close_open_attempts(
+        &self,
+        run_id: &str,
+        outcome: AttemptOutcome,
+        completed_ms: u64,
+        note: &str,
+    ) {
         let mut guard = self.inner.write();
         if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
             for span in &mut run.metrics.attempts {
@@ -774,9 +823,15 @@ impl TraceStore {
             if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
                 let now = Utc::now();
                 run.finished_at = Some(now);
-                let start = run.events.iter().rev().find(|e| e.kind == TraceEventKind::RunStarted)
+                let start = run
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind == TraceEventKind::RunStarted)
                     .map_or(run.started_at, |e| e.timestamp);
-                run.total_ms = Some(run.total_ms.unwrap_or(0) + (now - start).num_milliseconds().max(0) as u64);
+                run.total_ms = Some(
+                    run.total_ms.unwrap_or(0) + (now - start).num_milliseconds().max(0) as u64,
+                );
                 run.success = Some(success);
                 run.summary = Some(summary.into());
                 Some(run.clone())
@@ -802,7 +857,12 @@ impl TraceStore {
     }
 
     pub fn get_run(&self, run_id: &str) -> Option<RunTrace> {
-        self.inner.read().iter().rev().find(|r| r.run_id == run_id).cloned()
+        self.inner
+            .read()
+            .iter()
+            .rev()
+            .find(|r| r.run_id == run_id)
+            .cloned()
     }
 }
 
@@ -815,8 +875,13 @@ mod tests {
         let store = TraceStore::new();
         let id = store.start_run(RunTrace::new("open", "test", "model", "low"));
         for i in 0..4 {
-            if i > 0 { assert_eq!(store.resume(&id, "next"), Some(i)); }
-            store.push_event(&id, TraceEvent::new(i, TraceEventKind::RunStarted, "Command", ""));
+            if i > 0 {
+                assert_eq!(store.resume(&id, "next"), Some(i));
+            }
+            store.push_event(
+                &id,
+                TraceEvent::new(i, TraceEventKind::RunStarted, "Command", ""),
+            );
             store.finish_run(&id, true, "done");
         }
         assert_eq!(store.runs().len(), 1);
@@ -837,7 +902,10 @@ mod tests {
         store.push_event(
             &run_id,
             TraceEvent::new(1, TraceEventKind::ToolCall, "open_url", "Opening YouTube")
-                .with_tool("open_url", serde_json::json!({"url": "https://www.youtube.com/@MrBeast/videos"}))
+                .with_tool(
+                    "open_url",
+                    serde_json::json!({"url": "https://www.youtube.com/@MrBeast/videos"}),
+                )
                 .with_duration(42),
         );
         store.finish_run(&run_id, true, "Navigated to MrBeast videos");
@@ -856,7 +924,12 @@ mod tests {
     #[test]
     fn metrics_and_percentile_stats_export_cleanly() {
         let store = TraceStore::new();
-        let run_id = store.start_run(RunTrace::new("Open YouTube", "antigravity", "gemini-helium", "low"));
+        let run_id = store.start_run(RunTrace::new(
+            "Open YouTube",
+            "antigravity",
+            "gemini-helium",
+            "low",
+        ));
         store.update_metrics(&run_id, |m| {
             m.readiness_ms = Some(12);
             m.first_dispatch_ms = Some(64);
@@ -886,7 +959,12 @@ mod tests {
     #[test]
     fn d40_spans_preserve_earliest_timestamps_count_all_images_and_read_legacy_json() {
         let store = TraceStore::new();
-        let run_id = store.start_run(RunTrace::new("Scroll list", "antigravity", "gemini-helium", "low"));
+        let run_id = store.start_run(RunTrace::new(
+            "Scroll list",
+            "antigravity",
+            "gemini-helium",
+            "low",
+        ));
         let a1 = store.start_attempt(
             &run_id,
             CorrelationIds {
@@ -919,7 +997,12 @@ mod tests {
             },
         );
         // Stop while attempt is still in flight -> closes explicitly as Incomplete/Cancelled.
-        store.close_open_attempts(&run_id, AttemptOutcome::Cancelled, 300, "stopped mid-action");
+        store.close_open_attempts(
+            &run_id,
+            AttemptOutcome::Cancelled,
+            300,
+            "stopped mid-action",
+        );
 
         let run = store.get_run(&run_id).unwrap();
         assert_eq!(run.schema_version, TRACE_SCHEMA_VERSION);
@@ -955,14 +1038,23 @@ mod tests {
 #[test]
 fn discarded_frames_do_not_count_as_requested() {
     let mut m = RunMetrics::default();
-    let frame = ImageTelemetry {source: ImageSourceKind::ExplicitScreenshot, step:1,
-        width:20,height:20, encoded_bytes:1234,request_bytes:None,hash_fnv64:17,
-        encode_ms:5,provider_delivered:false,monotonic_ms:None};
+    let frame = ImageTelemetry {
+        source: ImageSourceKind::ExplicitScreenshot,
+        step: 1,
+        width: 20,
+        height: 20,
+        encoded_bytes: 1234,
+        request_bytes: None,
+        hash_fnv64: 17,
+        encode_ms: 5,
+        provider_delivered: false,
+        monotonic_ms: None,
+    };
     m.record_image(frame.clone());
     m.record_image(frame);
     assert_eq!(m.provider_images_count, 0);
     m.mark_image_requested(17);
-    assert_eq!((m.provider_images_count,m.provider_image_bytes), (1,1234));
+    assert_eq!((m.provider_images_count, m.provider_image_bytes), (1, 1234));
     assert!(!m.image_telemetry[0].provider_delivered);
     assert!(m.image_telemetry[1].provider_delivered);
 }
@@ -983,6 +1075,9 @@ fn trace_store_caps_events_and_renders_linearly_for_1k_tool_results() {
     assert_eq!(run.events.len(), MAX_EVENTS_PER_RUN);
     assert_eq!(run.dropped_events, 1000 - MAX_EVENTS_PER_RUN);
     // Append-only chunk bytes grow linearly O(N), never O(N^2)!
-    assert!(appended_bytes < 512 * 1024, "unexpectedly huge linear trace: {appended_bytes}");
+    assert!(
+        appended_bytes < 512 * 1024,
+        "unexpectedly huge linear trace: {appended_bytes}"
+    );
     assert!(run.to_markdown().contains("Compacted Older Events"));
 }

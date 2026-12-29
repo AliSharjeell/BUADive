@@ -1,9 +1,9 @@
 use crate::AppCommand;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, Notify};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::sync::{Notify, broadcast};
 
 /// Formal priority ordering so Stop and voice corrections NEVER wait behind screenshots or compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -397,10 +397,15 @@ impl SteerEvent {
     }
 
     pub fn extends(&self, earlier: &Self) -> bool {
-        !earlier.is_final && self.utterance.is_some()
-            && self.utterance == earlier.utterance && self.session == earlier.session
+        !earlier.is_final
+            && self.utterance.is_some()
+            && self.utterance == earlier.utterance
+            && self.session == earlier.session
             && self.word_count > earlier.word_count
-            && earlier.text.split_whitespace().zip(self.text.split_whitespace())
+            && earlier
+                .text
+                .split_whitespace()
+                .zip(self.text.split_whitespace())
                 .all(|(a, b)| a.eq_ignore_ascii_case(b))
     }
 
@@ -468,7 +473,9 @@ impl SteeringHub {
         #[cfg(target_os = "linux")]
         let event = {
             let mut event = event;
-            event.queued_epoch.get_or_insert_with(|| self.cancel_epoch());
+            event
+                .queued_epoch
+                .get_or_insert_with(|| self.cancel_epoch());
             event
         };
         let _ = self.tx.send(event);
@@ -481,7 +488,9 @@ impl SteeringHub {
 
     /// Returns false when nothing is listening, as in a command-line run without the app window.
     pub fn send_app_commands(&self, commands: &[AppCommand]) -> bool {
-        commands.iter().all(|command| self.app_tx.send(*command).is_ok())
+        commands
+            .iter()
+            .all(|command| self.app_tx.send(*command).is_ok())
     }
 
     #[cfg(target_os = "linux")]
@@ -585,7 +594,10 @@ impl SteeringHub {
 #[test]
 fn app_commands_do_not_reach_the_agent_or_cancel_a_task() {
     let hub = SteeringHub::new();
-    assert!(!hub.send_app_commands(&[AppCommand::HideNotch]), "no app to carry it out");
+    assert!(
+        !hub.send_app_commands(&[AppCommand::HideNotch]),
+        "no app to carry it out"
+    );
     let mut agent = hub.subscribe();
     let mut app = hub.subscribe_app_commands();
     assert!(hub.send_app_commands(&[AppCommand::StopListening, AppCommand::HideNotch]));
@@ -607,16 +619,22 @@ fn stop_wakes_waiters_and_invalidates_older_speech() {
     assert_ne!(before, hub.cancel_epoch());
 }
 
-
 #[test]
 fn continuations_exclude_corrections_and_fresh_utterances() {
     let first = SteerEvent::voice_partial("Open YouTube and", "Open YouTube and", 3)
-        .in_session(1).in_utterance(2);
-    let more = SteerEvent::voice_final("open youtube and search", 4).in_session(1).in_utterance(2);
+        .in_session(1)
+        .in_utterance(2);
+    let more = SteerEvent::voice_final("open youtube and search", 4)
+        .in_session(1)
+        .in_utterance(2);
     assert!(more.extends(&first));
     assert!(!more.in_utterance(3).extends(&first));
-    assert!(!SteerEvent::voice_final("Open Spotify and search", 4)
-        .in_session(1).in_utterance(2).extends(&first));
+    assert!(
+        !SteerEvent::voice_final("Open Spotify and search", 4)
+            .in_session(1)
+            .in_utterance(2)
+            .extends(&first)
+    );
 }
 
 #[test]
@@ -635,7 +653,10 @@ fn provisional_revision_replaces_tail_without_erasing_stable_prefix() {
     ev.apply_provisional_revision("find Niko Omilana's most popular video", 3, true);
     assert!(ev.is_final);
     assert!(ev.provisional_tail.is_empty());
-    assert_eq!(ev.text, "Open YouTube. find Niko Omilana's most popular video");
+    assert_eq!(
+        ev.text,
+        "Open YouTube. find Niko Omilana's most popular video"
+    );
     assert!(ControlPriority::EmergencyStop < ControlPriority::CorrectionOrHold);
     assert!(ControlPriority::DesktopExecution < ControlPriority::VisualCapture);
 }
@@ -670,8 +691,14 @@ fn stop_invalidates_queued_commands_even_after_reset() {
     hub.send(SteerEvent::voice_final("open files", 2));
     hub.request_cancel();
     hub.reset_for_run();
-    assert_ne!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
+    assert_ne!(
+        rx.try_recv().unwrap().queued_epoch,
+        Some(hub.cancel_epoch())
+    );
     assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::Stop);
     hub.send(SteerEvent::text_final("new command", 2));
-    assert_eq!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
+    assert_eq!(
+        rx.try_recv().unwrap().queued_epoch,
+        Some(hub.cancel_epoch())
+    );
 }

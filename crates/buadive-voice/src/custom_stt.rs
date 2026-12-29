@@ -1,9 +1,9 @@
 //! OpenAI-compatible remote speech-to-text client.
 //!
 //! API keys are resolved from the environment at request time and are never serialized.
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use buadive_core::CustomSttApiConfig;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use std::str::FromStr;
@@ -59,10 +59,7 @@ fn build_headers(config: &CustomSttApiConfig) -> Result<HeaderMap> {
 }
 
 /// Sends one utterance to an OpenAI-compatible transcription endpoint.
-pub async fn transcribe_pcm16k(
-    config: &CustomSttApiConfig,
-    samples: &[f32],
-) -> Result<String> {
+pub async fn transcribe_pcm16k(config: &CustomSttApiConfig, samples: &[f32]) -> Result<String> {
     if samples.is_empty() {
         bail!("cannot transcribe an empty audio buffer");
     }
@@ -78,7 +75,12 @@ pub async fn transcribe_pcm16k(
     // Use reqwest's multipart encoder so model/language values cannot inject
     // MIME boundaries or additional form fields through CR/LF characters.
     let mut form = Form::new().text("model", config.model.clone());
-    if let Some(language) = config.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(language) = config
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         form = form.text("language", language.to_string());
     }
     let audio = Part::bytes(wav)
@@ -88,7 +90,9 @@ pub async fn transcribe_pcm16k(
     let form = form.part("file", audio);
 
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(config.timeout_secs.clamp(1, 600)))
+        .timeout(std::time::Duration::from_secs(
+            config.timeout_secs.clamp(1, 600),
+        ))
         .build()
         .context("failed to create STT HTTP client")?;
     let response = client
@@ -100,7 +104,10 @@ pub async fn transcribe_pcm16k(
         .context("STT API request failed; check the endpoint and network connection")?;
 
     let status = response.status();
-    let body = response.text().await.context("failed to read STT API response")?;
+    let body = response
+        .text()
+        .await
+        .context("failed to read STT API response")?;
     if !status.is_success() {
         let detail: String = body.chars().take(1200).collect();
         return Err(anyhow!("STT API returned HTTP {}: {}", status, detail));
@@ -133,7 +140,6 @@ mod tests {
         assert_eq!(i16::from_le_bytes([wav[46], wav[47]]), i16::MIN);
     }
 }
-
 
 /// Checks endpoint reachability and authentication by submitting a short silent WAV.
 /// Some providers return an empty transcript for silence; that is still a successful check.
