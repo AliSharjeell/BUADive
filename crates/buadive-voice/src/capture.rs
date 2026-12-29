@@ -1164,7 +1164,7 @@ fn run_custom_continuous_listening(
     let (job_tx, job_rx) = mpsc::sync_channel::<SttJob>(2);
     let (result_tx, result_rx) = mpsc::channel::<SttResult>();
     let api_config = api.clone();
-    std::thread::Builder::new()
+    let _worker = std::thread::Builder::new()
         .name("buadive-remote-stt".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
