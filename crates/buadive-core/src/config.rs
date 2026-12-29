@@ -256,8 +256,59 @@ impl NotchMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SttBackend {
+    #[default]
+    Local,
+    CustomApi,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomSttApiConfig {
+    #[serde(default = "default_custom_stt_endpoint")]
+    pub endpoint: String,
+    #[serde(default = "default_custom_stt_model")]
+    pub model: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    /// API key is read from this environment variable; secrets are never persisted in config.
+    #[serde(default = "default_custom_stt_key_env")]
+    pub api_key_env: String,
+    #[serde(default = "default_custom_stt_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+fn default_custom_stt_endpoint() -> String {
+    "https://api.openai.com/v1/audio/transcriptions".to_string()
+}
+fn default_custom_stt_model() -> String { "whisper-1".to_string() }
+fn default_custom_stt_key_env() -> String { "BUADIVE_STT_API_KEY".to_string() }
+fn default_custom_stt_timeout() -> u64 { 90 }
+
+impl Default for CustomSttApiConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: default_custom_stt_endpoint(),
+            model: default_custom_stt_model(),
+            language: None,
+            api_key_env: default_custom_stt_key_env(),
+            timeout_secs: default_custom_stt_timeout(),
+            headers: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
+    /// Speech recognition backend; defaults to local for existing installations.
+    #[serde(default)]
+    pub stt_backend: SttBackend,
+    /// OpenAI-compatible custom transcription API settings.
+    #[serde(default)]
+    pub custom_stt_api: CustomSttApiConfig,
     pub enabled: bool,
     /// Auto-start always-on mic on app launch (pressing Alt+Shift+Space always toggles always-on mic ON/OFF)
     #[serde(default = "default_false")]
@@ -354,6 +405,8 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         let [transcribe_dll_path, stt_model_path, vad_model_path] = default_voice_paths();
         Self {
+            stt_backend: SttBackend::Local,
+            custom_stt_api: CustomSttApiConfig::default(),
             enabled: true,
             always_listening: false,
             input_device: None,
