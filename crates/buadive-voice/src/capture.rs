@@ -1199,7 +1199,7 @@ fn run_custom_continuous_listening(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 missed += 1;
                 if cfg!(target_os = "macos") && missed >= 100 {
-                    bail!("the microphone stopped sending sound");
+                    return Err(anyhow!("the microphone stopped sending sound"));
                 }
                 continue;
             }
