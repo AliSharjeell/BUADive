@@ -169,7 +169,7 @@ Speech is transcribed on your computer. **Cohere Transcribe 2 Nano** (14 languag
 | Vietnamese | Cohere 2 with **Vietnamese speech** on | |
 | Russian | GigaAM v4 | “Стоп”, “Открой калькулятор” |
 | Indonesian | Qwen3-ASR | “Berhenti”, “Batalkan” |
-| Romanian | Parakeet Ultra | “Oprește”, “Deschide calculatorul” |
+| Romanian | GigaAM Multilingual v2 with **Romanian speech** on, or Parakeet Ultra | “Oprește”, “Deschide calculatorul” |
 | Turkish | Whisper Medium, TinyASR | “dur”, “hesap makinesini aç” |
 | Hebrew | ivrit.ai Whisper Turbo (845 MiB, Hebrew only, best with a GPU) | “עצור”, “תפתח את המחשבון” |
 | Bengali | Whisper Medium, Indic-Transcribe-Flex, TinyASR | “থামো”, “নতুন ট্যাব” |
@@ -315,7 +315,7 @@ For a stable release, update the workspace version and lockfile, push to main, t
 
 - Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat. The [Indic Open Model License](https://huggingface.co/paribompally/indic-transcribe-flex-gguf/blob/main/Bodhan_AI_Open_Model_License.md) applies to [those weights](https://huggingface.co/paribompally/indic-transcribe-flex-gguf).
 - [Parakeet Ultra](https://huggingface.co/handy-computer/parakeet-ultra-gguf) by Moondream (CC-BY-4.0).
-- [GigaAM v4](https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf) (MIT) and [Qwen3-ASR](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) (Apache-2.0).
+- [GigaAM v4](https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf) (MIT), [GigaAM Multilingual v2](https://huggingface.co/handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf) (MIT) and [Qwen3-ASR](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) (Apache-2.0).
 - [Bengali Whisper Medium](https://huggingface.co/omnixima/bengaliai-whisper-medium-gguf), the Bengali.AI fine-tune (Apache-2.0).
 - [Whisper Small Sindhi](https://huggingface.co/sahillatif0/whisper-small-sindhi-gguf), contributed by Sahillatif0.
 - TinyASR, by Telegram.

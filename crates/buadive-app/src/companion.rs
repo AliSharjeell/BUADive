@@ -1066,11 +1066,11 @@ impl CompanionState {
         let model = self.speech_model;
         let dll_path = std::path::Path::new(&self.cfg_snapshot.voice.transcribe_dll_path);
         let vad_path = std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path);
-        let dll_supports_cohere2 = self.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
+        let current_runtime = self.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
             || self.voice_ui.backend_label.contains("0.6.");
         let runtime_ready = dll_path.is_file()
             && vad_path.is_file()
-            && (model != SpeechModel::Cohere2Nano || dll_supports_cohere2);
+            && (current_runtime || !matches!(model, SpeechModel::Cohere2Nano | SpeechModel::GigaAmMultilingual));
         self.installing = Some(0);
         self.setup_error = None;
         deps.runtime.spawn(async move {
