@@ -570,7 +570,7 @@ pub fn mouse_multi_drag_drop_tracked(
     pause(40);
     for &(px, py) in &points[1..] {
         check_target(src_hwnd, px, py)?;
-        let held = Held::press(MouseButton::Left, px, py, vec!["ctrl".to_string()])?;
+        let held = Held::press(MouseButton::Left, px, py, parse_keys("ctrl")?)?;
         pause(20);
         drop(held);
         pause(35);
