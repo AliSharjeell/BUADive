@@ -2,6 +2,7 @@
 pub mod audience;
 pub mod capture;
 pub mod corrector;
+pub mod custom_stt;
 #[cfg(target_os = "macos")]
 mod echo;
 pub mod ffi;
