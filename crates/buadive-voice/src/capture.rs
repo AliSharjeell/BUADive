@@ -41,13 +41,13 @@ pub struct VoiceUiState {
 /// whenever a listening session exits (including early returns for reload/device changes).
 struct RemoteSttWorker<T> {
     sender: Option<mpsc::SyncSender<T>>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: tokio::sync::watch::Sender<bool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl<T> Drop for RemoteSttWorker<T> {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = self.shutdown.send(true);
         self.sender.take();
         if let Some(handle) = self.handle.take() {
             if handle.join().is_err() {
@@ -1191,26 +1191,27 @@ fn run_custom_continuous_listening(
         .enable_all()
         .build()
         .context("failed to initialize remote STT runtime")?;
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let worker_shutdown = Arc::clone(&shutdown);
+    let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let worker = std::thread::Builder::new()
         .name("buadive-remote-stt".into())
         .spawn(move || {
             while let Ok((session, utterance, sample_offset, samples)) = job_rx.recv() {
-                // Do not start queued requests after mute, reload, or device switch.
-                if worker_shutdown.load(Ordering::SeqCst) {
+                // Cancel an in-flight HTTP future immediately when the capture session exits.
+                let result = runtime.block_on(async {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => None,
+                        response = crate::custom_stt::transcribe_pcm16k(&api_config, &samples) => {
+                            Some(response.map_err(|error| format!("{error:#}")))
+                        }
+                    }
+                });
+                let Some(result) = result else {
                     break;
-                }
-                let result = runtime
-                    .block_on(crate::custom_stt::transcribe_pcm16k(&api_config, &samples))
-                    .map_err(|error| format!("{error:#}"));
+                };
                 if result_tx
                     .send((session, utterance, sample_offset, samples, result))
                     .is_err()
                 {
-                    break;
-                }
-                if worker_shutdown.load(Ordering::SeqCst) {
                     break;
                 }
             }
