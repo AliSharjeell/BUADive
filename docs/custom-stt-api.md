@@ -1,0 +1,51 @@
+# Custom STT API
+
+BUADive can use an OpenAI-compatible audio transcription endpoint instead of loading a local speech model.
+
+## Configure
+
+1. Open **Settings → Voice → Speech recognition**.
+2. Select **Custom API**.
+3. Set the complete transcription URL, for example:
+   - OpenAI: `https://api.openai.com/v1/audio/transcriptions`
+   - A compatible local or hosted provider: its full `/v1/audio/transcriptions` URL.
+4. Set the model ID accepted by that provider.
+5. Set the name of the environment variable that contains the API key. The default is `BUADIVE_STT_API_KEY`.
+
+The API key is deliberately not saved in BUADive's configuration file.
+
+### Windows PowerShell
+
+For the current PowerShell session:
+
+```powershell
+$env:BUADIVE_STT_API_KEY = "YOUR_API_KEY"
+```
+
+To persist it for your Windows user (new terminals and BUADive launches will see it):
+
+```powershell
+[Environment]::SetEnvironmentVariable("BUADIVE_STT_API_KEY", "YOUR_API_KEY", "User")
+```
+
+Restart BUADive after changing a persistent environment variable.
+
+## Request format
+
+The client sends a multipart/form-data POST with:
+- `model`: configured model ID
+- `file`: mono 16 kHz, 16-bit PCM WAV audio
+- `language`: optional configured language
+
+The request uses a Bearer token when the configured environment variable is present. Additional HTTP headers can be supplied in the serialized `custom_stt_api.headers` map.
+
+The endpoint must return a JSON object containing a string `text` field, matching the OpenAI transcription response shape.
+
+## Runtime behavior and limitations
+
+- Voice Activity Detection remains local.
+- Audio is sent to the configured remote provider after a pause is detected; it is not streamed continuously.
+- Consequently, local live partial transcription and mid-utterance steering are unavailable while Custom API is selected. Commands are handled after the utterance transcription returns.
+- The configured timeout is clamped to 1–600 seconds.
+- Remote transcription requires network access and may incur provider charges. Audio is transmitted to the endpoint you configure.
+- Local STT remains the default and is unchanged for existing installations.
