@@ -265,7 +265,7 @@ fn run_with_config(
         cfg.speaker_threshold,
         profile,
     );
-    let custom_backend = cfg.stt_backend == SttBackend::CustomApi;
+    let custom_backend = cfg.enabled && cfg.stt_backend == SttBackend::CustomApi;
     let mut engine: Option<TranscribeEngine> = None;
     let mut active_backend_label = String::new();
     let mut unloaded_for_idle = false;
@@ -1277,6 +1277,7 @@ fn run_custom_continuous_listening(
                             hub.send_app_commands(&commands);
                         } else if let Some(finalized) = {
                             let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
+                            let _ = steerer.on_partial_adaptive(&chosen, false);
                             steerer.finalize_utterance(&chosen)
                         } {
                             let event = final_event(finalized)
