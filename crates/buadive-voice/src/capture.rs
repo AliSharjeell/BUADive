@@ -1255,7 +1255,7 @@ fn run_custom_continuous_listening(
                     let speaker = speaker_verifier.verify(&utterance_pcm, is_stop);
                     let echo = speech_guard.is_likely_self_echo(&raw, is_stop);
                     let corrected = if cfg.contextual_correction {
-                        corrector.correct_with(&raw, &[])
+                        corrector.correct_with(&raw, false)
                     } else {
                         crate::corrector::CorrectionOutcome {
                             raw_transcript: raw.clone(),
