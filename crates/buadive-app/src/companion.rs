@@ -422,6 +422,7 @@ impl CompanionState {
             custom_stt_endpoint_edit: TextEdit::new(&cfg.voice.custom_stt_api.endpoint),
             custom_stt_model_edit: TextEdit::new(&cfg.voice.custom_stt_api.model),
             custom_stt_key_env_edit: TextEdit::new(&cfg.voice.custom_stt_api.api_key_env),
+            custom_stt_test_status: None,
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
