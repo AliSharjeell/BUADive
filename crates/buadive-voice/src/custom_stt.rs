@@ -3,7 +3,8 @@
 //! API keys are resolved from the environment at request time and are never serialized.
 use anyhow::{anyhow, bail, Context, Result};
 use buadive_core::CustomSttApiConfig;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
+use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use std::str::FromStr;
 
@@ -74,22 +75,17 @@ pub async fn transcribe_pcm16k(
     }
 
     let wav = pcm16k_to_wav(samples);
-    let boundary = format!(
-        "----buadive-stt-{}",
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_nanos()
-    );
-    let mut body = Vec::with_capacity(wav.len() + 512);
-    let mut add_field = |name: &str, value: &str| {
-        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
-    };
-    add_field("model", &config.model);
+    // Use reqwest's multipart encoder so model/language values cannot inject
+    // MIME boundaries or additional form fields through CR/LF characters.
+    let mut form = Form::new().text("model", config.model.clone());
     if let Some(language) = config.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        add_field("language", language);
+        form = form.text("language", language.to_string());
     }
-    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"utterance.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
-    body.extend_from_slice(&wav);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let audio = Part::bytes(wav)
+        .file_name("utterance.wav")
+        .mime_str("audio/wav")
+        .context("failed to set audio MIME type")?;
+    let form = form.part("file", audio);
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(config.timeout_secs.clamp(1, 600)))
@@ -98,8 +94,7 @@ pub async fn transcribe_pcm16k(
     let response = client
         .post(endpoint)
         .headers(build_headers(config)?)
-        .header(CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
-        .body(body)
+        .multipart(form)
         .send()
         .await
         .context("STT API request failed; check the endpoint and network connection")?;
