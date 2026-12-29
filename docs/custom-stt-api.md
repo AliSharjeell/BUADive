@@ -46,7 +46,9 @@ The endpoint must return a JSON object containing a string `text` field, matchin
 - Voice Activity Detection remains local.
 - Audio is sent to the configured remote provider after a pause is detected; it is not streamed continuously.
 - Consequently, local live partial transcription and mid-utterance steering are unavailable while Custom API is selected. Commands are handled after the utterance transcription returns.
-- The configured timeout is clamped to 1–600 seconds.
+- The configured timeout is clamped to 1–600 seconds. Stopping, reloading, or switching the microphone cancels an in-flight HTTP request and joins the worker before the next capture session starts.
+- Multipart requests are encoded by the HTTP client rather than assembled manually, so configured model/language text cannot inject additional MIME form fields.
+- Linux final-transcript audience filtering is preserved for the custom backend as well as local STT.
 - Remote transcription requires network access and may incur provider charges. Audio is transmitted to the endpoint you configure.
 - Local STT remains the default and is unchanged for existing installations.
 
