@@ -699,7 +699,6 @@ fn run_continuous_listening(
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
     let mut ring = AudioRingBuffer::new(48);
     let mut utterance_pcm: Vec<f32> = Vec::with_capacity(16_000);
-    let session_clock = Instant::now();
     let session = crate::steerer::next_session();
     let mut utterance = session;
     let mut utterance_onset_ms: Option<u64> = None;
