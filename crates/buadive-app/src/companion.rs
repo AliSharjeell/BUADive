@@ -190,6 +190,7 @@ pub struct CompanionState {
     custom_stt_endpoint_edit: TextEdit,
     custom_stt_model_edit: TextEdit,
     custom_stt_key_env_edit: TextEdit,
+    custom_stt_test_status: Option<(bool, String)>,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
 
@@ -272,6 +273,7 @@ impl CompanionState {
             custom_stt_endpoint_edit: TextEdit::new(&cfg.voice.custom_stt_api.endpoint),
             custom_stt_model_edit: TextEdit::new(&cfg.voice.custom_stt_api.model),
             custom_stt_key_env_edit: TextEdit::new(&cfg.voice.custom_stt_api.api_key_env),
+            custom_stt_test_status: None,
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
@@ -776,6 +778,24 @@ impl CompanionState {
             self.cfg_snapshot.voice.stt_model_path = path;
             self.activate_speech_model("active");
         }
+    }
+
+    fn test_custom_stt_connection(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else {
+            self.custom_stt_test_status = Some((false, "Connection test is unavailable in preview mode.".into()));
+            return;
+        };
+        let config = self.cfg_snapshot.voice.custom_stt_api.clone();
+        self.custom_stt_test_status = Some((false, "Testing endpoint and API key…".into()));
+        deps.runtime.spawn(async move {
+            let result = buadive_voice::custom_stt::test_connection(&config).await;
+            handle.update(move |state, _| {
+                state.custom_stt_test_status = Some(match result {
+                    Ok(()) => (true, "Connection successful".into()),
+                    Err(error) => (false, format!("Connection failed: {error:#}")),
+                });
+            });
+        });
     }
 
     fn commit_custom_stt_settings(&mut self) {
@@ -2978,6 +2998,17 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
                         .label("API key environment variable")
                         .build(k))
                     .child(field_label("Set the API key as an environment variable. The key is not stored in BUADive settings. Remote recognition sends audio to the configured provider and transcribes after each pause; live partial steering is unavailable in this mode."))
+                    .child(row().w_full().items_center().gap(10.)
+                        .child(Button::new("Test connection")
+                            .variant(ButtonVariant::GhostMuted)
+                            .on_press(|s: &mut CompanionState| s.test_custom_stt_connection())
+                            .build(k))
+                        .children(s.custom_stt_test_status.as_ref().map(|(ok, message)| {
+                            text(message.clone())
+                                .font(inter_style(12., 450.).lh(16.))
+                                .color(if *ok { success_color() } else { warning_color() })
+                                .wrap()
+                        })))
             }))
             .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
             .children((s.cfg_snapshot.voice.stt_backend == SttBackend::Local).then(|| speech_options(s, k, "seg-speech-model", stack)))
