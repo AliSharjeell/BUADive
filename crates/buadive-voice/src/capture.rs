@@ -7,7 +7,7 @@ use crate::speaker::{SpeakerProfile, SpeakerVerifier};
 use crate::speech_out::SpeechFeedbackGuard;
 use crate::steerer::{classify_speech_signal, IncrementalWordSteerer, SteerDecision};
 use anyhow::{anyhow, Result};
-use buadive_core::{SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
+use buadive_core::{CustomSttApiConfig, SteerEvent, SteerSignal, SteeringHub, SttBackend, VoiceConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::RwLock;
 use std::path::Path;
@@ -1098,6 +1098,173 @@ fn run_continuous_listening(
         }
     }
 
+    Ok(exit_reason)
+}
+
+/// Batch-transcription capture path for a configured remote STT endpoint.
+/// Unlike local streaming recognition, remote multipart APIs produce a final transcript
+/// after the utterance ends; audio capture and VAD remain local.
+#[allow(clippy::too_many_arguments)]
+fn run_custom_continuous_listening(
+    api: &CustomSttApiConfig,
+    vad: &mut VadEngine,
+    hub: &SteeringHub,
+    ui: &Arc<RwLock<VoiceUiState>>,
+    listening_flag: &Arc<AtomicBool>,
+    confirm_intercept: &Arc<AtomicBool>,
+    confirm_transcript: &Arc<RwLock<String>>,
+    cmd_rx: &mpsc::Receiver<VoiceCmd>,
+    selected_device: &mut Option<String>,
+    cfg: &VoiceConfig,
+    corrector: &ContextSpeechCorrector,
+    speaker_verifier: &SpeakerVerifier,
+    speech_guard: &SpeechFeedbackGuard,
+) -> Result<ListenExit> {
+    let device = select_input_device(selected_device.as_deref())?;
+    let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
+    let (_stream, pcm_rx) = start_plain_mic(&device, &dev_name)?;
+    ui.write().mic_name = dev_name;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize remote STT runtime")?;
+    let mut acc: Vec<f32> = Vec::with_capacity(4096);
+    let mut utterance_pcm: Vec<f32> = Vec::with_capacity(32_000);
+    let mut active = false;
+    let mut speech_frames = 0usize;
+    let mut quiet_frames = 0usize;
+    let mut missed = 0usize;
+    let silence_limit = vad.silence_limit_frames();
+    let mut exit_reason = ListenExit::Muted;
+    let session = crate::steerer::next_session();
+    let mut utterance = session;
+    let mut session_samples_16k = 0u64;
+    let session_clock = Instant::now();
+
+    while listening_flag.load(Ordering::SeqCst) {
+        while let Ok(command) = cmd_rx.try_recv() {
+            match command {
+                VoiceCmd::Reload(next) => return Ok(ListenExit::Reload(next)),
+                VoiceCmd::Shutdown => {
+                    exit_reason = ListenExit::Shutdown;
+                    listening_flag.store(false, Ordering::SeqCst);
+                }
+                VoiceCmd::StopListening => {
+                    exit_reason = ListenExit::Muted;
+                    listening_flag.store(false, Ordering::SeqCst);
+                }
+                VoiceCmd::SetDevice(next) => {
+                    *selected_device = next;
+                    return Ok(ListenExit::SwitchDevice);
+                }
+                VoiceCmd::StartListening => {}
+            }
+        }
+        if !listening_flag.load(Ordering::SeqCst) { break; }
+
+        let chunk = match pcm_rx.recv_timeout(Duration::from_millis(35)) {
+            Ok(chunk) => { missed = 0; chunk }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                missed += 1;
+                if cfg!(target_os = "macos") && missed >= 100 {
+                    bail!("the microphone stopped sending sound");
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        acc.extend_from_slice(&chunk);
+        while acc.len() >= 512 {
+            let frame: Vec<f32> = acc.drain(..512).collect();
+            session_samples_16k = session_samples_16k.saturating_add(512);
+            let (voiced, rms, _prob, ended) = vad.process(&frame);
+            {
+                let mut state = ui.write();
+                state.rms_level = rms;
+                state.waveform.rotate_left(1);
+                state.waveform[15] = (rms * 32.0).clamp(0.06, 1.0);
+            }
+            if !active && voiced {
+                speech_guard.cancel_on_barge_in();
+                active = true;
+                utterance = crate::steerer::next_session();
+                utterance_pcm.clear();
+                speech_frames = 0;
+                quiet_frames = 0;
+                vad.reset_utterance();
+            }
+            if !active { continue; }
+            speech_frames += 1;
+            if voiced { quiet_frames = 0; } else { quiet_frames += 1; }
+            if utterance_pcm.len() < 480_000 {
+                utterance_pcm.extend_from_slice(&frame);
+            }
+            let done = ended || quiet_frames >= silence_limit || speech_frames >= 900;
+            if !done { continue; }
+
+            let transcript_result = runtime.block_on(crate::custom_stt::transcribe_pcm16k(api, &utterance_pcm));
+            let raw = match transcript_result {
+                Ok(text) => text,
+                Err(error) => {
+                    tracing::warn!("Remote STT request failed: {error:#}");
+                    ui.write().last_error = Some(format!("Remote STT: {error:#}"));
+                    String::new()
+                }
+            };
+            let raw = raw.trim().to_string();
+            if !raw.is_empty() && !is_filler_noise(&raw) {
+                if confirm_intercept.load(Ordering::Relaxed) {
+                    *confirm_transcript.write() = raw.clone();
+                    let mut state = ui.write();
+                    state.last_heard = raw.clone();
+                    state.partial_transcript.clear();
+                } else {
+                    let is_stop = is_cancel_command(&raw);
+                    let speaker = speaker_verifier.verify(&utterance_pcm, is_stop);
+                    let echo = speech_guard.is_likely_self_echo(&raw, is_stop);
+                    let corrected = if cfg.contextual_correction {
+                        corrector.correct_with(&raw, &[])
+                    } else {
+                        crate::corrector::CorrectionOutcome {
+                            raw_transcript: raw.clone(),
+                            corrected: raw.clone(),
+                            applied_replacements: Vec::new(),
+                        }
+                    };
+                    let chosen = corrected.corrected;
+                    {
+                        let mut state = ui.write();
+                        state.last_heard = chosen.clone();
+                        state.partial_transcript.clear();
+                        state.last_error = None;
+                    }
+                    if is_stop {
+                        hub.request_cancel();
+                    } else if !echo && speaker.should_accept_for_capture() {
+                        if let Some(commands) = buadive_core::app_command::parse(&raw) {
+                            hub.send_app_commands(&commands);
+                        } else if let Some(finalized) = {
+                            let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
+                            steerer.finalize_utterance(&chosen)
+                        } {
+                            let event = final_event(finalized)
+                                .in_session(session)
+                                .in_utterance(utterance)
+                                .with_intent_generation(hub.intent_generation())
+                                .with_audio_sample_offset(session_samples_16k)
+                                .with_raw_transcript(corrected.raw_transcript);
+                            hub.send(event);
+                        }
+                    }
+                }
+            }
+            active = false;
+            utterance_pcm.clear();
+            speech_frames = 0;
+            quiet_frames = 0;
+            vad.reset_utterance();
+        }
+    }
     Ok(exit_reason)
 }
 
