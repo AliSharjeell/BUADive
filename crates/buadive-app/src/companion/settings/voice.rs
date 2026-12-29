@@ -79,7 +79,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
             .child(super::super::welcome::speech_options(s, k, "seg-speech-model", stack))
             .child(legacy_speech)
-            .children((s.speech_model == SpeechModel::ParakeetUltra).then(|| {
+            .children(matches!(s.speech_model, SpeechModel::GigaAmMultilingual | SpeechModel::ParakeetUltra).then(|| {
                 toggle_row(
                     "Romanian speech (Română)",
                     "Write what you say with Romanian letters. Turn off for languages other than Romanian and English.",

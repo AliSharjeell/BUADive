@@ -8,6 +8,7 @@ pub(super) fn speech_help(model: SpeechModel) -> &'static str {
     match model {
         SpeechModel::Cohere2Nano => "Recommended main model · 14 languages, runs locally",
         SpeechModel::GigaAm => "Russian + English, runs locally",
+        SpeechModel::GigaAmMultilingual => "Romanian + 20 languages, runs locally",
         SpeechModel::Qwen3Asr => "Indonesian + English, runs locally",
         SpeechModel::WhisperUrdu => "Urdu (Pakistan), runs locally",
         SpeechModel::ParakeetUltra => "Romanian + 24 European languages, runs locally",
