@@ -3,7 +3,7 @@
 //! API keys are resolved from the environment at request time and are never serialized.
 use anyhow::{anyhow, bail, Context, Result};
 use buadive_core::CustomSttApiConfig;
-use reqwest::{header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION}, multipart};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::Deserialize;
 use std::str::FromStr;
 
@@ -74,12 +74,22 @@ pub async fn transcribe_pcm16k(
     }
 
     let wav = pcm16k_to_wav(samples);
-    let mut form = multipart::Form::new()
-        .text("model", config.model.clone())
-        .part("file", multipart::Part::bytes(wav).file_name("utterance.wav").mime_str("audio/wav")?);
+    let boundary = format!(
+        "----buadive-stt-{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos()
+    );
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    let mut add_field = |name: &str, value: &str| {
+        body.extend_from_slice(format!("--{boundary}\\r\\nContent-Disposition: form-data; name=\\\"{name}\\\"\\r\\n\\r\\n{value}\\r\\n").as_bytes());
+    };
+    add_field("model", &config.model);
     if let Some(language) = config.language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        form = form.text("language", language.to_string());
+        add_field("language", language);
     }
+    body.extend_from_slice(format!("--{boundary}\\r\\nContent-Disposition: form-data; name=\\\"file\\\"; filename=\\\"utterance.wav\\\"\\r\\nContent-Type: audio/wav\\r\\n\\r\\n").as_bytes());
+    body.extend_from_slice(&wav);
+    body.extend_from_slice(format!("\\r\\n--{boundary}--\\r\\n").as_bytes());
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(config.timeout_secs.clamp(1, 600)))
@@ -88,7 +98,8 @@ pub async fn transcribe_pcm16k(
     let response = client
         .post(endpoint)
         .headers(build_headers(config)?)
-        .multipart(form)
+        .header(CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+        .body(body)
         .send()
         .await
         .context("STT API request failed; check the endpoint and network connection")?;
