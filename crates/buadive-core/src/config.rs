@@ -672,7 +672,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub notch_mode: NotchMode,
     /// Show a rounded panel with a gap below the top of the usable display.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub floating_notch: bool,
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
@@ -741,7 +741,7 @@ impl Default for AppConfig {
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
-            floating_notch: false,
+            floating_notch: true,
             hide_notch: false,
             answers_on_screen: false,
             close_to_tray: true,
@@ -1129,7 +1129,7 @@ mod tests {
     #[test]
     fn notch_and_tray_preferences_are_independent_and_survive_a_reload() {
         // Configs written before these settings existed must still load cleanly:
-        // close_to_tray defaults to true so closing keeps the Dynamic Notch & tray alive,
+        // close_to_tray and floating_notch default to true (Skydive-style floating pill),
         // while hide_notch and launch_at_startup default to false.
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         let fields = old.as_object_mut().unwrap();
@@ -1139,18 +1139,18 @@ mod tests {
         assert!(fields.remove("close_to_tray").is_some());
         assert!(fields.remove("launch_at_startup").is_some());
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
-        assert!(!cfg.floating_notch);
+        assert!(cfg.floating_notch);
         assert!(!cfg.hide_notch);
         assert!(!cfg.answers_on_screen);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);
 
-        cfg.floating_notch = true;
+        cfg.floating_notch = false;
         cfg.hide_notch = true;
         cfg.close_to_tray = false;
         let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert!(cfg.floating_notch);
+        assert!(!cfg.floating_notch);
         assert!(cfg.hide_notch);
         assert!(!cfg.close_to_tray, "the two settings are independent");
     }

@@ -103,20 +103,20 @@ static ICON_WIN_CLOSE: Icon = Icon {
 };
 
 // Companion palette. The overlay owns its own colours and text metrics.
-fn bg_void() -> Color { Color::srgb(0x000000) }
-fn bg_sidebar() -> Color { Color::srgb(0x050506) }
-fn bg_surface() -> Color { Color::srgb(0x09090B) }
-fn bg_elevated() -> Color { Color::srgb(0x111113) }
-fn bg_hover() -> Color { Color::srgb(0x1C1C1F) }
-fn bg_code() -> Color { Color::srgb(0x040405) }
-fn border_subtle() -> Color { Color::srgb(0x1D1D20) }
-fn border_strong() -> Color { Color::srgb(0x303034) }
-fn text_primary() -> Color { Color::srgb(0xF4F4F5) }
-fn text_muted() -> Color { Color::srgb(0xB8B8C0) }
-fn text_dim() -> Color { Color::srgb(0x94949D) }
-fn accent() -> Color { Color::srgb(0xE4E4E7) }
-fn success_color() -> Color { Color::srgb(0x81D7BC) }
-fn warning_color() -> Color { Color::srgb(0xF3AB9E) }
+fn bg_void() -> Color { Color::srgb(0x0F1115) }
+fn bg_sidebar() -> Color { Color::srgb(0x13161C) }
+fn bg_surface() -> Color { Color::srgb(0x181B22) }
+fn bg_elevated() -> Color { Color::srgb(0x1E222B) }
+fn bg_hover() -> Color { Color::srgb(0x272C37) }
+fn bg_code() -> Color { Color::srgb(0x12141A) }
+fn border_subtle() -> Color { Color::srgb(0x2A2F3A) }
+fn border_strong() -> Color { Color::srgb(0x3B4252) }
+fn text_primary() -> Color { Color::srgb(0xF4F6FA) }
+fn text_muted() -> Color { Color::srgb(0xA6B0C3) }
+fn text_dim() -> Color { Color::srgb(0x7D8799) }
+fn accent() -> Color { Color::srgb(0x92C7F9) }
+fn success_color() -> Color { Color::srgb(0x63D3FB) }
+fn warning_color() -> Color { Color::srgb(0xFF8487) }
 
 fn run_color(success: Option<bool>) -> Color {
     match success {
@@ -1260,11 +1260,11 @@ fn companion_kit() -> Kit {
     k.c.layer_01 = bg_surface();
     k.c.layer_02 = bg_elevated();
     k.c.layer_03 = bg_hover();
-    k.c.layer_04 = Color::srgb(0x262629);
+    k.c.layer_04 = Color::srgb(0x2E3440);
     k.c.bg_button_neutral = bg_elevated();
     k.c.bg_contrast = accent();
-    k.c.text_contrast = Color::srgb(0x0A0A0A);
-    k.c.icon_contrast = Color::srgb(0x0A0A0A);
+    k.c.text_contrast = Color::srgb(0x102436);
+    k.c.icon_contrast = Color::srgb(0x102436);
     k.c.border_muted = border_subtle();
     k.c.border_base = border_subtle();
     k.c.border_strong = border_strong();
@@ -1884,10 +1884,11 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
         let stop_btn = Button::new("Stop")
             .icon(&ICON_STOP)
             .skin(ButtonSkin::for_variant(k, ButtonVariant::Neutral)
-                .fill(warning_color().alpha(0.12)).ink(warning_color()).icon(warning_color()))
+                .fill(Color::srgb(0xECECEE)).ink(Color::srgb(0x202022)).icon(Color::srgb(0x202022)))
             .control_size(ControlSize::Large)
             .on_press(|s: &mut CompanionState| s.stop_active())
             .build(k)
+            .radius(12.)
             .key("btn-stop");
         top_row = top_row.child(stop_btn);
     }
@@ -1982,8 +1983,8 @@ fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
         top_row = col().w_full().gap(8.).child(input).child(top_row);
     }
     let frame = top_row.key("composer-frame").pl(16.).pr(9.).py(9.)
-        .fill(bg_elevated()).radius(28.)
-        .border(1., if s.goal_edit.focused { accent().alpha(0.8) } else { border_strong() });
+        .fill(bg_surface()).radius(18.)
+        .border(if s.goal_edit.focused { 2. } else { 1. }, if s.goal_edit.focused { accent().alpha(0.8) } else { border_strong() });
     panel.child(frame)
 }
 
