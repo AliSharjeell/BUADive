@@ -9,6 +9,8 @@ pub const TRANSCRIBE_ERR_OUTPUT_REPETITION: c_int = 19;
 pub const TRANSCRIBE_BACKEND_AUTO: c_int = 0;
 pub const TRANSCRIBE_BACKEND_CPU: c_int = 1;
 pub const TRANSCRIBE_BACKEND_VULKAN: c_int = 3;
+/// macOS has Metal instead of Vulkan. The engine picks it by itself.
+const GPU_BACKEND: c_int = if cfg!(target_os = "macos") { TRANSCRIBE_BACKEND_AUTO } else { TRANSCRIBE_BACKEND_VULKAN };
 
 pub const TRANSCRIBE_ABI_MODEL_LOAD_PARAMS: c_int = 0;
 pub const TRANSCRIBE_ABI_SESSION_PARAMS: c_int = 1;
@@ -544,12 +546,13 @@ impl TranscribeEngine {
         }
         let (family, _) = detect_model_family_and_label(model_path);
         if !use_vulkan && family.prefers_gpu() && dll_path.is_file() && model_path.is_file() {
-            match Self::load_on(dll_path, model_path, n_threads, true).and_then(Self::warmed_up) {
+            match Self::load_on(dll_path, model_path, n_threads, GPU_BACKEND).and_then(Self::warmed_up) {
                 Ok(engine) => return Ok(engine),
                 Err(e) => tracing::warn!("Speech model can't use the GPU, using the CPU: {e:#}"),
             }
         }
-        Self::load_on(dll_path, model_path, n_threads, use_vulkan)
+        let backend = if use_vulkan { TRANSCRIBE_BACKEND_VULKAN } else { TRANSCRIBE_BACKEND_CPU };
+        Self::load_on(dll_path, model_path, n_threads, backend)
     }
 
     /// The first GPU run compiles shaders for a few seconds. Do it while loading, not on the first command.
@@ -558,7 +561,7 @@ impl TranscribeEngine {
         Ok(self)
     }
 
-    fn load_on(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
+    fn load_on(dll_path: &Path, model_path: &Path, n_threads: i32, backend: c_int) -> Result<Self> {
         if !dll_path.is_file() {
             return Err(anyhow!("Speech library not found at {}", dll_path.display()));
         }
@@ -640,11 +643,7 @@ impl TranscribeEngine {
 
             let mut load_params = std::mem::zeroed::<TranscribeModelLoadParams>();
             fn_load_init(&mut load_params);
-            load_params.backend = if use_vulkan {
-                TRANSCRIBE_BACKEND_VULKAN
-            } else {
-                TRANSCRIBE_BACKEND_CPU
-            };
+            load_params.backend = backend;
 
             let mut sess_params = std::mem::zeroed::<TranscribeSessionParams>();
             fn_sess_init(&mut sess_params);
