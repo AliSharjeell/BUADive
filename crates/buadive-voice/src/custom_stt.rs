@@ -192,7 +192,8 @@ mod tests {
 
     #[tokio::test]
     async fn mock_transcription_sends_multipart_wav_auth_and_language() {
-        std::env::set_var("BUADIVE_TEST_STT_KEY_OK", "secret-test-key");
+        // SAFETY: test-only env var with a unique name, set before the request.
+        unsafe { std::env::set_var("BUADIVE_TEST_STT_KEY_OK", "secret-test-key") };
         let (url, server) = mock_server("200 OK", r#"{"text":" سلام "}"#, 0);
         let cfg = test_config(url, "BUADIVE_TEST_STT_KEY_OK");
         let text = transcribe_pcm16k(&cfg, &[0.1, -0.1, 0.0]).await.unwrap();
