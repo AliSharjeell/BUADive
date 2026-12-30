@@ -16,7 +16,7 @@ fn windows_resources(logo: &image::RgbaImage, out: &std::path::Path) {
     logo.save(&ico).unwrap();
     winresource::WindowsResource::new()
         .set_icon(ico.to_str().unwrap())
-        .set("ProductName", "ZTLCode")
-        .set("FileDescription", "ZTLCode")
+        .set("ProductName", "ZTLDive")
+        .set("FileDescription", "ZTLDive")
         .compile().unwrap();
 }
