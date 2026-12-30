@@ -289,6 +289,7 @@ pub fn validate_reflex_decision(
             const STOP_WORDS: &[&str] = &[
                 "stop", "cancel", "abort", "halt", "freeze", "رکو", "روک", "بند کرو",
                 "توقف", "стоп", "отмена", "berhenti",
+                "עצור", "עצרי", "תפסיק", "הפסק", "ביטול", "סטופ",
             ];
             if STOP_WORDS.iter().any(|w| low.contains(w)) {
                 Ok(())
@@ -522,6 +523,9 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, is_final: bool, snap: &U
                 && !low_speech.contains("کھولو")
                 && !low_speech.contains("افتح")
                 && !low_speech.contains("открой")
+                && !low_speech.contains("פתח")
+                && !low_speech.contains("לפתוח")
+                && !low_speech.contains("תפעיל")
                 && !low_speech.contains("buka")
             {
                 return Err(format!("open_app('{app}') rejected without launch verb"));
@@ -532,6 +536,7 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, is_final: bool, snap: &U
             const SCROLL_WORDS: &[&str] = &[
                 "scroll", "down", "up", "left", "right", "page", "bottom", "top", "more",
                 "نیچے", "اوپر", "вниз", "вверх", "أسفل", "أعلى", "bawah", "atas",
+                "למטה", "למעלה", "גלול", "גללי",
             ];
             if SCROLL_WORDS.iter().any(|w| low_speech.contains(w)) {
                 Ok(())
@@ -643,6 +648,7 @@ pub fn validate_vision_reflex_decision(
             const STOP_WORDS: &[&str] = &[
                 "stop", "cancel", "abort", "halt", "freeze", "رکو", "روک", "بند کرو",
                 "توقف", "стоп", "отмена", "berhenti",
+                "עצור", "עצרי", "תפסיק", "הפסק", "ביטול", "סטופ",
             ];
             if STOP_WORDS.iter().any(|w| low.contains(w)) {
                 Ok(())

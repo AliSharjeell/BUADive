@@ -45,6 +45,8 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
                 s.settings_page = idx;
                 s.confirm_delete = None;
                 s.refresh_downloads();
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if idx == 1 { s.hebrew_voice = super::voice::has_hebrew_voice(); }
                 #[cfg(target_os = "macos")]
                 if idx == 5 && s.deps.is_some() { s.permissions = super::permissions::Permissions::check(); }
             })

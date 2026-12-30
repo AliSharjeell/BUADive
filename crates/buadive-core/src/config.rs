@@ -456,6 +456,7 @@ pub enum SpeechModel {
     WhisperBengali,
     WhisperTurkish,
     IndicFlexBengali,
+    WhisperHebrew,
     ParakeetUltra,
     TinyAsrEnglish,
     TinyAsrBengali,
@@ -463,7 +464,7 @@ pub enum SpeechModel {
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Cohere2Nano,
         Self::Cohere2Q6,
         Self::Cohere2Q8,
@@ -475,13 +476,14 @@ impl SpeechModel {
         Self::WhisperBengali,
         Self::WhisperTurkish,
         Self::IndicFlexBengali,
+        Self::WhisperHebrew,
         Self::ParakeetUltra,
         Self::TinyAsrEnglish,
         Self::TinyAsrBengali,
         Self::TinyAsrTurkish,
     ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 14] = [
+    pub const PRIMARY: [Self; 15] = [
         Self::Cohere2Nano,
         Self::Cohere2Q6,
         Self::Cohere2Q8,
@@ -492,6 +494,7 @@ impl SpeechModel {
         Self::WhisperBengali,
         Self::WhisperTurkish,
         Self::IndicFlexBengali,
+        Self::WhisperHebrew,
         Self::ParakeetUltra,
         Self::TinyAsrEnglish,
         Self::TinyAsrBengali,
@@ -536,6 +539,8 @@ impl SpeechModel {
             Self::Cohere2Q6
         } else if name.eq_ignore_ascii_case(Self::Cohere2Q8.file_name()) {
             Self::Cohere2Q8
+        } else if name.contains("ivrit") {
+            Self::WhisperHebrew
         } else if name.contains("cohere") {
             Self::Cohere2Nano
         } else if name.contains("gigaam") {
@@ -562,6 +567,7 @@ impl SpeechModel {
             Self::WhisperUrdu | Self::WhisperSindhi => "Whisper Small",
             Self::IndicFlexBengali => "Indic-Transcribe-Flex",
             Self::WhisperBengali | Self::WhisperTurkish => "Whisper Medium",
+            Self::WhisperHebrew => "ivrit.ai Whisper Turbo",
             Self::ParakeetUltra => "Parakeet Ultra",
             Self::TinyAsrEnglish | Self::TinyAsrBengali | Self::TinyAsrTurkish => "TinyASR",
         }
@@ -577,6 +583,7 @@ impl SpeechModel {
             Self::WhisperSindhi => "Sindhi",
             Self::WhisperBengali | Self::IndicFlexBengali => "Bengali",
             Self::WhisperTurkish => "Turkish",
+            Self::WhisperHebrew => "Hebrew",
             Self::ParakeetUltra => "Romanian + 24 languages",
             Self::TinyAsrEnglish => "English",
             Self::TinyAsrBengali => "Bengali",
@@ -597,6 +604,7 @@ impl SpeechModel {
             Self::IndicFlexBengali => "Indic-Transcribe-Flex Q8 (Bengali)",
             Self::WhisperBengali => "Whisper Medium (Bengali)",
             Self::WhisperTurkish => "Whisper Medium (Türkçe)",
+            Self::WhisperHebrew => "ivrit.ai Whisper Turbo (Hebrew)",
             Self::ParakeetUltra => "Parakeet Ultra (Romanian + 24 languages)",
             Self::TinyAsrEnglish => "TinyASR (English)",
             Self::TinyAsrBengali => "TinyASR (Bengali)",
@@ -617,6 +625,7 @@ impl SpeechModel {
             Self::IndicFlexBengali => "Bengali (Indic Q8)",
             Self::WhisperBengali => "Bengali (BD)",
             Self::WhisperTurkish => "Türkçe (TR)",
+            Self::WhisperHebrew => "Hebrew (IL)",
             Self::ParakeetUltra => "Parakeet (25 lang)",
             Self::TinyAsrEnglish => "TinyASR (EN)",
             Self::TinyAsrBengali => "TinyASR (BN)",
@@ -629,7 +638,7 @@ impl SpeechModel {
             Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
             Self::WhisperUrdu | Self::WhisperSindhi | Self::WhisperBengali => "Q5_K_M",
             Self::Cohere2Q6 => "Q6_K",
-            Self::Cohere2Q8 | Self::IndicFlexBengali | Self::WhisperTurkish | Self::Moonshine | Self::GigaAm => "Q8_0",
+            Self::Cohere2Q8 | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperHebrew | Self::Moonshine | Self::GigaAm => "Q8_0",
             Self::TinyAsrEnglish | Self::TinyAsrBengali | Self::TinyAsrTurkish => "INT4",
         }
     }
@@ -647,6 +656,7 @@ impl SpeechModel {
             Self::IndicFlexBengali => "indic-transcribe-flex-Q8_0.gguf",
             Self::WhisperTurkish => "whisper-medium-Q8_0.gguf",
             Self::WhisperBengali => "bengali-whisper-medium-Q5_K_M.gguf",
+            Self::WhisperHebrew => "ivrit-whisper-large-v3-turbo-Q8_0.gguf",
             Self::ParakeetUltra => "parakeet-ultra-Q4_K_M.gguf",
             Self::TinyAsrEnglish => "tinyasr-en.tzf",
             Self::TinyAsrBengali => "tinyasr-bn.tzf",
@@ -658,7 +668,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::Cohere2Q6 | Self::Cohere2Q8 | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::WhisperBengali | Self::IndicFlexBengali | Self::WhisperTurkish | Self::ParakeetUltra
+            Self::Cohere2Q6 | Self::Cohere2Q8 | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::WhisperBengali | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperHebrew | Self::ParakeetUltra
             | Self::TinyAsrEnglish | Self::TinyAsrBengali | Self::TinyAsrTurkish => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
