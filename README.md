@@ -44,7 +44,7 @@ This requests priority processing for supported Codex models and can use more cr
 
 Open **Settings → Providers → + Add provider**. Choose Codex, Claude or Antigravity, name the account, then choose **Sign in**. The vendor CLI opens its own login window. Select **Default** to return to the login you already use on this PC. Each named account has a separate CLI directory, model and reasoning effort.
 
-For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**. Set the model ID, endpoint and key in **Model**, then choose **Test API**. API keys are saved in the local configuration file. Keep that file private.
+For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**. The OpenAI-compatible provider includes one-click **OpenRouter** and **NVIDIA NIM** endpoint presets; select one, enter your API key and the model ID shown by that provider, then choose **Test connection**. You can also enter a custom endpoint. API keys are saved in the local configuration file. Keep that file private.
 
 Free Gemini keys have small limits for each model, shown in [AI Studio](https://aistudio.google.com/rate-limit). Turn on **Free Gemini key** in **Model** to save requests. ZTLDive then waits for the end of your sentence before asking the model and runs local commands without the readiness check described below. When Flash-Lite, Helium or 3.8 Flash is at its limit, busy or silent, another free model takes the turn. With Flash-Lite selected, Helium draws and plans long or difficult tasks.
 
