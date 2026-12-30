@@ -13,6 +13,7 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("Cerebras (Fast)", "https://api.cerebras.ai/v1"),
     ("Fireworks", "https://api.fireworks.ai/inference/v1"),
     ("OpenRouter", "https://openrouter.ai/api/v1"),
+    ("NVIDIA NIM", "https://integrate.api.nvidia.com/v1"),
     ("DeepInfra", "https://api.deepinfra.com/v1/openai"),
     ("OpenCode Go", "https://opencode.ai/inference/go/openai/v1"),
     ("AI/ML API", "https://api.aimlapi.com/v1"),
