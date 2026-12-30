@@ -338,10 +338,12 @@ impl CompanionState {
     fn from_deps(deps: Arc<AppDeps>, handle: Option<AppHandle<CompanionState>>) -> Self {
         let cfg = deps.config.read().clone();
         let stride = cfg.voice.steer_word_stride;
+        let runs = deps.harness.traces.runs();
+        let fresh_session = !runs.is_empty();
         Self {
             tab: ActiveTab::Timeline,
             menu_open: false,
-            fresh_session: false,
+            fresh_session,
             goal_edit: TextEdit::new(""),
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
@@ -412,7 +414,7 @@ impl CompanionState {
             live_status: deps.harness.status(),
             voice_ui: deps.companion_voice(),
             input_devices: list_input_devices(),
-            runs: deps.harness.traces.runs(),
+            runs,
             providers: Vec::new(),
             discovering_providers: true,
             test_results: Vec::new(),
@@ -1290,9 +1292,19 @@ impl CompanionState {
         match store.clear_all() {
             Ok(_) => {
                 if let Some(ref deps) = self.deps {
+                    deps.harness.traces.clear();
                     deps.new_session_signal.store(true, Ordering::SeqCst);
                 }
-                self.toast = Some(tr(lang, "Cleared saved memory, scratchpad, session log, and recent tabs").into());
+                self.runs.clear();
+                self.selected_run_id = None;
+                self.fresh_session = true;
+                self.toast = Some(
+                    tr(
+                        lang,
+                        "Cleared saved memory, scratchpad, session log, recent activity, and recent tabs",
+                    )
+                    .into(),
+                );
             }
             Err(e) => {
                 self.toast = Some(i18n::could_not_clear_memory(lang, format_args!("{e:#}")));
@@ -2968,5 +2980,84 @@ mod tests {
         assert!(rt.find_by_role("button", "New session").is_ok());
         assert!(rt.find_by_role("button", "Timeline").is_ok());
         assert!(rt.find_by_role("button", "Settings").is_ok());
+    }
+
+    #[test]
+    fn restored_sanitized_runs_render_cleanly_in_sidebar_and_timeline() {
+        let mut with_summary = RunTrace::new(
+            "Open YouTube and find MrBeast",
+            "antigravity",
+            "gemini-helium",
+            "low",
+        );
+        with_summary.events.push(buadive_core::TraceEvent::new(
+            0,
+            TraceEventKind::RunStarted,
+            "Run started",
+            "Goal: Open YouTube",
+        ));
+        with_summary.events.push(buadive_core::TraceEvent::new(
+            1,
+            TraceEventKind::RunStarted,
+            "Run started",
+            "Goal: Go to MrBeast",
+        ));
+        with_summary.events.push(buadive_core::TraceEvent::new(
+            1,
+            TraceEventKind::DomSnapshot,
+            "DOM",
+            "sensitive dom tree",
+        ));
+        with_summary.total_ms = Some(3200);
+        with_summary.success = Some(true);
+        with_summary.summary = Some("Navigated to MrBeast videos.".into());
+        let with_summary = with_summary.sanitized_for_history();
+        assert!(with_summary.events.is_empty());
+        assert_eq!(with_summary.command_count(), 2);
+
+        let mut without_summary = RunTrace::new("Quick stopped run", "codex", "gpt-6-luna", "low");
+        without_summary.success = Some(false);
+        let without_summary = without_summary.sanitized_for_history();
+
+        let id_with = with_summary.run_id.clone();
+        let id_without = without_summary.run_id.clone();
+
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            state.runs = vec![without_summary.clone(), with_summary.clone()];
+            state.selected_run_id = None;
+            state.fresh_session = true;
+            state.live_status.running = false;
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            assert!(rt.find("home").is_some());
+
+            if size.0 < 800. {
+                rt.click("mobile-recent");
+                rt.frame(0.1);
+            }
+            rt.click(&format!("run-{id_with}"));
+            rt.frame(0.1);
+            assert!(!rt.state.fresh_session);
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some(id_with.as_str()));
+            assert!(rt.find("restored-run-summary").is_some());
+            assert!(rt.find("restored-run-note").is_some());
+
+            // Switching to Details mode must also degrade cleanly with zero events.
+            rt.click("details");
+            rt.frame(0.1);
+            assert!(rt.state.details);
+            assert!(rt.find("restored-run-summary").is_some());
+            assert!(rt.find("restored-run-note").is_some());
+
+            if size.0 < 800. {
+                rt.click("mobile-recent");
+                rt.frame(0.1);
+            }
+            rt.click(&format!("run-{id_without}"));
+            rt.frame(0.1);
+            assert!(rt.find("restored-run-summary").is_none());
+            assert!(rt.find("restored-run-note").is_some());
+        }
     }
 }

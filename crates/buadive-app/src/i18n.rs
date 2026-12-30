@@ -213,6 +213,21 @@ pub fn commands_count(lang: UiLanguage, count: usize) -> String {
     }
 }
 
+pub fn restored_run_note(lang: UiLanguage, count: usize) -> String {
+    let base = tr(
+        lang,
+        "Detailed step traces from previous sessions are not stored on disk.",
+    );
+    if count > 1 {
+        match lang {
+            UiLanguage::English => format!("{count} commands in this session · {base}"),
+            UiLanguage::ChineseSimplified => format!("本会话共 {count} 条指令 · {base}"),
+        }
+    } else {
+        base.to_string()
+    }
+}
+
 pub fn duration_secs_1(lang: UiLanguage, ms: u64) -> String {
     let secs = ms as f64 / 1000.0;
     match lang {
@@ -954,6 +969,9 @@ fn zh_cn(en: &'static str) -> &'static str {
         "Copy" => "复制",
         "Go to latest" => "跳到最新",
         "Running" => "运行中",
+        "Detailed step traces from previous sessions are not stored on disk." => {
+            "历史会话的详细步骤轨迹不会保存在本地磁盘中。"
+        }
 
         // Settings header & tabs
         "Refreshing…" => "刷新中…",
@@ -1401,8 +1419,8 @@ fn zh_cn(en: &'static str) -> &'static str {
         }
         "Stopped · Back in wake standby" => "已停止 · 回到唤醒待命状态",
         "Stopped · Microphone muted" => "已停止 · 麦克风已静音",
-        "Cleared saved memory, scratchpad, session log, and recent tabs" => {
-            "已清空本地记忆、草稿本、会话日志和最近标签页"
+        "Cleared saved memory, scratchpad, session log, recent activity, and recent tabs" => {
+            "已清空本地记忆、草稿本、会话日志、最近活动和最近标签页"
         }
         "Cleared Dive Lens selection" => "已清除 Dive Lens 选区",
         "Offline · no internet reachability" => "离线 · 无法连接互联网",
@@ -1554,6 +1572,24 @@ mod tests {
     fn formatting_helpers_work_in_english_and_chinese() {
         assert_eq!(commands_count(UiLanguage::English, 3), "3 commands");
         assert_eq!(commands_count(UiLanguage::ChineseSimplified, 3), "3 条指令");
+
+        assert_eq!(
+            restored_run_note(UiLanguage::English, 1),
+            "Detailed step traces from previous sessions are not stored on disk."
+        );
+        assert_eq!(
+            restored_run_note(UiLanguage::English, 2),
+            "2 commands in this session · Detailed step traces from previous sessions are not stored on disk."
+        );
+        assert!(has_han(&restored_run_note(
+            UiLanguage::ChineseSimplified,
+            1
+        )));
+        assert!(restored_run_note(UiLanguage::ChineseSimplified, 2).contains("2 条指令"));
+        assert!(has_han(tr(
+            UiLanguage::ChineseSimplified,
+            "Cleared saved memory, scratchpad, session log, recent activity, and recent tabs"
+        )));
 
         assert_eq!(duration_secs_1(UiLanguage::English, 1500), "1.5 s");
         assert_eq!(duration_secs_1(UiLanguage::ChineseSimplified, 1500), "1.5 秒");

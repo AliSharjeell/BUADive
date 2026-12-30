@@ -174,7 +174,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
     for run in s.runs.iter().rev().take(24) {
         let id = run.run_id.clone();
         let selected = !s.fresh_session && s.tab == ActiveTab::Timeline && s.selected_run_id.as_ref() == Some(&id);
-        let count = run.events.iter().filter(|e| e.kind == TraceEventKind::RunStarted).count();
+        let count = run.command_count();
         let label = if count > 1 { i18n::commands_count(lang, count) } else { sidebar_model_name(s, &run.model) };
         let status = i18n::run_status(lang, run.success);
         let duration = run.total_ms.map(|ms| i18n::duration_secs_1(lang, ms))

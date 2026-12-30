@@ -248,6 +248,42 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
     }.w_full().px(inset).pt(14.).pb(22.);
 
     let mut feed = col().w_full().px(inset).pb(18.).gap(if s.details { 12. } else { 14. });
+    if run.events.is_empty() && !is_live {
+        if let Some(summary) = run.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let fill = if run.success == Some(false) {
+                Color::srgb(0x2A1717)
+            } else {
+                bg_surface()
+            };
+            let meta = if run.success == Some(true) {
+                row().gap(7.).items_center()
+                    .child(icon(&ICON_CHECK_CIRCLE, 15.).color(success_color()))
+            } else {
+                row().gap(7.).items_center()
+                    .child(text(state).font(ui_style(lang, 12., 500.)).color(run_color(run.success)))
+            };
+            feed = feed.child(
+                row().key("restored-run-summary").w_full().justify_start()
+                    .child(col().max_w(640.).shrink().gap(5.).items_start()
+                        .child(meta)
+                        .child(col().w_full().max_w(640.).px(15.).py(10.).radius(18.)
+                            .fill(fill).border(1., border_subtle())
+                            .child(text(summary.to_string()).w_full().wrap()
+                                .font(ui_style(lang, 14.5, 430.).lh(21.)).color(text_primary())))),
+            );
+        }
+        let note = i18n::restored_run_note(lang, run.command_count());
+        feed = feed.child(
+            row().key("restored-run-note").w_full().justify_start()
+                .child(
+                    text(note)
+                        .w_full()
+                        .wrap()
+                        .font(ui_style(lang, 12.5, 430.).lh(18.))
+                        .color(text_dim()),
+                ),
+        );
+    }
     // Chat order: oldest at the top, latest at the bottom.
     for (idx, ev) in run.events.iter().enumerate() {
         if !s.details {
