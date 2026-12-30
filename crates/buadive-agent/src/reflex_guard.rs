@@ -80,6 +80,7 @@ pub fn should_attempt_local_reflex(
         || low.contains("somewhere else")
         || low.contains("over here")
         || low.contains("over there")
+        || buadive_core::hebrew::is_negated(&low)
     {
         return Err("conversational/negation/correction -> Cloud LLM");
     }
@@ -251,6 +252,15 @@ pub fn build_reflex_dom(snap: &UiSnapshot, speech: &str, max_nodes: usize) -> St
     out
 }
 
+/// The checks below look for a verb anywhere in the speech, and "תעצור" is also in "אל תעצור".
+fn reject_negated_hebrew(decision: &ReflexDecision, low: &str) -> Result<(), String> {
+    let acts = matches!(decision, ReflexDecision::Stop | ReflexDecision::Confirm(_) | ReflexDecision::Actions { .. });
+    if acts && buadive_core::hebrew::is_negated(low) {
+        return Err("action rejected: the Hebrew speech says not to".into());
+    }
+    Ok(())
+}
+
 /// Hard deterministic post-validation gate proving a `Dive-Reflex-0.6B` output is 100% grounded.
 /// Returns `Err(reason)` whenever the output looks ungrounded/hallucinated so `harness.rs`
 /// discards it cleanly and routes directly to the Cloud LLM!
@@ -261,6 +271,7 @@ pub fn validate_reflex_decision(
     snap: &UiSnapshot,
 ) -> Result<(), String> {
     let low = speech.trim().to_ascii_lowercase();
+    reject_negated_hebrew(decision, &low)?;
     match decision {
         ReflexDecision::Escalate { .. } | ReflexDecision::FindVisual(_) => Ok(()),
         ReflexDecision::WaitSpeech => {
@@ -623,6 +634,7 @@ pub fn validate_vision_reflex_decision(
     target_rect: (i32, i32, i32, i32),
 ) -> Result<(), String> {
     let low = speech.trim().to_ascii_lowercase();
+    reject_negated_hebrew(decision, &low)?;
     match decision {
         ReflexDecision::Escalate { .. } | ReflexDecision::FindVisual(_) => Ok(()),
         ReflexDecision::WaitSpeech => {
@@ -814,6 +826,35 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn hebrew_negation_never_reaches_or_passes_a_local_model() {
+        let yt = youtube_snap();
+        let stop = parse_reflex_ril("«stop!»").unwrap();
+        let open = parse_reflex_ril("«app!\"chrome\"»").unwrap();
+        let rect = (0, 0, 1920, 1080);
+        let mut wrong = vec![];
+        // The English verb lets mixed speech through the filter for local models.
+        for text in ["אל תפתח Google Search", "אל תעצור את ה-stop watch", "לא לפתוח את Search", "תפתח search אבל אל תעצור"] {
+            if should_attempt_local_reflex(text, true, &yt, 0).is_ok() {
+                wrong.push(format!("filter: {text}"));
+            }
+        }
+        for (text, decision) in [("אל תעצור", &stop), ("אל תפתח את המחשבון", &open), ("אל תפתח Google Search", &open)] {
+            if validate_reflex_decision(decision, text, true, &yt).is_ok() {
+                wrong.push(format!("guard: {text}"));
+            }
+            if validate_vision_reflex_decision(decision, text, true, rect).is_ok() {
+                wrong.push(format!("vision guard: {text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for (text, decision) in [("תעצור", &stop), ("תפתח את Chrome", &open)] {
+            validate_reflex_decision(decision, text, true, &yt).unwrap();
+            validate_vision_reflex_decision(decision, text, true, rect).unwrap();
+        }
+        assert!(should_attempt_local_reflex("תפתח Google Search", true, &yt, 0).is_ok());
     }
 
     #[test]

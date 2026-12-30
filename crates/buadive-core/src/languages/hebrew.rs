@@ -338,6 +338,31 @@ pub fn normalize(s: &str) -> String {
         .to_owned()
 }
 
+/// Whether the text says not to do something: "אל תפתח", "לא לפתוח", "בלי לסגור".
+/// "אל" before anything but a verb means "to", as in "לך אל יוטיוב".
+pub fn is_negated(raw: &str) -> bool {
+    let text = plain(raw);
+    let mut words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+    while let Some(word) = words.next() {
+        match word {
+            "לא" | "ולא" | "שלא" | "בלי" | "ובלי" | "אסור" => return true,
+            "אל" | "ואל" | "שאל" if words.peek().is_some_and(|next| next.starts_with('ת')) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[test]
+fn negation_is_a_whole_word_before_a_verb() {
+    for text in ["אל תעצור", "בבקשה אַל תִּפתח Google", "לא, תסגור", "תפתח search ואל תסגור", "בלי לשמור"] {
+        assert!(is_negated(text), "{text}");
+    }
+    for text in ["תעצור", "לך אל YouTube", "תפתח את לאומי", "תחפש אלבום", "don't stop", ""] {
+        assert!(!is_negated(text), "{text}");
+    }
+}
+
 /// The request after "Hey Dive" written in Hebrew letters. Empty when that is all that was said.
 pub fn hey_dive(transcript: &str) -> Option<String> {
     let text = plain(transcript);
