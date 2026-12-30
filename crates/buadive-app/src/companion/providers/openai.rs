@@ -43,7 +43,7 @@ fn extras(s: &CompanionState, _: &Kit) -> El {
 }
 
 pub(super) const UI: ByokUi = ByokUi {
-    key_label: "OpenAI access key",
+    key_label: "API key",
     key_placeholder: "sk-...",
     key_edit,
     key_edit_mut,
