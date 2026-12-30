@@ -1642,7 +1642,7 @@ fn handle_close_request(s: &mut CompanionState, _tx: &mut Tx) -> CloseResponse {
 }
 
 /// Applies the executable's embedded BUA PNG icon (`buadive.ico` resource #1) to our Win32 window
-/// so the Windows taskbar and Alt-Tab switcher show the crisp BUA Dive logo instead of a generic exe icon.
+/// so the Windows taskbar and Alt-Tab switcher show the crisp ZTLCode logo instead of a generic exe icon.
 #[cfg(windows)]
 fn apply_window_icon_from_exe() {
     use windows::core::{w, PCWSTR};
@@ -1653,7 +1653,7 @@ fn apply_window_icon_from_exe() {
         WM_SETICON,
     };
     unsafe {
-        let hwnd = FindWindowW(PCWSTR::null(), w!("BUA Dive")).unwrap_or_default();
+        let hwnd = FindWindowW(PCWSTR::null(), w!("ZTLCode")).unwrap_or_default();
         if hwnd.0.is_null() {
             return;
         }
@@ -1681,7 +1681,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         fonts: FONTS,
         families: FAMILIES,
         ..AppSpec::new(
-            "BUA Dive",
+            "ZTLCode",
             (1140.0, 720.0),
             CompanionState::preview_demo,
             view,
@@ -2090,7 +2090,7 @@ mod tests {
 
     fn runtime(close_to_tray: bool) -> rune::Runtime<CompanionState> {
         let app = App::new(AppSpec::new(
-            "BUA Dive test",
+            "ZTLCode test",
             (1140.0, 720.0),
             CompanionState::preview_demo,
             view,
