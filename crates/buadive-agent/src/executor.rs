@@ -66,6 +66,32 @@ pub struct ExecutedAction {
     pub aborted_by_user: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShotTransform {
+    pub orig_left: i32,
+    pub orig_top: i32,
+    pub orig_width: i32,
+    pub orig_height: i32,
+    pub img_width: i32,
+    pub img_height: i32,
+}
+
+impl ShotTransform {
+    pub fn to_screen_point(self, ix: f64, iy: f64) -> (i32, i32) {
+        let iw = self.img_width.max(1) as f64;
+        let ih = self.img_height.max(1) as f64;
+        let x = self.orig_left + ((ix * self.orig_width as f64) / iw).round() as i32;
+        let y = self.orig_top + ((iy * self.orig_height as f64) / ih).round() as i32;
+        (x, y)
+    }
+
+    pub fn to_screen_rect(self, ix1: f64, iy1: f64, ix2: f64, iy2: f64) -> (i32, i32, i32, i32) {
+        let (x1, y1) = self.to_screen_point(ix1.min(ix2), iy1.min(iy2));
+        let (x2, y2) = self.to_screen_point(ix1.max(ix2), iy1.max(iy2));
+        (x1, y1, (x2 - x1).abs().max(16), (y2 - y1).abs().max(16))
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolExecutor {
     pub uia: UiaEngine,
@@ -74,6 +100,7 @@ pub struct ToolExecutor {
     pub memory: MemoryStore,
     pub uia_signal: Option<UiaChangeSignal>,
     pub numbers: Arc<crate::numbers::NumberOverlayStore>,
+    pub(crate) last_shot: Arc<parking_lot::Mutex<Option<ShotTransform>>>,
 }
 
 /// Linux only moves the overlay for an action with an actual screen target.
@@ -263,6 +290,7 @@ impl ToolExecutor {
             memory: MemoryStore::new_default(),
             uia_signal: None,
             numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
+            last_shot: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
@@ -336,8 +364,7 @@ impl ToolExecutor {
     ) -> Result<ExecutedAction> {
         #[cfg(not(target_os = "linux"))]
         let frame_follows_keys = false;
-        // Preserve the established UIA / AX pointer policies on Windows and macOS.
-        let linux_independent = cfg!(target_os = "linux") && cfg.pointer_independent_mode;
+        let independent = cfg.pointer_independent_mode;
         #[cfg(target_os = "linux")]
         let check_cancel = || -> Result<()> {
             anyhow::ensure!(
@@ -346,10 +373,11 @@ impl ToolExecutor {
             );
             Ok(())
         };
-        #[cfg(target_os = "linux")]
         let check_pointer_fallback = || -> Result<()> {
             ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
-            check_cancel()
+            #[cfg(target_os = "linux")]
+            check_cancel()?;
+            Ok(())
         };
         #[cfg(target_os = "linux")]
         check_cancel()?;
@@ -1039,17 +1067,31 @@ impl ToolExecutor {
             "click" => {
                 let id = args.get("id").and_then(|v| v.as_str());
                 let name = args.get("name").and_then(|v| v.as_str());
+                let visual = args
+                    .get("visual")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let double = args
                     .get("double")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let right = args.get("right").and_then(|v| v.as_bool()).unwrap_or(false);
-                let explicit_xy = match (
+                let mut explicit_xy = match (
                     args.get("x").and_then(|v| v.as_i64()),
                     args.get("y").and_then(|v| v.as_i64()),
                 ) {
                     (Some(x), Some(y)) => Some((x.try_into()?, y.try_into()?)),
-                    _ => None,
+                    _ => match (
+                        args.get("ix").and_then(|v| v.as_f64()),
+                        args.get("iy").and_then(|v| v.as_f64()),
+                    ) {
+                        (Some(ix), Some(iy)) => {
+                            let shot = *self.last_shot.lock();
+                            shot.map(|tr| tr.to_screen_point(ix, iy))
+                        }
+                        _ => None,
+                    },
                 };
 
                 let mut matched_node: Option<&UiNode> =
@@ -1067,14 +1109,66 @@ impl ToolExecutor {
                             last_snap.and_then(|s| s.find_node(Some(&cand.element_id), None));
                     }
                 }
-                let explicit_xy =
-                    explicit_xy.or_else(|| number_hit.as_ref().map(|(_, c)| c.center()));
+                explicit_xy = explicit_xy.or_else(|| number_hit.as_ref().map(|(_, c)| c.center()));
+                // Dive-Vision 2-Stage Foveated Local Hands: when `visual` is requested (or a `name`
+                // isn't in UIA) and local `Dive-Vision-0.8B` has vision ready, ground via 480p
+                // coarse + 1:1 native 448x448 crop zoom locally with zero cloud screenshot upload!
+                if matched_node.is_none()
+                    && explicit_xy.is_none()
+                    && cfg.local_reflex_enabled
+                    && buadive_providers::discover_dive_vision().has_vision()
+                {
+                    if let Some(vis_desc) = visual.or(name) {
+                        let win_rect = last_snap
+                            .map(|s| {
+                                (
+                                    s.window.rect.left,
+                                    s.window.rect.top,
+                                    s.window.rect.right,
+                                    s.window.rect.bottom,
+                                )
+                            })
+                            .filter(|r| r.2 > r.0 && r.3 > r.1);
+                        if let Some((pt, _ms, _zoomed)) =
+                            ground_visual_foveated(vis_desc, win_rect).await
+                        {
+                            explicit_xy = Some(pt);
+                            if let Some(snap) = last_snap {
+                                matched_node = snap
+                                    .nodes
+                                    .iter()
+                                    .filter(|n| {
+                                        n.is_enabled
+                                            && !n.is_protected
+                                            && n.is_interactive()
+                                            && n.rect.contains_point(pt.0, pt.1)
+                                    })
+                                    .min_by_key(|n| n.rect.area());
+                            }
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                if independent
+                    && matched_node.is_none()
+                    && !right
+                    && !double
+                    && id.is_none()
+                    && name.is_none()
+                    && args.get("number").is_none()
+                {
+                    if let (Some(snap), Some((x, y))) = (last_snap, explicit_xy) {
+                        // Only resolve within the observed window. verify_target below
+                        // must still confirm the control before any UIA action.
+                        matched_node = independent_target(&snap.nodes, x, y)?;
+                    }
+                }
                 // Resolve the agent cursor against live accessibility bounds. A virtual
                 // mouse device on the user's Wayland seat would move their pointer.
                 #[cfg(target_os = "linux")]
                 let hits;
                 #[cfg(target_os = "linux")]
-                if linux_independent && matched_node.is_none() && !right && !double {
+                if independent && matched_node.is_none() && !right && !double {
                     if let Some((x, y)) = explicit_xy {
                         anyhow::ensure!(window != 0, "No target window for independent click");
                         let point = buadive_uia::Rect {
@@ -1111,6 +1205,7 @@ impl ToolExecutor {
                         }
                     })
                     .or_else(|| name.map(|s| s.to_string()))
+                    .or_else(|| visual.map(|s| s.to_string()))
                     .or_else(|| id.map(|s| s.to_string()))
                     .unwrap_or_else(|| {
                         explicit_xy
@@ -1155,8 +1250,7 @@ impl ToolExecutor {
                         .uia
                         .verify_target(&node.id, &node.role, &node.name, node.rect)
                         .await;
-                    #[cfg(target_os = "linux")]
-                    if linux_independent
+                    if independent
                         && matches!(
                             &verification,
                             Err(_) | Ok(buadive_uia::TargetVerification::NotCached)
@@ -1177,7 +1271,7 @@ impl ToolExecutor {
                                 // exact control is still visible in the same window. Attempt one
                                 // fast live exact-(role,name) re-resolution before failing!
                                 let mut rescued = None;
-                                if !linux_independent && !node.name.trim().is_empty() {
+                                if !independent && !node.name.trim().is_empty() {
                                     if let Ok(fresh) = self.uia.snapshot_foreground(80).await {
                                         let same_win = last_snap.map_or(true, |s| {
                                             s.window.hwnd == fresh.window.hwnd
@@ -1231,8 +1325,8 @@ impl ToolExecutor {
                     });
                     let prefer_hw_click = double
                         || right
-                        || (!linux_independent && is_explorer_file_item)
-                        || !linux_independent
+                        || (!independent && is_explorer_file_item)
+                        || !independent
                             && last_snap.is_some_and(|s| {
                                 is_chromium_or_browser(&s.window.process_name)
                                     && !matches!(
@@ -1248,9 +1342,9 @@ impl ToolExecutor {
                         // whenever invoke only fell back to `LegacyIAccessible`!
                         let is_chromium = last_snap
                             .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
-                        let activation = if linux_independent && node.role == "edit" {
+                        let activation = if independent && node.role == "edit" {
                             self.uia.focus(&node.id).await
-                        } else if linux_independent
+                        } else if independent
                             && node.actions.contains(&buadive_uia::UiAction::Select)
                             && !node.actions.contains(&buadive_uia::UiAction::Invoke)
                         {
@@ -1288,7 +1382,7 @@ impl ToolExecutor {
                     }
                 } else if let Some((cx, cy)) = explicit_xy {
                     #[cfg(target_os = "linux")]
-                    let touch = linux_independent && !right && !double;
+                    let touch = independent && !right && !double;
                     #[cfg(not(target_os = "linux"))]
                     let touch = false;
                     if touch {
@@ -1406,7 +1500,7 @@ impl ToolExecutor {
                             let focused = self.uia.focus(&node.id).await;
                             #[cfg(target_os = "linux")]
                             check_cancel()?;
-                            if linux_independent {
+                            if independent {
                                 anyhow::ensure!(
                                     focused?.used_pattern,
                                     "Unable to focus the requested field"
@@ -1492,7 +1586,6 @@ impl ToolExecutor {
                             Ok(res) if res.used_pattern => output = res.message,
                             _ => {
                                 let (cx, cy) = node.center();
-                                #[cfg(target_os = "linux")]
                                 check_pointer_fallback()?;
                                 mouse_click(window, cx, cy, false, false)?;
                                 output = format!("Clicked to toggle \"{}\"", node.name);
@@ -1520,7 +1613,6 @@ impl ToolExecutor {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
                         let (cx, cy) = node.center();
-                        #[cfg(target_os = "linux")]
                         check_pointer_fallback()?;
                         mouse_click(window, cx, cy, false, false)?;
                         output = format!("Clicked to select \"{}\"", node.name);
@@ -1551,7 +1643,6 @@ impl ToolExecutor {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
                         let (cx, cy) = node.center();
-                        #[cfg(target_os = "linux")]
                         check_pointer_fallback()?;
                         mouse_click(window, cx, cy, false, false)?;
                         output = format!("Clicked to toggle expand \"{}\"", node.name);
@@ -1599,7 +1690,7 @@ impl ToolExecutor {
                 if window != 0 && !frame_follows_keys {
                     let _ = focus_window_by_hwnd(window);
                 }
-                if let Some((hx, hy)) = hover_xy.filter(|_| !linux_independent) {
+                if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                     let _scope = BatchCursorScope::enter();
                     let _ = hover_point(window, hx, hy);
                     send_hotkey(keys)?;
@@ -1658,8 +1749,24 @@ impl ToolExecutor {
                     // Chromium/Electron UIA ScrollPattern frequently reports success without moving
                     // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
                     // directly for browser/Electron hosts, and UIA ScrollPattern for native Win32 lists.
-                    let accessible = if linux_independent {
+                    let accessible = if independent {
                         id.or_else(|| snap.find_node(None, name).map(|n| n.id.as_str()))
+                            .or_else(|| {
+                                if explicit_xy.is_none() && !require_panel {
+                                    snap.nodes
+                                        .iter()
+                                        .filter(|n| {
+                                            n.is_enabled
+                                                && n.actions
+                                                    .contains(&buadive_uia::UiAction::Scroll)
+                                                && n.rect.contains_point(point.0, point.1)
+                                        })
+                                        .min_by_key(|n| n.rect.area())
+                                        .map(|n| n.id.as_str())
+                                } else {
+                                    None
+                                }
+                            })
                     } else {
                         id.filter(|_| {
                             explicit_xy.is_none()
@@ -1677,7 +1784,8 @@ impl ToolExecutor {
                     };
                     if let Some(res) = scrolled {
                         output = res.message;
-                    } else if linux_independent
+                    } else if cfg!(target_os = "linux")
+                        && independent
                         && id.is_none()
                         && name.is_none()
                         && explicit_xy.is_none()
@@ -1691,7 +1799,6 @@ impl ToolExecutor {
                         send_hotkey(if dir == "down" { "pagedown" } else { "pageup" })?;
                         output = format!("Sent page {dir} to the active window");
                     } else {
-                        #[cfg(target_os = "linux")]
                         check_pointer_fallback()?;
                         mouse_scroll(window, point, dir, amount)?;
                         output = format!(
@@ -1706,7 +1813,6 @@ impl ToolExecutor {
                         .ok_or_else(|| anyhow!("Scroll requires an active foreground window"))?;
                     let center = explicit_xy.unwrap_or(((l + r) / 2, (t + b) / 2));
                     cue(Some(center), &summary, false)?;
-                    #[cfg(target_os = "linux")]
                     ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
                     mouse_scroll(fg_hwnd, center, dir, amount)?;
                     output = format!(
@@ -2128,7 +2234,7 @@ impl ToolExecutor {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
                     }
-                    if let Some((hx, hy)) = hover_xy.filter(|_| !linux_independent) {
+                    if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                         let _scope = BatchCursorScope::enter();
                         let _ = hover_point(window, hx, hy);
                         send_hotkey(PASTE)?;
@@ -2253,8 +2359,16 @@ impl ToolExecutor {
                 if let Some(p) = res.saved_path {
                     extra.push(format!("Saved PNG to {p}."));
                 }
+                *self.last_shot.lock() = Some(ShotTransform {
+                    orig_left: shot.orig_left,
+                    orig_top: shot.orig_top,
+                    orig_width: shot.orig_width as i32,
+                    orig_height: shot.orig_height as i32,
+                    img_width: shot.img_width as i32,
+                    img_height: shot.img_height as i32,
+                });
                 output = format!(
-                    "Snippet captured ({}, {}x{}, {} bytes). Screen origin=({},{}), region={}x{}. To click a visual pixel (ix,iy) in this snippet: x = {} + ix*{}/{}, y = {} + iy*{}/{}. {}",
+                    "Snippet captured ({}, {}x{}, {} bytes). Screen origin=({},{}), region={}x{}. EASIEST & EXACT (no math needed): pass image pixels directly as click {{\"ix\":X,\"iy\":Y}} or annotate_screen {{\"img_rect\":[x1,y1,x2,y2],\"label\":\"...\"}} — BUA Dive converts automatically! (Or manual screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.) {}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,
@@ -2307,7 +2421,175 @@ impl ToolExecutor {
                     .get("append")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let items = parse_annotation_args(args, last_snap)?;
+                let shot_tr = *self.last_shot.lock();
+                // If `name` was requested and isn't in the capped 82-node `last_snap` (e.g. GitHub
+                // right-sidebar "Releases"), do one fast <35ms deep live UIA lookup first!
+                let mut enriched_snap: Option<UiSnapshot> = None;
+                let direct_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(nm) = direct_name {
+                    let missing = last_snap.is_none_or(|s| s.find_node(None, Some(nm)).is_none());
+                    if missing && window != 0 {
+                        if let Ok(found) = self
+                            .uia
+                            .query_controls(
+                                window,
+                                vec![
+                                    "link".into(),
+                                    "btn".into(),
+                                    "text".into(),
+                                    "group".into(),
+                                    "item".into(),
+                                    "tab".into(),
+                                ],
+                                Some(nm.to_string()),
+                                12,
+                            )
+                            .await
+                        {
+                            if !found.is_empty() {
+                                let mut s = last_snap.cloned().unwrap_or_default();
+                                for n in found {
+                                    if !n.rect.is_empty() {
+                                        s.nodes.push(n);
+                                    }
+                                }
+                                enriched_snap = Some(s);
+                            }
+                        }
+                    }
+                }
+                let snap_for_parse = enriched_snap.as_ref().or(last_snap);
+                let visual_target = args
+                    .get("visual")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut items = match parse_annotation_args(args, snap_for_parse, shot_tr) {
+                    Ok(parsed) => parsed,
+                    Err(parse_err) => {
+                        if cfg.local_reflex_enabled
+                            && buadive_providers::discover_dive_vision().has_vision()
+                        {
+                            if let Some(vis_desc) = visual_target.or(direct_name) {
+                                let win_rect = snap_for_parse
+                                    .map(|s| {
+                                        (
+                                            s.window.rect.left,
+                                            s.window.rect.top,
+                                            s.window.rect.right,
+                                            s.window.rect.bottom,
+                                        )
+                                    })
+                                    .filter(|r| r.2 > r.0 && r.3 > r.1);
+                                if let Some(((gx, gy), _ms, _zoomed)) =
+                                    ground_visual_foveated(vis_desc, win_rect).await
+                                {
+                                    let top_color = args
+                                        .get("color")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string())
+                                        .or_else(|| Some("cyan".to_string()));
+                                    let lbl = args
+                                        .get("label")
+                                        .or_else(|| args.get("text"))
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| vis_desc.to_string());
+                                    vec![AnnotationItem::Box {
+                                        x: gx - 56,
+                                        y: gy - 20,
+                                        width: 112,
+                                        height: 40,
+                                        color: top_color,
+                                        label: Some(lbl),
+                                        fill_alpha: args
+                                            .get("fill_alpha")
+                                            .and_then(|v| v.as_u64())
+                                            .map(|v| v as u8),
+                                    }]
+                                } else {
+                                    return Err(parse_err);
+                                }
+                            } else {
+                                return Err(parse_err);
+                            }
+                        } else {
+                            return Err(parse_err);
+                        }
+                    }
+                };
+
+                // Precision UIA snap: when a visual highlight box carries a short UI label (like
+                // "Releases" or "Releases (6)") that was past the 82-node snapshot cap, query live
+                // UIA and snap the box to the exact real element rect if found nearby (<600px) so
+                // LLM mental-math or 480p-grid offsets drop to 0 pixels!
+                let used_explicit_uia = args.get("id").is_some() || direct_name.is_some();
+                if !used_explicit_uia && window != 0 && items.len() == 1 {
+                    if let AnnotationItem::Box {
+                        ref mut x,
+                        ref mut y,
+                        ref mut width,
+                        ref mut height,
+                        ref label,
+                        ..
+                    } = items[0]
+                    {
+                        if let Some(kw) = label.as_deref().and_then(extract_annotation_uia_keyword)
+                        {
+                            if let Ok(found) = self
+                                .uia
+                                .query_controls(
+                                    window,
+                                    vec![
+                                        "link".into(),
+                                        "btn".into(),
+                                        "text".into(),
+                                        "group".into(),
+                                        "item".into(),
+                                        "tab".into(),
+                                    ],
+                                    Some(kw.clone()),
+                                    12,
+                                )
+                                .await
+                            {
+                                let box_cx = *x + *width / 2;
+                                let box_cy = *y + *height / 2;
+                                let kw_low = kw.to_ascii_lowercase();
+                                // Prefer a matching control whose center is closest to the visual box
+                                // (within 600px so we never jump to an unrelated link in a far header!).
+                                if let Some(best) = found
+                                    .into_iter()
+                                    .filter(|n| {
+                                        !n.rect.is_empty()
+                                            && n.rect.width() >= 12
+                                            && n.rect.height() >= 10
+                                            && n.name.to_ascii_lowercase().contains(&kw_low)
+                                    })
+                                    .filter_map(|n| {
+                                        let (nx, ny) = n.center();
+                                        let dist =
+                                            ((nx - box_cx) as f64).hypot((ny - box_cy) as f64);
+                                        (dist <= 600.0).then_some((dist, n))
+                                    })
+                                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                                    .map(|(_, n)| n)
+                                {
+                                    let pad = 8;
+                                    *x = best.rect.left - pad;
+                                    *y = best.rect.top - pad;
+                                    *width = (best.rect.width() + pad * 2).max(28);
+                                    *height = (best.rect.height() + pad * 2).max(24);
+                                }
+                            }
+                        }
+                    }
+                }
                 let anchor = items.first().and_then(|item| match item {
                     AnnotationItem::Box {
                         x,
@@ -2645,8 +2927,16 @@ impl ToolExecutor {
                     scope_str,
                     (shot.size_bytes + 512) / 1024
                 );
+                *self.last_shot.lock() = Some(ShotTransform {
+                    orig_left: shot.orig_left,
+                    orig_top: shot.orig_top,
+                    orig_width: shot.orig_width as i32,
+                    orig_height: shot.orig_height as i32,
+                    img_width: shot.img_width as i32,
+                    img_height: shot.img_height as i32,
+                });
                 output = format!(
-                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click a visual pixel (ix,iy) in this image, convert to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}{}",
+                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. EASIEST & EXACT (no math needed): pass image pixels directly as click {{\"ix\":X,\"iy\":Y}} or annotate_screen {{\"img_rect\":[x1,y1,x2,y2],\"label\":\"...\"}} — BUA Dive converts automatically! (Or manual screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.){}{}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,
@@ -4160,11 +4450,35 @@ fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<Sc
     None
 }
 
+fn extract_annotation_uia_keyword(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip trailing parenthetical counts like "Releases (6)" -> "Releases"
+    let base = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    let base = base
+        .strip_suffix(" section")
+        .or_else(|| base.strip_suffix(" button"))
+        .or_else(|| base.strip_suffix(" card"))
+        .or_else(|| base.strip_suffix(" area"))
+        .or_else(|| base.strip_suffix(" link"))
+        .unwrap_or(base)
+        .trim();
+    let wc = base.split_whitespace().count();
+    if base.len() >= 3 && wc >= 1 && wc <= 3 {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
 fn parse_single_annotation(
     obj: &Value,
     last_snap: Option<&UiSnapshot>,
     default_color: Option<&str>,
     default_label: Option<&str>,
+    shot_tr: Option<ShotTransform>,
 ) -> Option<Vec<AnnotationItem>> {
     let color = obj
         .get("color")
@@ -4272,7 +4586,68 @@ fn parse_single_annotation(
             color,
         }]),
         _ => {
-            // Also accept `[x1, y1, x2, y2]` under `rect` / `bbox` / `bounds` (common on Gemini models!)
+            // 1. Exact zero-math image-pixel rectangle `img_rect: [ix1, iy1, ix2, iy2]` or `ix, iy`!
+            if let Some(tr) = shot_tr {
+                if let Some(ir) = obj
+                    .get("img_rect")
+                    .or_else(|| obj.get("image_rect"))
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() == 4)
+                {
+                    let (x, y, w, h) = tr.to_screen_rect(
+                        ir[0].as_f64()?,
+                        ir[1].as_f64()?,
+                        ir[2].as_f64()?,
+                        ir[3].as_f64()?,
+                    );
+                    return Some(vec![AnnotationItem::Box {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        color,
+                        label,
+                        fill_alpha: obj
+                            .get("fill_alpha")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u8),
+                    }]);
+                }
+                if let (Some(ix), Some(iy)) = (
+                    obj.get("ix").and_then(|v| v.as_f64()),
+                    obj.get("iy").and_then(|v| v.as_f64()),
+                ) {
+                    let (x, y, w, h) = match (
+                        obj.get("iw")
+                            .or_else(|| obj.get("width"))
+                            .or_else(|| obj.get("w"))
+                            .and_then(|v| v.as_f64()),
+                        obj.get("ih")
+                            .or_else(|| obj.get("height"))
+                            .or_else(|| obj.get("h"))
+                            .and_then(|v| v.as_f64()),
+                    ) {
+                        (Some(iw), Some(ih)) => tr.to_screen_rect(ix, iy, ix + iw, iy + ih),
+                        _ => {
+                            let (sx, sy) = tr.to_screen_point(ix, iy);
+                            (sx - 60, sy - 24, 120, 48)
+                        }
+                    };
+                    return Some(vec![AnnotationItem::Box {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        color,
+                        label,
+                        fill_alpha: obj
+                            .get("fill_alpha")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u8),
+                    }]);
+                }
+            }
+            // 2. Screen-space `[x1, y1, x2, y2]` under `rect` / `bbox` / `bounds` (common on Gemini models!)
             if let Some(rect_arr) = obj
                 .get("rect")
                 .or_else(|| obj.get("bbox"))
@@ -4334,6 +4709,7 @@ fn parse_single_annotation(
 fn parse_annotation_args(
     args: &Value,
     last_snap: Option<&UiSnapshot>,
+    shot_tr: Option<ShotTransform>,
 ) -> Result<Vec<AnnotationItem>> {
     let mut out = Vec::new();
     let explicit_coords_used = args.get("id").is_none() && args.get("name").is_none();
@@ -4344,11 +4720,13 @@ fn parse_annotation_args(
         .and_then(|v| v.as_str());
     if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
         for item in items {
-            if let Some(parsed) = parse_single_annotation(item, last_snap, top_color, top_label) {
+            if let Some(parsed) =
+                parse_single_annotation(item, last_snap, top_color, top_label, shot_tr)
+            {
                 out.extend(parsed);
             }
         }
-    } else if let Some(parsed) = parse_single_annotation(args, last_snap, None, None) {
+    } else if let Some(parsed) = parse_single_annotation(args, last_snap, None, None, shot_tr) {
         out.extend(parsed);
     }
     if out.is_empty() {
@@ -5324,6 +5702,7 @@ mod tests {
         let ann = parse_annotation_args(
             &serde_json::json!({"id": "e18", "color": "green", "label": "setup.exe is here", "arrow": true}),
             Some(&snap),
+            None,
         )
         .unwrap();
         assert_eq!(ann.len(), 2); // Box + pointer Arrow!
@@ -5660,11 +6039,19 @@ fn annotate_screen_parses_rect_arrays_inherits_top_color_and_blocks_wrong_monito
     };
 
     // Gemini-style `rect: [x1, y1, x2, y2]` with top-level color inheritance
+    let tr = ShotTransform {
+        orig_left: -381,
+        orig_top: -2171,
+        orig_width: 3862,
+        orig_height: 2110,
+        img_width: 854,
+        img_height: 467,
+    };
     let args = serde_json::json!({
         "color": "#ffaa00",
         "items": [{"label": "Releases (6)", "rect": [2210, -960, 2620, -760]}]
     });
-    let parsed = parse_annotation_args(&args, Some(&upper_win)).unwrap();
+    let parsed = parse_annotation_args(&args, Some(&upper_win), Some(tr)).unwrap();
     assert_eq!(parsed.len(), 1);
     match &parsed[0] {
         AnnotationItem::Box {
@@ -5683,14 +6070,155 @@ fn annotate_screen_parses_rect_arrays_inherits_top_color_and_blocks_wrong_monito
         other => panic!("expected Box, got {other:?}"),
     }
 
+    // Zero-math `img_rect` converts exact 480p image pixels -> exact upper-monitor screen coords!
+    let img_args = serde_json::json!({
+        "img_rect": [570, 270, 665, 318],
+        "label": "Releases"
+    });
+    let img_parsed = parse_annotation_args(&img_args, Some(&upper_win), Some(tr)).unwrap();
+    match &img_parsed[0] {
+        AnnotationItem::Box {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => {
+            assert_eq!((*x, *y, *width, *height), (2197, -951, 429, 217));
+        }
+        other => panic!("expected Box, got {other:?}"),
+    }
+    assert_eq!(
+        extract_annotation_uia_keyword("Releases (6)").as_deref(),
+        Some("Releases")
+    );
+    assert_eq!(
+        extract_annotation_uia_keyword("Releases section").as_deref(),
+        Some("Releases")
+    );
+
     // Wrong-monitor unconverted positive coords on upper monitor MUST be rejected
     let oob = serde_json::json!({
         "items": [{"label": "1 star", "x": 608, "y": 55, "width": 61, "height": 17}]
     });
-    assert!(parse_annotation_args(&oob, Some(&upper_win)).is_err());
+    assert!(parse_annotation_args(&oob, Some(&upper_win), Some(tr)).is_err());
 }
 
-#[cfg(target_os = "linux")]
+/// Computes a clamped square native-pixel crop region (`crop_side x crop_side`) centered on
+/// `center` strictly inside `win_rect` (supports negative multi-monitor coordinates cleanly).
+fn compute_foveated_crop(
+    center: (i32, i32),
+    win_rect: (i32, i32, i32, i32),
+    crop_side: i32,
+) -> (i32, i32, i32, i32) {
+    let (wl, wt, wr, wb) = win_rect;
+    let ww = (wr - wl).max(1);
+    let wh = (wb - wt).max(1);
+    let cw = crop_side.clamp(64, ww);
+    let ch = crop_side.clamp(64, wh);
+    let mut left = center.0 - cw / 2;
+    let mut top = center.1 - ch / 2;
+    if left < wl {
+        left = wl;
+    }
+    if top < wt {
+        top = wt;
+    }
+    if left + cw > wr {
+        left = (wr - cw).max(wl);
+    }
+    if top + ch > wb {
+        top = (wb - ch).max(wt);
+    }
+    (left, top, left + cw, top + ch)
+}
+
+/// Two-stage foveated local visual grounding via `Dive-Vision-0.8B` (Skydive-style local hands):
+/// 1. Stage 1 (Coarse): captures a crisp `480p` foreground window frame and locates coarse `(cx, cy)`.
+/// 2. Stage 2 (1:1 Native Zoom): captures a crisp `448x448` lossless-scale region centered on `(cx, cy)`
+///    (when the window is larger than 560px) and refines `(fx, fy)` for sub-5px click/highlight accuracy!
+async fn ground_visual_foveated(
+    desc: &str,
+    hint_rect: Option<(i32, i32, i32, i32)>,
+) -> Option<((i32, i32), u64, bool)> {
+    let shot = tokio::task::spawn_blocking(|| {
+        capture_screenshot(ScreenResolution::P480, ScreenshotScope::Window, &[])
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let win_rect = (
+        shot.orig_left,
+        shot.orig_top,
+        shot.orig_left + shot.orig_width,
+        shot.orig_top + shot.orig_height,
+    );
+    let effective_rect = if shot.orig_width > 0 && shot.orig_height > 0 {
+        win_rect
+    } else {
+        hint_rect?
+    };
+    let (coarse_pt, ms1) = tokio::time::timeout(
+        Duration::from_millis(1600),
+        buadive_providers::shared_onejev().locate_visual_point(
+            desc,
+            &shot.base64_data,
+            effective_rect,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()??;
+
+    // Stage 2: 1:1 native pixel crop refinement when the window is larger than our crop tile.
+    let win_w = effective_rect.2 - effective_rect.0;
+    let win_h = effective_rect.3 - effective_rect.1;
+    if win_w > 560 || win_h > 560 {
+        let crop_rect = compute_foveated_crop(coarse_pt, effective_rect, 448);
+        let scope = ScreenshotScope::Region {
+            left: crop_rect.0,
+            top: crop_rect.1,
+            width: crop_rect.2 - crop_rect.0,
+            height: crop_rect.3 - crop_rect.1,
+        };
+        if let Ok(Ok(zoom_shot)) = tokio::task::spawn_blocking(move || {
+            capture_screenshot(ScreenResolution::P480, scope, &[])
+        })
+        .await
+        {
+            if let Ok(Ok(Some((fine_pt, ms2)))) = tokio::time::timeout(
+                Duration::from_millis(1400),
+                buadive_providers::shared_onejev().locate_visual_point(
+                    desc,
+                    &zoom_shot.base64_data,
+                    crop_rect,
+                ),
+            )
+            .await
+            {
+                return Some((fine_pt, ms1 + ms2, true));
+            }
+        }
+    }
+    Some((coarse_pt, ms1, false))
+}
+
+#[test]
+fn foveated_crop_clamps_to_negative_multi_monitor_and_edge_bounds() {
+    // Upper-right negative-Y monitor [1920, -1080 .. 3840, 0]
+    let mon = (1920, -1080, 3840, 0);
+    // Near top-left corner: must stay strictly inside window bounds
+    let tl = compute_foveated_crop((1960, -1050), mon, 448);
+    assert_eq!(tl, (1920, -1080, 2368, -632));
+    // Near bottom-right corner: must not spill past bottom or right
+    let br = compute_foveated_crop((3810, -20), mon, 448);
+    assert_eq!(br, (3392, -448, 3840, 0));
+    // Center point: exact 448x448 tile around center
+    let mid = compute_foveated_crop((2880, -540), mon, 448);
+    assert_eq!(mid, (2656, -764, 3104, -316));
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 fn independent_target(nodes: &[UiNode], x: i32, y: i32) -> Result<Option<&UiNode>> {
     use buadive_uia::UiAction;
     let mut candidates = nodes.iter().filter(|node| {
@@ -5717,7 +6245,7 @@ fn independent_target(nodes: &[UiNode], x: i32, y: i32) -> Result<Option<&UiNode
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 fn independent_click_respects_hit_bounds_and_protection() {
     let button = UiNode {
         id: "button".into(),

@@ -14,7 +14,8 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 
 pub(super) use buadive_cursor::panel::escape_down;
 
-const FRAME: Duration = Duration::from_millis(16);
+static DISPLAY_HZ: AtomicU32 = AtomicU32::new(60);
+pub(super) static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
 // Only poll between frames on multi-display setups. Keep the slower refresh for
 // display reconfiguration, menu bar changes and single-display desktops.
 const POINTER_CHECK: Duration = Duration::from_millis(100);
@@ -32,7 +33,9 @@ enum Input {
     ToggleMode,
     Hover(f64, f64),
     Leave,
-    Click(f64, f64),
+    Down(f64, f64),
+    Drag(bool),
+    Up(f64, f64, bool),
 }
 
 static INPUT: OnceLock<Sender<Input>> = OnceLock::new();
@@ -40,7 +43,7 @@ static BACKING_SCALE: AtomicU32 = AtomicU32::new(0);
 // Keep the panel placement in sync with the rounded or flat pixels it displays.
 struct NotchFrame {
     pixels: Pixmap,
-    floating: bool,
+    lift: f32,
 }
 
 /// Only the newest frame matters when the main thread falls behind.
@@ -87,7 +90,18 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let (x, y) = self.top_left(event);
-            send(Input::Click(x, y));
+            send(Input::Down(x, y));
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            send(Input::Drag(self.inside(event)));
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            let (x, y) = self.top_left(event);
+            send(Input::Up(x, y, self.inside(event)));
         }
 
         #[unsafe(method(rightMouseUp:))]
@@ -98,6 +112,11 @@ define_class!(
 );
 
 impl NotchView {
+    fn inside(&self, event: &NSEvent) -> bool {
+        let at = self.convertPoint_fromView(event.locationInWindow(), None);
+        contains_pointer(self.bounds(), at)
+    }
+
     fn top_left(&self, event: &NSEvent) -> (f64, f64) {
         let at = self.convertPoint_fromView(event.locationInWindow(), None);
         (at.x, self.bounds().size.height - at.y)
@@ -210,10 +229,35 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         } else {
             next_check
         };
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        // Service a due frame even when the pointer event queue never empties.
+        let now = Instant::now();
+        if animating && now >= next_frame {
+            let moving = state_slot().lock().as_mut().is_some_and(|st| {
+                st.scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
+                st.motion.moving()
+            });
+            let hz = DISPLAY_HZ.load(Ordering::Relaxed);
+            let interval =
+                Duration::from_secs_f64(1. / f64::from(if moving { hz } else { hz.min(60) }));
+            next_frame += interval;
+            if next_frame <= now {
+                next_frame = now + interval;
+            }
+            next_check = now + IDLE_CHECK;
+            tick_notch_animation(Window);
+            // A slow paint must not starve clicks or wake events.
+            for input in rx.try_iter().take(16) {
+                handle(input);
+            }
+            continue;
+        }
+        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
             Ok(input) => handle(input),
             Err(RecvTimeoutError::Timeout) => {
-                if !animating && Instant::now() < next_check {
+                if animating {
+                    continue;
+                }
+                if Instant::now() < next_check {
                     if buadive_cursor::input::is_synthetic_pointer_active()
                         || FOLLOW_BOUNDS
                             .lock()
@@ -226,12 +270,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
                     st.scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
                 }
                 next_check = Instant::now() + IDLE_CHECK;
-                if animating {
-                    next_frame = Instant::now() + FRAME;
-                    tick_notch_animation(Window);
-                } else {
-                    render_and_present(Window);
-                }
+                render_and_present(Window);
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
@@ -245,13 +284,30 @@ fn handle(input: Input) {
         Input::ToggleMode => toggle_notch_mode(Window),
         Input::Wake => {
             if let Some(st) = state_slot().lock().as_mut() {
-                st.last_tick = Instant::now();
-                ensure_timer(Window, st, true);
+                start_animation(Window, st);
             }
         }
-        Input::Click(x, y) => {
+        Input::Down(x, y) => {
             let (x, y) = pixels(x, y);
-            handle_notch_click(Window, x, y);
+            notch_button(Window, ButtonPhase::Down, x, y);
+        }
+        Input::Drag(inside) => {
+            if let Some(st) = state_slot().lock().as_mut() {
+                drag_preview(Window, st, inside);
+            }
+        }
+        Input::Up(x, y, inside) => {
+            let (x, y) = pixels(x, y);
+            notch_button(
+                Window,
+                if inside {
+                    ButtonPhase::Up
+                } else {
+                    ButtonPhase::Cancel
+                },
+                x,
+                y,
+            );
         }
         Input::Hover(x, y) => {
             let (x, y) = pixels(x, y);
@@ -302,11 +358,11 @@ pub(super) fn hide(_: Window) {
     });
 }
 
-pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, floating: bool) {
+pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32) {
     let scale = scale.max(1.0);
     let frame = NotchFrame {
         pixels: frame.clone(),
-        floating,
+        lift,
     };
     if NEXT_FRAME.lock().replace((frame, scale)).is_some() {
         return; // The main thread has yet to draw the frame this one replaces.
@@ -318,13 +374,21 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, floating: bool) {
         let Some(screen) = pointer_screen(mtm) else {
             return;
         };
+        DISPLAY_HZ.store(
+            screen.maximumFramesPerSecond().clamp(30, 120) as u32,
+            Ordering::Relaxed,
+        );
+        REDUCE_MOTION.store(
+            objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
+            Ordering::Relaxed,
+        );
         let backing = (screen.backingScaleFactor() as f32).max(1.0);
         if BACKING_SCALE.swap(backing.to_bits(), Ordering::Relaxed) != backing.to_bits() {
             wake();
         }
         let NotchFrame {
             pixels: frame,
-            floating,
+            lift,
         } = frame;
         let Some(image) = image_from_pixmap(&frame) else {
             return;
@@ -335,11 +399,7 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, floating: bool) {
         );
         let bounds = screen.frame();
         let camera = screen.safeAreaInsets().top;
-        let inset = if floating {
-            floating_inset(bounds, screen.visibleFrame(), camera)
-        } else {
-            camera
-        };
+        let inset = notch_inset(bounds, screen.visibleFrame(), camera, lift);
         let rect = below_camera(bounds, inset, size);
         UI.with_borrow(|ui| {
             if let Some((panel, _)) = ui {
@@ -350,6 +410,10 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, floating: bool) {
             }
         });
     });
+}
+
+fn notch_inset(screen: NSRect, visible: NSRect, camera: f64, lift: f32) -> f64 {
+    camera + (floating_inset(screen, visible, camera) - camera) * f64::from(lift)
 }
 
 fn floating_inset(screen: NSRect, visible: NSRect, camera: f64) -> f64 {
@@ -453,7 +517,9 @@ mod tests {
     fn floating_clears_menu_and_camera_even_with_a_dock() {
         let screen = NSRect::new(NSPoint::new(0., 100.), NSSize::new(1512., 982.));
         let visible = NSRect::new(NSPoint::new(0., 160.), NSSize::new(1512., 885.));
-        assert_eq!(floating_inset(screen, visible, 32.), 47.);
+        assert_eq!(notch_inset(screen, visible, 32., 0.), 32.);
+        assert_eq!(notch_inset(screen, visible, 32., 0.5), 39.5);
+        assert_eq!(notch_inset(screen, visible, 32., 1.), 47.);
         assert_eq!(floating_inset(screen, visible, 0.), 47.);
         assert_eq!(floating_inset(screen, screen, 32.), 42.);
         assert_eq!(floating_inset(screen, screen, 0.), 10.);

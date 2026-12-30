@@ -26,7 +26,7 @@ enum Input {
     Stop,
     Hover(f64, f64),
     Leave,
-    Click(f64, f64),
+    Button(ButtonPhase, f64, f64),
 }
 
 static INPUT: OnceLock<Sender<Input>> = OnceLock::new();
@@ -83,7 +83,9 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         };
         match kind {
             "hover" => send(Input::Hover(num(), num())),
-            "click" => send(Input::Click(num(), num())),
+            "down" => send(Input::Button(ButtonPhase::Down, num(), num())),
+            "up" => send(Input::Button(ButtonPhase::Up, num(), num())),
+            "cancel" => send(Input::Button(ButtonPhase::Cancel, 0., 0.)),
             "mode" => send(Input::ToggleMode),
             "leave" => send(Input::Leave),
             _ => {}
@@ -138,18 +140,21 @@ fn handle(input: Input) {
                 ensure_timer(Window, st, true);
             }
         }
-        Input::Click(x, y) => {
+        Input::Button(phase, x, y) => {
             let (x, y) = pixels(x, y);
-            handle_notch_click(Window, x, y);
+            notch_button(Window, phase, x, y);
         }
         Input::Hover(x, y) => {
             let (x, y) = pixels(x, y);
             hover(|st| {
                 st.tracking_mouse = true;
+                let inside = inside_notch(st, x, y);
+                drag_preview(Window, st, inside);
                 update_hover(st, x, y);
             });
         }
         Input::Leave => hover(|st| {
+            drag_preview(Window, st, false);
             st.tracking_mouse = false;
             st.hovered_row = None;
             st.hovered_stop = false;
@@ -184,13 +189,9 @@ pub(super) fn hide(_: Window) {
         p.set_visible(false)
     }
 }
-pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, floating: bool) {
+pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32) {
     if let Some(p) = PANEL.get() {
-        let gap = if floating {
-            (FLOATING_GAP * scale).round() as i32
-        } else {
-            0
-        };
+        let gap = (FLOATING_GAP * scale * lift).round() as i32;
         p.present(0, gap, frame, 1.0)
     }
 }

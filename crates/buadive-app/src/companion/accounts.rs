@@ -145,7 +145,7 @@ pub(super) fn controls(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: 
     let confirm = s.signout_confirm.as_ref() == Some(&kind);
     let busy = s.connecting.is_some() || s.live_status.running || s.test_running;
     if p.kind.is_byok() || p.signed_in != Some(true) || s.connecting.as_ref() == Some(&kind) {
-        actions = actions.child(provider_button(s, p, k, prefix));
+        actions = actions.child(super::providers::provider_button(s, p, k, prefix));
     }
     if p.installed
         && p.outdated.is_none()

@@ -57,3 +57,19 @@ The endpoint must return a JSON object containing a string `text` field, matchin
 Microphone capture and local VAD continue on the capture thread while remote transcription runs on a dedicated worker. Completed utterances are sent through a bounded queue (two waiting jobs); if the provider is too slow and the queue is full, the newest utterance is dropped and the Voice status reports the condition instead of allowing audio memory to grow without bound.
 
 This endpoint integration is **batch transcription**, not live token/audio streaming. A transcript becomes available after VAD closes the utterance and the provider responds. Providers that expose a separate streaming speech API will need a dedicated streaming adapter; an OpenAI-compatible multipart endpoint alone does not imply streaming support.
+
+## Troubleshooting
+
+- **401/403:** the environment variable is missing, empty, or holds a key the provider rejects. Set it, then restart BUADive so the process inherits it.
+- **404:** the endpoint must be the full transcription URL (ending in `/v1/audio/transcriptions` for OpenAI-compatible providers), not just the provider base URL.
+- **Timeouts:** raise `custom_stt_api.timeout_secs` in the config (clamped to 1–600) or check network/provider latency.
+- **Empty or missing transcript:** the provider must return JSON with a string `text` field; other response shapes are rejected.
+- Use **Test connection** in Settings → Voice to verify endpoint, model, and key before relying on dictation. Note it submits a short silent WAV, which some providers may bill or reject.
+
+## Tests
+
+```bash
+cargo test -p buadive-voice custom_stt
+```
+
+The automated tests use a local mock HTTP server and need no real API key. A live-provider smoke test has not been performed by the automated suite; verify with your own provider credentials.

@@ -233,6 +233,8 @@ async fn unreachable_endpoint_blocks_local_launch_with_clear_network_diagnosis()
     cfg.byok.openai_api_key = "test-key".into();
     cfg.animate_cursor = false;
     cfg.network_health_monitoring = false;
+    // Allow hardware wheel scroll against whatever foreground window is active in CI/desktop.
+    cfg.pointer_independent_mode = false;
 
     let out = harness
         .run_task("Open Calculator", cfg, None)
@@ -278,6 +280,8 @@ async fn warm_mini_actions_execute_locally_with_zero_model_calls_and_fast_latenc
     cfg.byok.openai_api_key = "test-key".into();
     cfg.animate_cursor = false;
     cfg.network_health_monitoring = false;
+    // Allow hardware wheel scroll against whatever foreground window is active in CI/desktop.
+    cfg.pointer_independent_mode = false;
 
     // Seed warm ReadinessCache (simulating an active GUI session where readiness is already verified)
     let account = cfg.account_id(&cfg.provider);
@@ -761,6 +765,8 @@ async fn steps_run_after(follow_up: &str) -> (usize, String) {
     cfg.byok.openai_api_key = "test-key".into();
     cfg.animate_cursor = false;
     cfg.network_health_monitoring = false;
+    // Allow hardware wheel scroll against whatever foreground window is active in CI/desktop.
+    cfg.pointer_independent_mode = false;
     providers
         .for_account(cfg.account_id(&cfg.provider))
         .mark_ready(

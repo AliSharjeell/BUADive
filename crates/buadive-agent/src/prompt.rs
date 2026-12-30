@@ -19,13 +19,13 @@ TOOLS (use exact schema):
 - switch_tab {target,fallback_url?,fallback_app?} (ALWAYS use for "go back to <site/app>" / returning to open TABS or OPEN windows; NEVER use alt+left for named targets)
 - open_app {app,args?} | list_apps {query?} | open_path {path} | list_files {path,query?,sort?} | read_file {path}
 - list_windows {} | window_control {action:"focus|minimize|maximize|restore|close",title}
-- click {id?,name?,x?,y?,double?,right?,number?} | type_text {text,id?,clear?,press_enter?} | toggle {id?,name?} | select {id?,name?} | expand {id?,expand?}
+- click {id?,name?,visual?,x?,y?,double?,right?,number?} | type_text {text,id?,clear?,press_enter?} | toggle {id?,name?} | select {id?,name?} | expand {id?,expand?}
 - hotkey {keys,x?,y?} | scroll {direction:"down|up|left|right",amount (notches: 2=little,3=normal,6=lot),id?,name?,x?,y?}
 - drag {from_x?,from_y?,to_x?,to_y?,dx?,dy?,button?,modifiers?,hold_ms?,duration_ms?,easing?,relative?} | hold_key {key,duration_ms} | relative_move {dx,dy,duration_ms?,easing?}
 - drag_drop {from_id?,from_ids?,from_name?,from_names?,from_points?,to_window?,to_id?,to_name?,to_x?,to_y?} (real OS drag-and-drop for 1 or multiple files without copy/paste! Handles multi-selection internally — NEVER manually click or hold_key files beforehand; omit to_window for same-window drags!) | clipboard_copy_files {paths,paste?,as_image?}
 - draw_strokes {strokes?,shapes?,smooth?} | clipboard_read {max_chars?} | clipboard_write {text,paste?,x?,y?}
 - snippet {window?,crop?,max_width?,attach?,x?,y?,width?,height?,resolution?,copy_to_clipboard?,save_path?}
-- annotate_screen {id?,name?,color?,label?,duration_ms?,items?} | clear_annotations {} | app_control {action:"stop_listening|hide_notch|show_notch|open_window"}
+- annotate_screen {id?,name?,visual?,color?,label?,duration_ms?,items?} | clear_annotations {} | app_control {action:"stop_listening|hide_notch|show_notch|open_window"}
 - wait {wait_for_button?,wait_for?,wait_gone?,watch_id?,watch_name?,current_value?,watch_text?,until_change?,ms?}
 - inspect {} | screenshot {resolution:"96p|144p|240p|360p|480p|720p",scope?,region?,som?}
 - memory_save {kind,key,content} | memory_search {query} | memory_read {file} | done {summary}
@@ -39,6 +39,7 @@ CORE RULES:
 - NO BLIND REPEATED CLICKS: If a coordinate click produces `[CV: no visual screen change]` or you haven't visually seen the current board/canvas yet (e.g. Chess.com after matchmaking), IMMEDIATELY call `screenshot(resolution="360p")` before clicking again — NEVER repeat blind coordinates! When asked to play "online" / "human" / "guest", NEVER click "Play Bots"!
 - COPY/PASTE URLS: Before copying or pasting a requested video/page link, verify you are actually ON that specific page (never paste a homepage like youtube.com when a specific video was asked). In Google Docs, once DOM shows "Document status: Saving" or "Saved" after Ctrl+V, paste succeeded — do NOT paste again!
 - On `[LIVE PARTIAL SPEECH]`, act ONLY on clear reversible clauses; never type filler or send/delete/submit on partial speech.
+- `[LIVE EYES]` (Dive-Vision local visual stream): When `[LIVE EYES]` is present in the turn context, trust it alongside UIA DOM instead of calling `screenshot` unless you need exact tiny text or pixel-level drawing review. Use `click {"visual":"..."}` or `annotate_screen {"visual":"..."}` to delegate non-UIA visual targets directly to local 2-stage zoom hands!
 - Check `[OBS ... dt=Xms state=checking]`: if `dt<900ms`, do not double-toggle or panic-retry while UI settles.
 - Batch independent deterministic actions, and ONLY append `{"tool":"done","args":{"summary":"..."}}` when EVERY requested step in the user's goal has already executed — NEVER append `done` right after `open_url`, `switch_tab`, `open_app`, `inspect`, or `screenshot` when more actions remain (and never before verifying drawings/3D)! Keep `(x,y)` inside `WIN` bounds. Answer direct questions with `{"done":"..."}`."#;
 

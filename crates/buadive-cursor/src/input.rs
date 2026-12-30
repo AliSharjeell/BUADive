@@ -140,7 +140,7 @@ pub fn ensure_foreground_pointer_allowed(
 ) -> Result<()> {
     if pointer_independent_mode {
         return Err(anyhow!(
-            "Pointer-independent mode is enabled: '{}' requires moving the real pointer. Enable foreground pointer gestures in Settings to allow it.",
+            "Pointer-independent mode is enabled: '{}' requires moving the real pointer. To allow it, turn off Keep my mouse free in Settings > Controls.",
             action
         ));
     }

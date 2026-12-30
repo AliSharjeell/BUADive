@@ -564,7 +564,7 @@ fn usable_candidate(command: &str, path: &Path) -> bool {
 pub fn winget_package(command: &str) -> Option<&'static str> {
     Some(match command {
         "codex" => "OpenAI.Codex",
-        "agy" => "Google.AntigravityCLI",
+        "agy" | "antigravity" => "Google.AntigravityCLI",
         "claude" => "Anthropic.ClaudeCode",
         "opencode" => "Anomaly.OpenCode",
         "llama-server" => "ggml.llamacpp",
@@ -578,15 +578,38 @@ pub fn winget_package(command: &str) -> Option<&'static str> {
 /// keeps its original name (Codex ships as `codex-x86_64-pc-windows-msvc.exe`).
 fn resolve_winget_package(command: &str, packages: &Path) -> Option<PathBuf> {
     let prefix = format!("{}_", winget_package(command)?);
-    let names = [
-        format!("{command}.exe"),
-        format!("{command}-{}-pc-windows-msvc.exe", std::env::consts::ARCH),
-    ];
+    // Some packages ship the binary under an alias or product name rather than the
+    // short command name (Google.AntigravityCLI can ship `antigravity.exe` or place
+    // the binary inside a nested `bin\` folder, #68).
+    let folder = prefix
+        .trim_end_matches('_')
+        .rsplit('.')
+        .next()
+        .unwrap_or(command);
+    let mut stems = vec![command.to_string(), folder.to_string()];
+    match command {
+        "agy" => stems.push("antigravity".into()),
+        "antigravity" => stems.push("agy".into()),
+        _ => {}
+    }
+    let mut names = Vec::with_capacity(stems.len() * 2);
+    for stem in stems {
+        names.push(format!("{stem}.exe"));
+        names.push(format!(
+            "{stem}-{}-pc-windows-msvc.exe",
+            std::env::consts::ARCH
+        ));
+    }
     std::fs::read_dir(packages)
         .ok()?
         .flatten()
         .filter(|dir| dir.file_name().to_string_lossy().starts_with(&prefix))
-        .flat_map(|dir| names.iter().map(move |name| dir.path().join(name)))
+        .flat_map(|dir| {
+            let root = dir.path();
+            names
+                .iter()
+                .flat_map(move |name| [root.join(name), root.join("bin").join(name)])
+        })
         .find(|path| usable_candidate(command, path))
 }
 
@@ -614,6 +637,11 @@ fn install_dirs() -> Vec<PathBuf> {
         PathBuf::from(&local_app).join(r"Microsoft\WindowsApps"),
         PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"WinGet\Links"),
         PathBuf::from(&local_app).join("agy").join("bin"),
+        PathBuf::from(&local_app)
+            .join("Programs")
+            .join("agy")
+            .join("bin"),
+        PathBuf::from(&userprofile).join(".gemini").join("bin"),
         PathBuf::from(&appdata).join("npm"),
         PathBuf::from(&userprofile).join(".grok").join("bin"),
         PathBuf::from(&userprofile).join(".local").join("bin"),
@@ -1450,8 +1478,28 @@ mod tests {
             &format!("codex-{}-pc-windows-msvc.exe", std::env::consts::ARCH),
         );
         let agy = add("Google.AntigravityCLI", "agy.exe");
+        let antigravity = add("Google.AntigravityCLI", "antigravity.exe");
         assert_eq!(resolve_winget_package("codex", &root), Some(codex));
-        assert_eq!(resolve_winget_package("agy", &root), Some(agy));
+        assert_eq!(resolve_winget_package("agy", &root), Some(agy.clone()));
+        assert_eq!(
+            resolve_winget_package("antigravity", &root),
+            Some(antigravity.clone())
+        );
+        // When the WinGet package only ships `antigravity.exe` (or nested `bin\antigravity.exe`),
+        // looking up `"agy"` must still resolve it (#68).
+        std::fs::remove_file(&agy).unwrap();
+        assert_eq!(
+            resolve_winget_package("agy", &root),
+            Some(antigravity.clone())
+        );
+        std::fs::remove_file(&antigravity).unwrap();
+        let nested_dir = root
+            .join("Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe")
+            .join("bin");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let nested_exe = nested_dir.join("antigravity.exe");
+        std::fs::write(&nested_exe, "").unwrap();
+        assert_eq!(resolve_winget_package("agy", &root), Some(nested_exe));
         assert_eq!(resolve_winget_package("claude", &root), None);
         std::fs::remove_dir_all(root).unwrap();
     }

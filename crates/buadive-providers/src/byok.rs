@@ -13,9 +13,25 @@ const MAX_BYOK_HISTORY_TURNS: usize = 10;
 struct ByokSession {
     model: String,
     system_prompt: String,
+    /// Stable conversation id for gateways that route by session (OpenCode Go's
+    /// `x-opencode-session` header), regenerated whenever the session resets.
+    session_id: String,
     /// Multi-turn `(user_text, assistant_text)` history (prior images omitted to keep payloads fast
     /// while preserving full step memory and prompt prefix KV-cache!).
     turns: Vec<(String, String)>,
+}
+
+/// OpenCode's gateway (zen/go) routes by a stable per-conversation session header.
+pub(crate) fn is_opencode_gateway(base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "opencode.ai" || h.ends_with(".opencode.ai"))
+}
+
+/// Identifies BUA Dive to gateways that ask clients to send their own user agent.
+pub(crate) fn buadive_user_agent() -> String {
+    format!("buadive/{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Persistent HTTP/2 keep-alive BYOK client with multi-turn session history, Anthropic prompt
@@ -171,7 +187,10 @@ impl WarmByokClient {
         };
         let empty: Vec<(String, String)> = Vec::new();
         let (raw_text, _) = match kind {
-            ProviderKind::OpenAiByok => self.send_openai(byok, &req, &empty, None).await?,
+            ProviderKind::OpenAiByok => {
+                let session = format!("ses_{}", uuid::Uuid::new_v4().simple());
+                self.send_openai(byok, &req, &empty, &session, None).await?
+            }
             ProviderKind::AnthropicByok => self.send_anthropic(byok, &req, &empty, None).await?,
             ProviderKind::FreebuffByok => crate::freebuff::send(byok, &req, &empty).await?,
             ProviderKind::GeminiByok => self.send_gemini(byok, &req, &empty, None).await?,
@@ -188,7 +207,7 @@ impl WarmByokClient {
         delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<TurnResponse> {
         let started = Instant::now();
-        let history = {
+        let (history, session_id) = {
             let mut guard = self.sessions.lock().await;
             let entry = guard.entry(kind.clone()).or_default();
             if req.new_session
@@ -198,14 +217,18 @@ impl WarmByokClient {
                 entry.model = req.model.clone();
                 entry.system_prompt = req.system_prompt.clone();
                 entry.turns.clear();
+                entry.session_id.clear();
             }
-            entry.turns.clone()
+            if entry.session_id.is_empty() {
+                entry.session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
+            }
+            (entry.turns.clone(), entry.session_id.clone())
         };
 
         let fut = async {
             match kind {
                 ProviderKind::OpenAiByok => {
-                    self.send_openai(byok, req, &history, delta_tx.as_ref())
+                    self.send_openai(byok, req, &history, &session_id, delta_tx.as_ref())
                         .await
                 }
                 ProviderKind::AnthropicByok => {
@@ -260,6 +283,7 @@ impl WarmByokClient {
         byok: &ByokConfig,
         req: &TurnRequest,
         history: &[(String, String)],
+        session_id: &str,
         delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<(String, String)> {
         let key = byok.openai_api_key.trim();
@@ -318,13 +342,16 @@ impl WarmByokClient {
             }
         }
 
-        let resp = self
+        let mut request = self
             .http
             .post(format!("{}/chat/completions", base))
             .bearer_auth(key)
-            .json(&body)
-            .send()
-            .await?;
+            .header("User-Agent", buadive_user_agent())
+            .json(&body);
+        if is_opencode_gateway(base) {
+            request = request.header("x-opencode-session", session_id);
+        }
+        let resp = request.send().await?;
         let resp = ensure_success(resp, key).await?;
 
         read_sse_or_json(resp, SseVendor::OpenAi, delta_tx).await
@@ -918,6 +945,17 @@ mod tests {
     use crate::types::ChatImage;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn opencode_gateway_uses_its_session_header() {
+        assert!(is_opencode_gateway(
+            "https://opencode.ai/inference/go/openai/v1"
+        ));
+        assert!(is_opencode_gateway("https://opencode.ai/zen/v1"));
+        assert!(!is_opencode_gateway("https://api.openai.com/v1"));
+        assert!(!is_opencode_gateway("https://notopencode.ai.example/v1"));
+        assert!(buadive_user_agent().starts_with("buadive/"));
+    }
 
     #[test]
     fn no_think_mode_maps_cleanly_for_openai_and_gemini() {

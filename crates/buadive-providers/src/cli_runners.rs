@@ -392,12 +392,18 @@ pub async fn run_byok_turn(
                 "temperature": 0.1
             });
             let key = byok.openai_api_key.trim();
-            let resp = http
+            let mut request = http
                 .post(format!("{}/chat/completions", base))
                 .bearer_auth(key)
-                .json(&body)
-                .send()
-                .await?;
+                .header("User-Agent", crate::byok::buadive_user_agent())
+                .json(&body);
+            if crate::byok::is_opencode_gateway(base) {
+                request = request.header(
+                    "x-opencode-session",
+                    format!("ses_{}", uuid::Uuid::new_v4().simple()),
+                );
+            }
+            let resp = request.send().await?;
             let resp: Value = crate::byok::ensure_success(resp, key).await?.json().await?;
             resp.pointer("/choices/0/message/content")
                 .and_then(|v| v.as_str())
@@ -531,6 +537,7 @@ pub async fn test_byok_connection(
             let resp = http
                 .get(format!("{}/models", base))
                 .bearer_auth(key)
+                .header("User-Agent", crate::byok::buadive_user_agent())
                 .send()
                 .await
                 .with_context(|| format!("Failed to reach {}/models", base))?;
@@ -554,16 +561,22 @@ pub async fn test_byok_connection(
                 } else {
                     model.trim()
                 };
-                let r2 = http
+                let mut ping = http
                     .post(format!("{}/chat/completions", base))
                     .bearer_auth(key)
+                    .header("User-Agent", crate::byok::buadive_user_agent())
                     .json(&json!({
                         "model": ping_model,
                         "max_tokens": 1,
                         "messages": [{ "role": "user", "content": "ok" }]
-                    }))
-                    .send()
-                    .await?;
+                    }));
+                if crate::byok::is_opencode_gateway(base) {
+                    ping = ping.header(
+                        "x-opencode-session",
+                        format!("ses_{}", uuid::Uuid::new_v4().simple()),
+                    );
+                }
+                let r2 = ping.send().await?;
                 if r2.status().is_success() {
                     return Ok(format!(
                         "Connected · {}ms ({})",

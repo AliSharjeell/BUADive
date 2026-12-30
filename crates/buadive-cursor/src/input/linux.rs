@@ -164,10 +164,16 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     focus_if_given(window)?;
     let _restore = RestorePointer::new();
     move_to(x, y)?;
-    if wayland::send(Event::Scroll(axis, sign * ticks.clamp(1, 100)))? {
-        return Ok(());
+    let count = ticks.clamp(1, 12);
+    for i in 0..count {
+        if !wayland::send(Event::Scroll(axis, sign))? {
+            DESKTOP.call::<()>(json!(["scroll", axis, sign]))?;
+        }
+        if i + 1 < count {
+            pause(8);
+        }
     }
-    DESKTOP.call(json!(["scroll", axis, sign * ticks.clamp(1, 100)]))
+    Ok(())
 }
 pub fn send_hotkey(combo: &str) -> Result<()> {
     require_access()?;
@@ -566,16 +572,19 @@ pub fn mouse_multi_drag_drop_tracked(
     }
     check_target(src_hwnd, first_x, first_y)?;
     focus_if_given(src_hwnd)?;
+    let ctrl_keys = parse_keys("ctrl")?;
     mouse_click(src_hwnd, first_x, first_y, false, false)?;
     pause(40);
     for &(px, py) in &points[1..] {
         check_target(src_hwnd, px, py)?;
-        let held = Held::press(MouseButton::Left, px, py, parse_keys("ctrl")?)?;
+        move_to(px, py)?;
+        pause(10);
+        let held = Held::press(MouseButton::Left, px, py, ctrl_keys.clone())?;
         pause(20);
         drop(held);
         pause(35);
     }
-    let &(drag_x, drag_y) = points.last().unwrap();
+    let &(drag_x, drag_y) = points.first().unwrap();
     mouse_drag_drop_tracked(src_hwnd, drag_x, drag_y, dst_hwnd, tx, ty, cursor)
 }
 

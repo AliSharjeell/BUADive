@@ -238,6 +238,29 @@ pub struct VisualCheckResult {
     pub elapsed_ms: u64,
 }
 
+/// Compact real-time visual scene summary from `Dive-Vision-0.8B` (Mode D continuous Eyes).
+#[derive(Debug, Clone)]
+pub struct LiveVisualEyeSummary {
+    pub summary: String,
+    pub elapsed_ms: u64,
+}
+
+/// Resolves `--image-max-tokens` for local `llama-server` vision prefill.
+/// Unified `Dive-Vision-0.8B` defaults to `768` (~2x sharper than v1's 384 cap so icons,
+/// star counts, tabs, and small labels stay legible without cloud screenshots).
+pub fn vision_max_tokens_for(is_unified_vision: bool) -> String {
+    if let Ok(raw) = std::env::var("BUADIVE_VISION_MAX_TOKENS") {
+        if let Ok(v) = raw.trim().parse::<u32>() {
+            return v.clamp(256, 2048).to_string();
+        }
+    }
+    if is_unified_vision {
+        "768".into()
+    } else {
+        "1024".into()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderedQuestion {
     pub id: String,
@@ -308,11 +331,7 @@ impl OneJevClient {
             .map(|n| (n.get() / 2).clamp(2, 8))
             .unwrap_or(4);
         let ngl = std::env::var("BUADIVE_LOCAL_NGL").unwrap_or_else(|_| "99".into());
-        let max_img_tokens = if status.is_unified_vision {
-            "384"
-        } else {
-            "1024"
-        };
+        let max_img_tokens = vision_max_tokens_for(status.is_unified_vision);
 
         let mut args = vec![
             "-m".to_string(),
@@ -322,7 +341,7 @@ impl OneJevClient {
             "--port".into(),
             port.to_string(),
             "--ctx-size".into(),
-            "4096".into(),
+            "6144".into(),
             "--parallel".into(),
             "1".into(),
             "-fa".into(),
@@ -647,6 +666,78 @@ impl OneJevClient {
             .await
     }
 
+    /// Mode D (`Dive-Vision-0.8B` Continuous Eyes): produces one ultra-compact factual scene
+    /// summary (`<=48` tokens, zero-think) from a live `480p` frame so ANY main model immediately
+    /// sees popups, loading spinners, visual icons/badges, and layout state in `0 ms` without
+    /// wasting a cloud screenshot turn!
+    pub async fn describe_screen_live(
+        &self,
+        win_title: &str,
+        goal_hint: &str,
+        img_base64: &str,
+    ) -> Result<LiveVisualEyeSummary> {
+        let (port, has_vision, media_marker) = self.ensure_running().await?;
+        if !has_vision {
+            return Err(anyhow!("Dive-Vision-0.8B mmproj not installed"));
+        }
+        let started = Instant::now();
+        let prompt_str = build_live_eyes_prompt(win_title, goal_hint, &media_marker);
+        let body = json!({
+            "prompt": {
+                "prompt_string": prompt_str,
+                "multimodal_data": [img_base64]
+            },
+            "n_predict": 52,
+            "temperature": 0.0,
+            "top_k": 1,
+            "cache_prompt": true,
+            "id_slot": 0,
+            "stop": ["<|im_end|>", "\n\n"]
+        });
+        let resp = self
+            .http
+            .post(format!("http://127.0.0.1:{port}/completion"))
+            .json(&body)
+            .send()
+            .await
+            .context("Dive-Vision live eyes /completion failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("Dive-Vision live eyes HTTP {status}: {err_body}"));
+        }
+        let val: Value = resp.json().await?;
+        let raw = val
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let clean = sanitize_live_eye_summary(raw);
+        if clean.is_empty() {
+            return Err(anyhow!("Dive-Vision live eyes returned empty summary"));
+        }
+        Ok(LiveVisualEyeSummary {
+            summary: clean,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Mode B Foveated Visual Hands helper: grounds a semantic visual target description to
+    /// exact `(x, y)` coordinates strictly inside `target_rect`. Used both on coarse `480p`
+    /// window frames and on Stage-2 1:1 native `448x448` zoom crops for sub-5px precision!
+    pub async fn locate_visual_point(
+        &self,
+        target_desc: &str,
+        img_base64: &str,
+        target_rect: (i32, i32, i32, i32),
+    ) -> Result<Option<((i32, i32), u64)>> {
+        let query = format!("click {}", target_desc.trim());
+        let reply = self
+            .infer_vision_ril(&query, true, img_base64, target_rect)
+            .await?;
+        Ok(extract_located_point(&reply.decision, target_rect).map(|pt| (pt, reply.elapsed_ms)))
+    }
+
     /// Pre-warms the shared server and pins the DOM system prompt into KV cache slot 0
     /// so the very first voice/reflex turn avoids cold-load and system-prompt prefill latency.
     pub async fn warm_up(&self) -> Result<()> {
@@ -721,6 +812,61 @@ impl OneJevClient {
 fn pick_free_loopback_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
+}
+
+const LIVE_EYES_SYSTEM_PROMPT: &str = "You are BUA Dive's fast local visual observer. \
+Describe the live desktop screen in ONE concise factual line (<=35 words, no markdown, no reasoning): \
+VIEW: <active page/app/view> | VISIBLE: <key visual controls, overlays, modals, canvases, or badges> | STATE: <ready|loading|popup|blocked>.";
+
+pub(crate) fn build_live_eyes_prompt(
+    win_title: &str,
+    goal_hint: &str,
+    media_marker: &str,
+) -> String {
+    let short_win: String = win_title.trim().chars().take(64).collect();
+    let short_goal: String = goal_hint.trim().chars().take(80).collect();
+    format!(
+        "<|im_start|>system\n{LIVE_EYES_SYSTEM_PROMPT}<|im_end|>\n\
+         <|im_start|>user\n{media_marker}\nWIN: \"{short_win}\"\nGOAL: \"{short_goal}\"<|im_end|>\n\
+         <|im_start|>assistant\n<think>\n\n</think>\n"
+    )
+}
+
+fn sanitize_live_eye_summary(raw: &str) -> String {
+    let collapsed = raw
+        .replace('\r', " ")
+        .replace('\n', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() || trimmed.starts_with('«') {
+        return String::new();
+    }
+    trimmed.chars().take(240).collect()
+}
+
+pub(crate) fn extract_located_point(
+    decision: &crate::ril::ReflexDecision,
+    rect: (i32, i32, i32, i32),
+) -> Option<(i32, i32)> {
+    let (l, t, r, b) = rect;
+    let extract_xy = |args: &Value| -> Option<(i32, i32)> {
+        let x = args.get("x").and_then(Value::as_i64)? as i32;
+        let y = args.get("y").and_then(Value::as_i64)? as i32;
+        (x >= l && x <= r && y >= t && y <= b).then_some((x, y))
+    };
+    match decision {
+        crate::ril::ReflexDecision::Actions { steps, .. } => steps.iter().find_map(|s| {
+            if matches!(s.step.tool.as_str(), "click" | "annotate_screen") {
+                extract_xy(&s.step.args)
+            } else {
+                None
+            }
+        }),
+        crate::ril::ReflexDecision::Confirm(sa) => extract_xy(&sa.step.args),
+        _ => None,
+    }
 }
 
 fn make_prompt_field(prompt_str: &str, png_base64: Option<&str>) -> Value {
@@ -975,5 +1121,20 @@ mod tests {
         let ans = assemble_answer("choice", &["aside".into(), "other".into()], &probs);
         assert_eq!(ans["choice"], "aside");
         assert!(ans["confidence"].as_f64().unwrap() > 0.95);
+    }
+
+    #[test]
+    fn dive_vision_uses_high_res_token_budget_and_extracts_bounded_visual_points() {
+        assert_eq!(vision_max_tokens_for(true), "768");
+        assert_eq!(vision_max_tokens_for(false), "1024");
+        let p = build_live_eyes_prompt("GitHub - BUADive", "highlight stars", "<__media__>");
+        assert!(p.contains("<__media__>") && p.ends_with("<think>\n\n</think>\n"));
+        let mut d = crate::ril::parse_reflex_ril("«click!500,250»").unwrap();
+        crate::ril::scale_normalized_vision_decision(&mut d, (100, 200, 1100, 1200));
+        assert_eq!(
+            extract_located_point(&d, (100, 200, 1100, 1200)),
+            Some((600, 450))
+        );
+        assert_eq!(extract_located_point(&d, (0, 0, 100, 100)), None);
     }
 }

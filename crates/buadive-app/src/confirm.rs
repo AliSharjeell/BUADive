@@ -94,6 +94,21 @@ impl ConfirmRequest {
     }
 }
 
+fn is_refusal(word: &str) -> bool {
+    matches!(
+        word,
+        "no" | "nope"
+            | "nah"
+            | "deny"
+            | "denied"
+            | "cancel"
+            | "stop"
+            | "abort"
+            | "reject"
+            | "don't"
+    )
+}
+
 /// Classifies a live spoken phrase heard while the confirmation card is active.
 #[allow(dead_code)]
 pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
@@ -130,6 +145,9 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
         return None;
     }
 
+    // Words left once the bypass phrases are taken out. "Don't ask again" is a bypass phrase,
+    // but the "don't" in "No, don't bypass" is a refusal.
+    let mut rest = clean.clone();
     for phrase in [
         "bypass all",
         "always allow",
@@ -140,26 +158,22 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
         "don't ask again",
         "do not ask again",
     ] {
-        if clean == phrase || clean.contains(phrase) {
-            return Some(ConfirmOutcome::BypassAll);
-        }
+        rest = rest.replace(phrase, " ");
+    }
+    if rest != clean {
+        let refused = rest
+            .split_whitespace()
+            .any(|t| is_refusal(t) || matches!(t, "not" | "never" | "dont"));
+        return Some(if refused {
+            ConfirmOutcome::Denied
+        } else {
+            ConfirmOutcome::BypassAll
+        });
     }
 
     let tokens: Vec<&str> = clean.split_whitespace().collect();
-    let has_deny = tokens.iter().any(|t| {
-        matches!(
-            *t,
-            "no" | "nope"
-                | "nah"
-                | "deny"
-                | "denied"
-                | "cancel"
-                | "stop"
-                | "abort"
-                | "reject"
-                | "don't"
-        )
-    }) || clean.contains("do not")
+    let has_deny = tokens.iter().any(|t| is_refusal(t))
+        || clean.contains("do not")
         || clean.contains("never mind")
         || clean.contains("nevermind");
     if has_deny {
@@ -1017,6 +1031,41 @@ mod tests {
             );
         }
         assert_eq!(classify_voice_approval("um let me see"), None);
+    }
+
+    #[test]
+    fn a_refusal_wins_over_a_bypass_phrase() {
+        for no in [
+            "No, don't bypass",
+            "Don't bypass all",
+            "Do not bypass permissions",
+            "Never bypass",
+            "Bypass? No!",
+            "Don't always allow",
+            "No, don’t always allow it",
+            "Don't stop asking",
+        ] {
+            assert_eq!(
+                classify_voice_approval(no),
+                Some(ConfirmOutcome::Denied),
+                "{no}"
+            );
+        }
+        // These contain "stop" or "don't" themselves, which is not a refusal.
+        for bypass in [
+            "Stop asking",
+            "Don't ask again",
+            "Do not ask again",
+            "Yes, don't ask again",
+            "Always allow, don't ask again",
+            "Bypass all and stop asking",
+        ] {
+            assert_eq!(
+                classify_voice_approval(bypass),
+                Some(ConfirmOutcome::BypassAll),
+                "{bypass}"
+            );
+        }
     }
 
     #[test]

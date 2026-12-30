@@ -104,7 +104,7 @@ impl Layout {
         }
         let mut pane = pane.child(composer.max_w(736.));
         if self.compact && self.height > 420. {
-            pane = pane.child(ultra_shortcut(s, k, "home-ultra-fast").w(164.));
+            pane = pane.child(super::shell::ultra_shortcut(s, k, "home-ultra-fast").w(164.));
         }
         pane
     }

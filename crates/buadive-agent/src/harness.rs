@@ -267,6 +267,10 @@ impl AgentHarness {
         if let Some(ref snap) = ctx.snapshot {
             self.record_snapshot_visit(snap);
         }
+        if cfg.local_reflex_enabled && buadive_providers::discover_dive_vision().has_vision() {
+            self.observer
+                .prewarm_visual_eyes_once(ctx.snapshot.as_ref());
+        }
     }
 
     /// Probes internet reachability/RTT and updates (or clears) the live network status badge
@@ -693,6 +697,12 @@ impl AgentHarness {
             }
         }
         self.observer.set_active(true);
+        self.observer.set_visual_eyes_active(
+            cfg.local_reflex_enabled
+                && pinned_hwnd.is_none()
+                && buadive_providers::discover_dive_vision().has_vision(),
+            &input.text,
+        );
         let _observer_guard = ObserverGuard(self.observer.clone());
 
         let account = cfg.account_id(&cfg.provider);
@@ -997,8 +1007,9 @@ impl AgentHarness {
                                 round,
                                 created_at: task_created_at,
                             });
-                            // Keep at most 1 paused task so multi-deep zombie stacks never resurface!
-                            while pending.len() > 1 {
+                            // Keep at most 2 paused tasks so nested detours resume cleanly while
+                            // 35s TTL + ephemeral/closed-app filters prevent zombie task stacks.
+                            while pending.len() > 2 {
                                 pending.remove(0);
                             }
                         }
@@ -2461,7 +2472,7 @@ impl AgentHarness {
             // Near-instant local Google Tic-Tac-Toe player (0 LLM calls per move, ~2s full game!)
             if input.is_final
                 && pinned_hwnd.is_none()
-                && !linux_independent
+                && !cfg.pointer_independent_mode
                 && crate::tictactoe::requested(&input.text)
                 && last_snap
                     .as_ref()
@@ -2520,7 +2531,7 @@ impl AgentHarness {
             // Route verified computer games before screenshot capture or provider startup.
             if input.is_final
                 && pinned_hwnd.is_none()
-                && !linux_independent
+                && !cfg.pointer_independent_mode
                 && crate::bot::requested(&input.text)
             {
                 if bot_game.is_none() {
@@ -2921,6 +2932,23 @@ impl AgentHarness {
                 turn_prompt.push_str(&tag);
                 turn_prompt.push('\n');
             }
+            if pending_images.is_empty() && cfg.local_reflex_enabled {
+                let fg_hwnd = last_snap.as_ref().map_or(0, |s| s.window.hwnd);
+                if let Some(eyes) = self
+                    .observer
+                    .fresh_visual_eyes(fg_hwnd, Duration::from_secs(5))
+                {
+                    turn_prompt.push_str(&format!(
+                        "[LIVE EYES (Dive-Vision · {}ms ago, {}ms infer)]: {}\n",
+                        eyes.captured_at.elapsed().as_millis(),
+                        eyes.infer_ms,
+                        eyes.summary,
+                    ));
+                }
+            }
+            if cfg!(windows) && cfg.pointer_independent_mode {
+                turn_prompt.push_str("Keep the user's mouse free. Prefer named UIA controls, set_value, select, toggle and accessible scroll. Avoid drags, drawing, hover and raw pointer clicks. If a control requires the mouse, report the limitation instead of retrying.\n");
+            }
             if linux_independent {
                 turn_prompt.push_str("Use named controls when available. For visual targets use click with screen x,y alone. Linux can use an independent touch tap on supported native Hyprland windows without moving the mouse. Avoid dragging, drawing and hover gestures. If a tap is unavailable, do not repeat it or guess using Tab, Enter or Find.\n");
             }
@@ -3086,9 +3114,9 @@ impl AgentHarness {
 
                             let reflex_res = if unified_vision_ready && uia_blind {
                                 // Mode B (`Dive-Vision-0.8B` local eyes): UIA-blind window (game/emulator/canvas)
-                                // -> capture one fast 360p frame and ground `click!x,y` / `annotate!x,y` locally!
+                                // -> capture one crisp 480p frame and ground `click!x,y` / `annotate!x,y` locally!
                                 if let Ok(shot) = buadive_cursor::capture_screenshot(
-                                    buadive_cursor::ScreenResolution::P360,
+                                    buadive_cursor::ScreenResolution::P480,
                                     buadive_cursor::ScreenshotScope::Window,
                                     &[],
                                 ) {
@@ -3135,7 +3163,7 @@ impl AgentHarness {
                                             buadive_providers::ReflexDecision::FindVisual(_)
                                         ) {
                                             if let Ok(shot) = buadive_cursor::capture_screenshot(
-                                                buadive_cursor::ScreenResolution::P360,
+                                                buadive_cursor::ScreenResolution::P480,
                                                 buadive_cursor::ScreenshotScope::Window,
                                                 &[],
                                             ) {
@@ -5763,7 +5791,9 @@ impl AgentHarness {
                                     .is_some_and(|s| !s.trim().is_empty())
                                 || planned.args.get("number").is_some()
                                 || (planned.args.get("x").is_some()
-                                    && planned.args.get("y").is_some());
+                                    && planned.args.get("y").is_some())
+                                || (planned.args.get("ix").is_some()
+                                    && planned.args.get("iy").is_some());
                             if !has_any_target {
                                 recovery_note = "Empty click {} is invalid. Pass an exact UIA id (e.g. \"e53\"), button name, or (x,y) coordinates from the latest screen.".into();
                                 break;

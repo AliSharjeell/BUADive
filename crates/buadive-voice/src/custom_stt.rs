@@ -133,6 +133,126 @@ mod tests {
         assert_eq!(wav.len(), 50);
     }
 
+    fn mock_server(
+        status: &str,
+        body: &str,
+        delay_ms: u64,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let body = body.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                    for line in head.lines() {
+                        if let Some(v) = line.strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if buf.len() >= pos + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        (format!("http://{addr}/v1/audio/transcriptions"), handle)
+    }
+
+    fn test_config(endpoint: String, key_env: &str) -> CustomSttApiConfig {
+        CustomSttApiConfig {
+            endpoint,
+            model: "whisper-test".into(),
+            language: Some("fa".into()),
+            api_key_env: key_env.into(),
+            timeout_secs: 5,
+            headers: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_transcription_sends_multipart_wav_auth_and_language() {
+        std::env::set_var("BUADIVE_TEST_STT_KEY_OK", "secret-test-key");
+        let (url, server) = mock_server("200 OK", r#"{"text":" سلام "}"#, 0);
+        let cfg = test_config(url, "BUADIVE_TEST_STT_KEY_OK");
+        let text = transcribe_pcm16k(&cfg, &[0.1, -0.1, 0.0]).await.unwrap();
+        assert_eq!(text, "سلام");
+        let request = server.join().unwrap();
+        assert!(
+            request.contains("authorization: Bearer secret-test-key"),
+            "{request}"
+        );
+        assert!(request.contains("multipart/form-data"));
+        assert!(request.contains("whisper-test"));
+        assert!(request.contains("fa"));
+        assert!(request.contains("utterance.wav"));
+        assert!(request.contains("RIFF"));
+    }
+
+    #[tokio::test]
+    async fn mock_http_error_is_reported() {
+        let (url, server) = mock_server("401 Unauthorized", r#"{"error":"bad key"}"#, 0);
+        let cfg = test_config(url, "BUADIVE_TEST_STT_KEY_MISSING");
+        let err = transcribe_pcm16k(&cfg, &[0.1])
+            .await
+            .unwrap_err()
+            .to_string();
+        server.join().unwrap();
+        assert!(err.contains("401"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mock_invalid_json_and_missing_text_fail() {
+        for body in ["not json", r#"{"result":"x"}"#] {
+            let (url, server) = mock_server("200 OK", body, 0);
+            let cfg = test_config(url, "BUADIVE_TEST_STT_KEY_MISSING");
+            assert!(transcribe_pcm16k(&cfg, &[0.1]).await.is_err());
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_timeout_fails() {
+        let (url, server) = mock_server("200 OK", r#"{"text":"late"}"#, 2000);
+        let mut cfg = test_config(url, "BUADIVE_TEST_STT_KEY_MISSING");
+        cfg.timeout_secs = 1;
+        assert!(transcribe_pcm16k(&cfg, &[0.1]).await.is_err());
+        let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn invalid_endpoint_and_empty_model_fail_without_request() {
+        let mut cfg = test_config(
+            "ftp://example.invalid/x".into(),
+            "BUADIVE_TEST_STT_KEY_MISSING",
+        );
+        assert!(transcribe_pcm16k(&cfg, &[0.1]).await.is_err());
+        cfg.endpoint = "http://127.0.0.1:9/v1/audio/transcriptions".into();
+        cfg.model = "  ".into();
+        assert!(transcribe_pcm16k(&cfg, &[0.1]).await.is_err());
+        assert!(transcribe_pcm16k(&cfg, &[]).await.is_err());
+    }
+
     #[test]
     fn wav_clamps_out_of_range_samples() {
         let wav = pcm16k_to_wav(&[2.0, -2.0]);

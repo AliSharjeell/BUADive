@@ -530,16 +530,19 @@ pub fn mouse_multi_drag_drop_tracked(
     }
     check_target(src_hwnd, first_x, first_y)?;
     focus_if_given(src_hwnd);
+    let cmd_keys = parse_keys("cmd")?;
     mouse_click(src_hwnd, first_x, first_y, false, false)?;
     pause(40);
     for &(px, py) in &points[1..] {
         check_target(src_hwnd, px, py)?;
-        let held = Held::press(MouseButton::Left, px, py, parse_keys("cmd")?)?;
+        move_to(px, py)?;
+        pause(10);
+        let held = Held::press(MouseButton::Left, px, py, cmd_keys.clone())?;
         pause(20);
         drop(held);
         pause(35);
     }
-    let &(drag_x, drag_y) = points.last().unwrap();
+    let &(drag_x, drag_y) = points.first().unwrap();
     mouse_drag_drop_tracked(src_hwnd, drag_x, drag_y, dst_hwnd, tx, ty, cursor)
 }
 
@@ -597,13 +600,13 @@ pub fn draw_paced(
 }
 
 pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i32) -> Result<()> {
-    // One Windows wheel tick scrolls three lines.
-    let lines = ticks.clamp(1, 100) * 3;
+    // One Windows wheel tick scrolls three lines; step one tick at a time for smooth scrolling (#58).
+    let count = ticks.clamp(1, 12);
     let (vertical, horizontal) = match direction {
-        "up" => (lines, 0),
-        "down" => (-lines, 0),
-        "left" => (0, lines),
-        "right" => (0, -lines),
+        "up" => (3, 0),
+        "down" => (-3, 0),
+        "left" => (0, 3),
+        "right" => (0, -3),
         _ => bail!("Invalid scroll direction"),
     };
     check_target(window, x, y)?;
@@ -611,16 +614,22 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     let _restore = RestorePointer::new();
     move_to(x, y)?;
     pause(8);
-    let event = CGEvent::new_scroll_wheel_event2(
-        source().as_deref(),
-        CGScrollEventUnit::Line,
-        2,
-        vertical,
-        horizontal,
-        0,
-    );
-    CGEvent::set_location(event.as_deref(), point(x, y));
-    post(event, CGEventFlags(0))
+    for i in 0..count {
+        let event = CGEvent::new_scroll_wheel_event2(
+            source().as_deref(),
+            CGScrollEventUnit::Line,
+            2,
+            vertical,
+            horizontal,
+            0,
+        );
+        CGEvent::set_location(event.as_deref(), point(x, y));
+        post(event, CGEventFlags(0))?;
+        if i + 1 < count {
+            pause(8);
+        }
+    }
+    Ok(())
 }
 
 fn key_event(key: u16, down: bool, flags: CGEventFlags) -> Result<()> {

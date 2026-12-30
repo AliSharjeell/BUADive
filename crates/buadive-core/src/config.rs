@@ -204,6 +204,10 @@ impl Default for HotkeyConfig {
     }
 }
 
+fn default_pointer_protection() -> bool {
+    cfg!(windows)
+}
+
 fn default_false() -> bool {
     false
 }
@@ -767,7 +771,7 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub streaming_execution: bool,
     /// Strict pointer-independent mode: never move the physical OS cursor; explain when foreground pointer is required
-    #[serde(default = "default_false")]
+    #[serde(default = "default_pointer_protection")]
     pub pointer_independent_mode: bool,
     /// Log local decision controller choices alongside the planner without double-dispatching
     #[serde(default = "default_false")]
@@ -846,7 +850,7 @@ impl Default for AppConfig {
             dom_debounce_ms: 85,
             human_override_enabled: false,
             streaming_execution: true,
-            pointer_independent_mode: false,
+            pointer_independent_mode: default_pointer_protection(),
             controller_observation_mode: false,
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
@@ -1382,7 +1386,7 @@ mod tests {
         assert!(!cfg.voice.speaker_filter_enabled);
         assert_eq!(cfg.voice.feedback_mode, VoiceFeedbackMode::Silent);
         assert!(cfg.streaming_execution);
-        assert!(!cfg.pointer_independent_mode);
+        assert_eq!(cfg.pointer_independent_mode, cfg!(windows));
         assert!(cfg.network_health_monitoring);
         assert_eq!(cfg.notch_mode, NotchMode::Compact);
         assert_eq!(cfg.notch_mode.toggled(), NotchMode::Detailed);

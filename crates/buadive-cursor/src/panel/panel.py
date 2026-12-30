@@ -108,14 +108,23 @@ if notch:
     win.add_events(
         Gdk.EventMask.POINTER_MOTION_MASK
         | Gdk.EventMask.BUTTON_PRESS_MASK
+        | Gdk.EventMask.BUTTON_RELEASE_MASK
         | Gdk.EventMask.LEAVE_NOTIFY_MASK
     )
     win.connect("motion-notify-event", lambda _, e: print("hover", int(e.x), int(e.y)))
     win.connect("leave-notify-event", lambda *_: print("leave"))
-    win.connect(
-        "button-press-event",
-        lambda _, e: print("mode" if e.button == 3 else "click", int(e.x), int(e.y)),
-    )
+    def button_event(_, event):
+        if event.type == Gdk.EventType.BUTTON_PRESS:
+            if event.button == 3:
+                print("mode")
+            elif event.button == 1:
+                print("down", int(event.x), int(event.y))
+        elif event.type == Gdk.EventType.BUTTON_RELEASE and event.button == 1:
+            print("up", int(event.x), int(event.y))
+
+    win.connect("button-press-event", button_event)
+    win.connect("button-release-event", button_event)
+    win.connect("grab-broken-event", lambda *_: print("cancel"))
     if "X11" in type(win.get_display()).__name__:
         import ctypes as c
 
