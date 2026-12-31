@@ -218,7 +218,11 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
         if s.cfg_snapshot.provider.supports_cli_isolation() {
             options = options.child(toggle_row(
                 tr(lang, "Skip personal extensions"),
-                tr(lang, "Skip skills, connected tools and hooks in Codex or use Claude Code safe mode. Terminal settings stay unchanged."),
+                tr(lang, if s.cfg_snapshot.provider == ProviderKind::Antigravity {
+                    "Keep personal rules, skills and connected tools out of Antigravity prompts. Terminal settings stay unchanged."
+                } else {
+                    "Skip skills, connected tools and hooks in Codex or use Claude Code safe mode. Terminal settings stay unchanged."
+                }),
                 s.cfg_snapshot.cli_isolation,
                 "sw-cli-isolation",
                 |s: &mut CompanionState| {

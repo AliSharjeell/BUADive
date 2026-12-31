@@ -129,7 +129,7 @@ impl ProviderKind {
     }
 
     pub fn supports_cli_isolation(&self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Antigravity | Self::Codex | Self::Claude)
     }
 }
 
@@ -755,7 +755,7 @@ pub struct AppConfig {
     /// Request priority processing for Codex tasks. Otherwise inherit the CLI setting.
     #[serde(default)]
     pub codex_fast: bool,
-    /// Disable skills and MCP only for Codex CLI and Claude Code sessions launched by BUA Dive.
+    /// Skip personal extensions in supported CLI sessions launched by BUA Dive.
     #[serde(default)]
     pub cli_isolation: bool,
     /// Master one-click Ultra-Fast preset enabling zero-think Off effort, 0 ms glide, CLI isolation,
@@ -1294,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_isolation_survives_reload_and_only_applies_to_codex_and_claude() {
+    fn cli_isolation_survives_reload_and_only_applies_to_supported_providers() {
         let cfg = AppConfig { cli_isolation: true, ..AppConfig::default() };
         let saved = serde_json::to_value(cfg).unwrap();
         assert_eq!(saved["cli_isolation"], true);
@@ -1303,7 +1303,7 @@ mod tests {
             cfg.provider = provider.clone();
             assert_eq!(
                 cfg.cli_isolation_enabled(),
-                matches!(provider, ProviderKind::Codex | ProviderKind::Claude)
+                matches!(provider, ProviderKind::Antigravity | ProviderKind::Codex | ProviderKind::Claude)
             );
         }
     }

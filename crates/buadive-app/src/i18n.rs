@@ -1020,6 +1020,9 @@ fn zh_cn(en: &'static str) -> &'static str {
             "为支持的模型请求优先处理（可能消耗更多额度）；关闭则跟随终端默认设置。"
         }
         "Skip personal extensions" => "跳过个人扩展与技能",
+        "Keep personal rules, skills and connected tools out of Antigravity prompts. Terminal settings stay unchanged." => {
+            "在 Antigravity 提示中排除个人规则、技能和已连接的工具。终端设置保持不变。"
+        }
         "Skip skills, connected tools and hooks in Codex or use Claude Code safe mode. Terminal settings stay unchanged." => {
             "在 Codex 中跳过个人技能、MCP 工具和钩子，或在 Claude Code 中启用精简安全模式，终端原有设置不受影响。"
         }
