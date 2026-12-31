@@ -1,5 +1,6 @@
 mod app_control;
 mod dependencies;
+mod i18n;
 mod updates;
 mod package;
 mod art;
@@ -474,10 +475,14 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
         .with_confirm_handler(move |action, target, detail| {
             // Respect live config toggle even if flipped mid-run via "Bypass all"
-            if !confirm_cfg.read().confirm_dialog_enabled {
+            let (confirm_enabled, ui_lang) = {
+                let c = confirm_cfg.read();
+                (c.confirm_dialog_enabled, c.ui_language)
+            };
+            if !confirm_enabled {
                 return true;
             }
-            match confirm::request_human_confirmation_live(
+            match confirm::request_human_confirmation_live_with_lang(
                 &confirm::ConfirmRequest {
                     action: action.to_string(),
                     target: target.to_string(),
@@ -485,6 +490,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 },
                 Some(confirm_voice.clone()),
                 Some(confirm_hub.clone()),
+                ui_lang,
             ) {
                 confirm::ConfirmOutcome::Approved => true,
                 confirm::ConfirmOutcome::BypassAll => {

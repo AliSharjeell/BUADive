@@ -238,6 +238,41 @@ pub enum VoiceFeedbackMode {
     Conversational,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum UiLanguage {
+    #[default]
+    #[serde(rename = "en")]
+    English,
+    #[serde(rename = "zh-CN")]
+    ChineseSimplified,
+}
+
+impl UiLanguage {
+    pub const ALL: [Self; 2] = [Self::English, Self::ChineseSimplified];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::ChineseSimplified => "zh-CN",
+        }
+    }
+
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::ChineseSimplified => "简体中文",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "en" | "en-us" | "en-gb" | "english" => Some(Self::English),
+            "zh" | "zh-cn" | "zh-hans" | "zh-sg" | "chinese" => Some(Self::ChineseSimplified),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotchMode {
@@ -762,6 +797,9 @@ pub struct AppConfig {
     /// Dynamic Notch presentation style (`compact` animated pill or `detailed` 4-row HUD)
     #[serde(default)]
     pub notch_mode: NotchMode,
+    /// Interface display language (`"en"` default, `"zh-CN"` for Simplified Chinese).
+    #[serde(default)]
+    pub ui_language: UiLanguage,
     /// Show a rounded panel with a gap below the top of the usable display.
     #[serde(default)]
     pub floating_notch: bool,
@@ -845,6 +883,7 @@ impl Default for AppConfig {
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
+            ui_language: UiLanguage::English,
             floating_notch: false,
             bottom_notch: false,
             hide_notch: false,
@@ -1398,6 +1437,39 @@ mod tests {
         for p in ProviderKind::all() {
             assert_eq!(ProviderKind::from_id(p.id()), Some(p.clone()));
         }
+    }
+
+    #[test]
+    fn ui_language_defaults_to_english_and_roundtrips_zh_cn() {
+        assert_eq!(UiLanguage::default(), UiLanguage::English);
+        assert_eq!(AppConfig::default().ui_language, UiLanguage::English);
+        assert_eq!(serde_json::to_string(&UiLanguage::English).unwrap(), "\"en\"");
+        assert_eq!(
+            serde_json::to_string(&UiLanguage::ChineseSimplified).unwrap(),
+            "\"zh-CN\""
+        );
+        assert_eq!(UiLanguage::from_code("en"), Some(UiLanguage::English));
+        assert_eq!(
+            UiLanguage::from_code("zh-CN"),
+            Some(UiLanguage::ChineseSimplified)
+        );
+        assert_eq!(
+            UiLanguage::from_code("zh_Hans"),
+            Some(UiLanguage::ChineseSimplified)
+        );
+        assert_eq!(UiLanguage::from_code("xx"), None);
+
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(old["ui_language"], "en");
+        old.as_object_mut().unwrap().remove("ui_language");
+        let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(cfg.ui_language, UiLanguage::English);
+
+        cfg.ui_language = UiLanguage::ChineseSimplified;
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(saved.contains("\"ui_language\":\"zh-CN\"") || saved.contains("\"ui_language\": \"zh-CN\""));
+        let reloaded: AppConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded.ui_language, UiLanguage::ChineseSimplified);
     }
 
     #[test]
