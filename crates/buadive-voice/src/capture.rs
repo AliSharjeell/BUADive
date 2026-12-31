@@ -1629,7 +1629,7 @@ fn is_cancel_command(text: &str) -> bool {
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
         .or_else(|| buadive_core::romanian::command(text))
         .or_else(|| buadive_core::french::command(text))
-        .or_else(|| buadive_core::turkish_command(text))
+        .or_else(|| buadive_core::turkish::command(text))
         .or_else(|| buadive_core::chinese::command(text))
         .unwrap_or(clean);
     let mut command = clean.as_str();
