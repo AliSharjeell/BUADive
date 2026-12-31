@@ -3,6 +3,8 @@
 //! Every function ignores text without Cyrillic, so English input takes the same path as before.
 //! Only matchers use the result. The model always receives the user's own words.
 
+use crate::app_command::AppCommand;
+
 /// Phrases that mean the same thing as a whole utterance.
 /// A bare "отмени" is not a hard cancel: it is also how "отмени последнее действие" (undo) starts.
 const PHRASES: &[(&str, &[&str])] = &[
@@ -289,6 +291,286 @@ pub fn may_continue(raw: &str) -> bool {
         })
 }
 
+const APP_CMD_PHRASES: &[(&str, AppCommand)] = &[
+    // StopListening (never include "мой микрофон", which usually refers to a call mic)
+    ("перестань слушать", AppCommand::StopListening),
+    ("перестать слушать", AppCommand::StopListening),
+    ("перестаньте слушать", AppCommand::StopListening),
+    ("перестань меня слушать", AppCommand::StopListening),
+    ("перестать меня слушать", AppCommand::StopListening),
+    ("перестаньте меня слушать", AppCommand::StopListening),
+    ("не слушай", AppCommand::StopListening),
+    ("не слушать", AppCommand::StopListening),
+    ("не слушайте", AppCommand::StopListening),
+    ("не слушай меня", AppCommand::StopListening),
+    ("не слушайте меня", AppCommand::StopListening),
+    ("прекрати слушать", AppCommand::StopListening),
+    ("прекратить слушать", AppCommand::StopListening),
+    ("прекратите слушать", AppCommand::StopListening),
+    ("прекрати меня слушать", AppCommand::StopListening),
+    ("хватит слушать", AppCommand::StopListening),
+    ("хватит меня слушать", AppCommand::StopListening),
+    ("выключи микрофон", AppCommand::StopListening),
+    ("выключить микрофон", AppCommand::StopListening),
+    ("выключите микрофон", AppCommand::StopListening),
+    ("выключи свой микрофон", AppCommand::StopListening),
+    ("выключить свой микрофон", AppCommand::StopListening),
+    ("отключи микрофон", AppCommand::StopListening),
+    ("отключить микрофон", AppCommand::StopListening),
+    ("отключите микрофон", AppCommand::StopListening),
+    ("отключи свой микрофон", AppCommand::StopListening),
+    ("отключить свой микрофон", AppCommand::StopListening),
+    ("выключи голос", AppCommand::StopListening),
+    ("выключить голос", AppCommand::StopListening),
+    ("выключите голос", AppCommand::StopListening),
+    ("отключи голос", AppCommand::StopListening),
+    ("отключить голос", AppCommand::StopListening),
+    ("выключи голосовой режим", AppCommand::StopListening),
+    ("отключи голосовой режим", AppCommand::StopListening),
+    // HideNotch
+    ("скрой вырез", AppCommand::HideNotch),
+    ("скрыть вырез", AppCommand::HideNotch),
+    ("скройте вырез", AppCommand::HideNotch),
+    ("скрой этот вырез", AppCommand::HideNotch),
+    ("убери вырез", AppCommand::HideNotch),
+    ("убрать вырез", AppCommand::HideNotch),
+    ("уберите вырез", AppCommand::HideNotch),
+    ("убери этот вырез", AppCommand::HideNotch),
+    ("спрячь вырез", AppCommand::HideNotch),
+    ("спрятать вырез", AppCommand::HideNotch),
+    ("спрячьте вырез", AppCommand::HideNotch),
+    ("спрячь этот вырез", AppCommand::HideNotch),
+    ("скрой панель", AppCommand::HideNotch),
+    ("скрыть панель", AppCommand::HideNotch),
+    ("скройте панель", AppCommand::HideNotch),
+    ("убери панель", AppCommand::HideNotch),
+    ("убрать панель", AppCommand::HideNotch),
+    ("спрячь панель", AppCommand::HideNotch),
+    ("скрой островок", AppCommand::HideNotch),
+    ("скрыть островок", AppCommand::HideNotch),
+    ("скройте островок", AppCommand::HideNotch),
+    ("убери островок", AppCommand::HideNotch),
+    ("убрать островок", AppCommand::HideNotch),
+    ("спрячь островок", AppCommand::HideNotch),
+    ("спрятать островок", AppCommand::HideNotch),
+    ("скрой нотч", AppCommand::HideNotch),
+    ("скрыть нотч", AppCommand::HideNotch),
+    ("убери нотч", AppCommand::HideNotch),
+    ("убрать нотч", AppCommand::HideNotch),
+    ("спрячь нотч", AppCommand::HideNotch),
+    // ShowNotch
+    ("покажи вырез", AppCommand::ShowNotch),
+    ("показать вырез", AppCommand::ShowNotch),
+    ("покажите вырез", AppCommand::ShowNotch),
+    ("покажи этот вырез", AppCommand::ShowNotch),
+    ("верни вырез", AppCommand::ShowNotch),
+    ("вернуть вырез", AppCommand::ShowNotch),
+    ("верните вырез", AppCommand::ShowNotch),
+    ("верни этот вырез", AppCommand::ShowNotch),
+    ("покажи панель", AppCommand::ShowNotch),
+    ("показать панель", AppCommand::ShowNotch),
+    ("покажите панель", AppCommand::ShowNotch),
+    ("верни панель", AppCommand::ShowNotch),
+    ("вернуть панель", AppCommand::ShowNotch),
+    ("покажи островок", AppCommand::ShowNotch),
+    ("показать островок", AppCommand::ShowNotch),
+    ("покажите островок", AppCommand::ShowNotch),
+    ("верни островок", AppCommand::ShowNotch),
+    ("вернуть островок", AppCommand::ShowNotch),
+    ("покажи нотч", AppCommand::ShowNotch),
+    ("показать нотч", AppCommand::ShowNotch),
+    ("верни нотч", AppCommand::ShowNotch),
+    ("вернуть нотч", AppCommand::ShowNotch),
+    // OpenWindow
+    ("открой bua dive", AppCommand::OpenWindow),
+    ("открыть bua dive", AppCommand::OpenWindow),
+    ("откройте bua dive", AppCommand::OpenWindow),
+    ("открой buadive", AppCommand::OpenWindow),
+    ("открыть buadive", AppCommand::OpenWindow),
+    ("открой буа дайв", AppCommand::OpenWindow),
+    ("открыть буа дайв", AppCommand::OpenWindow),
+    ("откройте буа дайв", AppCommand::OpenWindow),
+    ("покажи bua dive", AppCommand::OpenWindow),
+    ("показать bua dive", AppCommand::OpenWindow),
+    ("покажите bua dive", AppCommand::OpenWindow),
+    ("покажи buadive", AppCommand::OpenWindow),
+    ("покажи буа дайв", AppCommand::OpenWindow),
+    ("показать буа дайв", AppCommand::OpenWindow),
+    ("открой главное окно", AppCommand::OpenWindow),
+    ("открыть главное окно", AppCommand::OpenWindow),
+    ("откройте главное окно", AppCommand::OpenWindow),
+    ("покажи главное окно", AppCommand::OpenWindow),
+    ("показать главное окно", AppCommand::OpenWindow),
+    ("открой окно bua dive", AppCommand::OpenWindow),
+    ("открой окно буа дайв", AppCommand::OpenWindow),
+    ("открой настройки bua dive", AppCommand::OpenWindow),
+    ("открой настройки буа дайв", AppCommand::OpenWindow),
+    // HideOutput
+    ("скрой ответ", AppCommand::HideOutput),
+    ("скрыть ответ", AppCommand::HideOutput),
+    ("скройте ответ", AppCommand::HideOutput),
+    ("скрой этот ответ", AppCommand::HideOutput),
+    ("убери ответ", AppCommand::HideOutput),
+    ("убрать ответ", AppCommand::HideOutput),
+    ("уберите ответ", AppCommand::HideOutput),
+    ("убери этот ответ", AppCommand::HideOutput),
+    ("закрой ответ", AppCommand::HideOutput),
+    ("закрыть ответ", AppCommand::HideOutput),
+    ("скрой вывод", AppCommand::HideOutput),
+    ("скрыть вывод", AppCommand::HideOutput),
+    ("скройте вывод", AppCommand::HideOutput),
+    ("убери вывод", AppCommand::HideOutput),
+    ("убрать вывод", AppCommand::HideOutput),
+    ("закрой вывод", AppCommand::HideOutput),
+    ("закрыть вывод", AppCommand::HideOutput),
+    // StopSpeaking
+    ("перестань говорить", AppCommand::StopSpeaking),
+    ("перестать говорить", AppCommand::StopSpeaking),
+    ("перестаньте говорить", AppCommand::StopSpeaking),
+    ("прекрати говорить", AppCommand::StopSpeaking),
+    ("прекратить говорить", AppCommand::StopSpeaking),
+    ("хватит говорить", AppCommand::StopSpeaking),
+    ("перестань читать", AppCommand::StopSpeaking),
+    ("перестать читать", AppCommand::StopSpeaking),
+    ("замолчи", AppCommand::StopSpeaking),
+    ("замолчать", AppCommand::StopSpeaking),
+    ("замолчите", AppCommand::StopSpeaking),
+    ("помолчи", AppCommand::StopSpeaking),
+    ("помолчите", AppCommand::StopSpeaking),
+    ("не говори", AppCommand::StopSpeaking),
+    ("не говорить", AppCommand::StopSpeaking),
+    ("не говорите", AppCommand::StopSpeaking),
+    ("тихо", AppCommand::StopSpeaking),
+];
+
+const APP_LEADING: &[&str] = &[
+    "пожалуйста", "ты можешь", "вы можете", "можешь", "можете", "слушай", "давай",
+    "окей", "ок", "ладно", "хорошо", "ну", "сейчас", "просто", "эй",
+    "буа дайв", "bua dive", "buadive", "попроси приложение", "скажи приложению",
+];
+
+const APP_JOINERS: &[&str] = &[
+    "а потом", "и потом", "а затем", "и затем", "а также", "и еще", "потом", "затем", "также", "еще", "и",
+];
+
+const APP_TRAILING: &[&str] = &[
+    "прямо сейчас", "пока что", "на время", "на минутку", "на секунду",
+    "пожалуйста", "сейчас", "пока", "больше", "уже", "снова", "опять", "обратно",
+    "тоже", "спасибо", "хорошо", "ладно", "окей", "ок",
+];
+
+/// Verbs after "не" that negate an app command ("не скрывай вырез", "не выключай микрофон")
+/// rather than issuing "не слушай" / "не говори".
+const APP_NEGATED_AFTER_NE: &[&str] = &[
+    "надо", "нужно", "скрывай", "скрывать", "скрой", "убирай", "убирать", "убери",
+    "прячь", "прятать", "спрячь", "закрывай", "закрывать", "выключай", "выключать",
+    "выключи", "отключай", "отключать", "отключи", "показывай", "показывать", "покажи",
+    "возвращай", "возвращать", "верни", "открывай", "открывать", "открой",
+    "переставай", "переставать", "перестань", "прекращай", "прекращать", "прекрати",
+    "замолкай", "замолкать", "замолчи",
+];
+
+struct AppScan {
+    commands: Vec<AppCommand>,
+    rest: String,
+    dangling: bool,
+}
+
+fn app_longest<'a>(text: &str, entries: impl Iterator<Item = &'a str>) -> Option<usize> {
+    entries
+        .filter(|e| text.strip_prefix(*e).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')))
+        .map(str::len)
+        .max()
+}
+
+fn has_app_negation(words: &[&str]) -> bool {
+    words.windows(2).any(|w| w[0] == "не" && APP_NEGATED_AFTER_NE.contains(&w[1]))
+}
+
+fn scan_app_commands(raw: &str) -> Option<AppScan> {
+    if !has_cyrillic(raw) {
+        return None;
+    }
+    let lowered = raw.to_lowercase().replace('ё', "е");
+    let raw_words: Vec<&str> = lowered
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if raw_words.is_empty() || has_app_negation(&raw_words) {
+        return None;
+    }
+    // Strip medial/polite "пожалуйста" ("скрой, пожалуйста, вырез") unless it is the whole input.
+    let words: Vec<&str> = if raw_words.iter().any(|w| *w != "пожалуйста") {
+        raw_words.into_iter().filter(|w| *w != "пожалуйста").collect()
+    } else {
+        raw_words
+    };
+    if has_app_negation(&words) {
+        return None;
+    }
+
+    let mut rest = words.join(" ");
+    let mut commands = Vec::new();
+    let mut after_command = false;
+    let mut dangling = false;
+    loop {
+        if rest.is_empty() {
+            return Some(AppScan { commands, rest, dangling });
+        }
+        if let Some(len) = app_longest(&rest, APP_CMD_PHRASES.iter().map(|(p, _)| *p)) {
+            if let Some((_, cmd)) = APP_CMD_PHRASES.iter().find(|(p, _)| *p == &rest[..len]) {
+                commands.push(*cmd);
+            }
+            after_command = true;
+            dangling = false;
+            rest = rest[len..].trim_start().to_string();
+            continue;
+        }
+        if after_command {
+            if let Some(len) = app_longest(&rest, APP_TRAILING.iter().copied()) {
+                rest = rest[len..].trim_start().to_string();
+                continue;
+            }
+            if let Some(len) = app_longest(&rest, APP_JOINERS.iter().copied()) {
+                dangling = true;
+                rest = rest[len..].trim_start().to_string();
+                continue;
+            }
+        }
+        if let Some(len) = app_longest(&rest, APP_LEADING.iter().copied()) {
+            dangling = true;
+            rest = rest[len..].trim_start().to_string();
+            continue;
+        }
+        return Some(AppScan { commands, rest, dangling });
+    }
+}
+
+/// Parses standalone Russian app-control utterances ("перестань слушать и скрой вырез").
+pub fn app_commands(raw: &str) -> Option<Vec<AppCommand>> {
+    let scan = scan_app_commands(raw)?;
+    (scan.rest.is_empty() && !scan.dangling && !scan.commands.is_empty()).then_some(scan.commands)
+}
+
+/// Whether an unfinished Russian utterance could still resolve to app commands alone.
+pub fn may_become_app_command(raw: &str) -> bool {
+    let Some(scan) = scan_app_commands(raw) else {
+        return false;
+    };
+    if scan.rest.is_empty() {
+        return true;
+    }
+    let trailing: &[&str] = if scan.commands.is_empty() { &[] } else { APP_TRAILING };
+    let joiners: &[&str] = if scan.commands.is_empty() { &[] } else { APP_JOINERS };
+    APP_CMD_PHRASES
+        .iter()
+        .map(|(p, _)| *p)
+        .chain(APP_LEADING.iter().copied())
+        .chain(trailing.iter().copied())
+        .chain(joiners.iter().copied())
+        .any(|entry| entry.starts_with(&scan.rest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +656,122 @@ mod tests {
         assert!(!is_unfinished("Скопируй") && !is_unfinished("Нарисуй дом"));
         assert!(may_continue("Открой настройки.") && !may_continue("Открой калькулятор."));
         assert!(!may_continue("open settings"));
+    }
+
+    #[test]
+    fn app_commands_cover_all_russian_controls_and_compounds() {
+        use AppCommand::*;
+        for (text, want) in [
+            ("Перестань слушать.", vec![StopListening]),
+            ("Не слушай!", vec![StopListening]),
+            ("Прекрати слушать", vec![StopListening]),
+            ("Хватит слушать.", vec![StopListening]),
+            ("Выключи микрофон", vec![StopListening]),
+            ("Отключи микрофон, пожалуйста.", vec![StopListening]),
+            ("Выключи голос", vec![StopListening]),
+            ("Пожалуйста, перестань слушать.", vec![StopListening]),
+            ("Можешь выключить микрофон?", vec![StopListening]),
+            ("Скрой вырез", vec![HideNotch]),
+            ("Убери вырез, пожалуйста", vec![HideNotch]),
+            ("Спрячь вырез", vec![HideNotch]),
+            ("Скрой панель", vec![HideNotch]),
+            ("Скрой островок", vec![HideNotch]),
+            ("Скрой, пожалуйста, вырез", vec![HideNotch]),
+            ("Можешь скрыть вырез?", vec![HideNotch]),
+            ("Покажи вырез", vec![ShowNotch]),
+            ("Верни вырез", vec![ShowNotch]),
+            ("Покажи панель", vec![ShowNotch]),
+            ("Покажи островок снова.", vec![ShowNotch]),
+            ("Открой BUA Dive.", vec![OpenWindow]),
+            ("Открой буа дайв", vec![OpenWindow]),
+            ("Покажи BUA Dive", vec![OpenWindow]),
+            ("Открой главное окно", vec![OpenWindow]),
+            ("Скрой ответ", vec![HideOutput]),
+            ("Убери ответ", vec![HideOutput]),
+            ("Скрой вывод", vec![HideOutput]),
+            ("Перестань говорить.", vec![StopSpeaking]),
+            ("Замолчи!", vec![StopSpeaking]),
+            ("Не говори", vec![StopSpeaking]),
+            ("Тихо.", vec![StopSpeaking]),
+            ("Перестань слушать и скрой вырез", vec![StopListening, HideNotch]),
+            ("Пожалуйста, перестань слушать, а потом скрой вырез.", vec![StopListening, HideNotch]),
+            ("Скрой вырез, потом перестань слушать", vec![HideNotch, StopListening]),
+            ("Замолчи и убери ответ", vec![StopSpeaking, HideOutput]),
+            ("Можешь отключить микрофон и открыть главное окно?", vec![StopListening, OpenWindow]),
+        ] {
+            assert_eq!(app_commands(text), Some(want), "{text}");
+            assert!(may_become_app_command(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn negated_and_non_app_russian_requests_are_rejected() {
+        for text in [
+            "",
+            "Stop listening",
+            "Пожалуйста",
+            "Можешь",
+            "Не скрывай вырез",
+            "Не выключай микрофон",
+            "Не отключай микрофон",
+            "Не убирай вырез",
+            "Не прячь вырез",
+            "Не надо скрывать вырез",
+            "Не нужно выключать микрофон",
+            "Не показывай вырез",
+            "Не открывай главное окно",
+            "Не переставай слушать",
+            "Не, пожалуйста, скрывай вырез",
+            "Перестань слушать музыку",
+            "Не слушай его",
+            "Не говори никому",
+            "Скрой панель задач",
+            "Выключи мой микрофон",
+            "Скрой вырез и открой YouTube",
+            "Открой калькулятор",
+            "Как скрыть вырез",
+            "Перестань слушать и",
+            "Сделай тише",
+        ] {
+            assert_eq!(app_commands(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn russian_partial_prefix_detection_holds_only_app_command_prefixes() {
+        for partial in [
+            "Перестань",
+            "Перестань слу",
+            "Скрой",
+            "Скрой выр",
+            "Можешь выкл",
+            "Открой буа",
+            "Открой BUA",
+            "Открой главн",
+            "Перестань слушать и",
+            "Перестань слушать и скрой",
+            "Перестань слушать а пот",
+            "Пожалуйста",
+        ] {
+            assert!(may_become_app_command(partial), "{partial}");
+        }
+        for other in [
+            "",
+            "Hide the notch",
+            "Открой калькулятор",
+            "Открой браузер",
+            "Покажи погоду",
+            "Нарисуй дом с красной крышей",
+            "Не скрывай вырез",
+            "Не скрывай",
+            "Не выключай микрофон",
+            "Не надо",
+            "Перестань слушать музыку",
+            "Скрой вырез и открой YouTube",
+            "Скрой панель задач",
+            "Выключи мой микрофон",
+        ] {
+            assert!(!may_become_app_command(other), "{other}");
+        }
     }
 }

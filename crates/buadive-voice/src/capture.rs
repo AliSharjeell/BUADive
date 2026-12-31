@@ -1610,6 +1610,46 @@ fn standby_allows_only_scoped_controls() {
     assert_eq!(monitor_action(request, true, || false), Ignore, "speaker rejected");
     assert_eq!(monitor_action("Hey Dive.", true, || true), Wake(String::new()));
     assert_eq!(monitor_action(request, true, || true), Wake("what does this mean?".into()));
+
+    // Multilingual standby wakes respect playback suppression and speaker verification.
+    for (heard, want) in [
+        ("Эй, Дайв.", ""),
+        ("Эй, Дайв, открой калькулятор", "открой калькулятор"),
+        ("Привет, Дайв, покажи погоду", "покажи погоду"),
+        ("Окей, Дайв, открой браузер", "открой браузер"),
+        ("嗨 Dive，打开计算器", "打开计算器"),
+        ("嗨Dive，打开计算器", "打开计算器"),
+        ("你好 BUA Dive，帮我搜索天气", "帮我搜索天气"),
+        ("Salut Dive, ouvre YouTube", "ouvre YouTube"),
+        ("Hei Dive, deschide calculatorul", "deschide calculatorul"),
+        ("Hai Dive, buka kalkulator", "buka kalkulator"),
+        ("مرحبا دايف، افتح الحاسبة", "افتح الحاسبة"),
+        ("Merhaba Dive, hesap makinesini aç", "hesap makinesini aç"),
+    ] {
+        assert_eq!(monitor_action(heard, false, || true), Ignore, "playback cannot wake: {heard}");
+        assert_eq!(monitor_action(heard, true, || false), Ignore, "speaker rejected: {heard}");
+        assert_eq!(monitor_action(heard, true, || true), Wake(want.into()), "{heard}");
+    }
+    // Side talk and bare names never wake standby.
+    for aside in [
+        "Дайв",
+        "Дайв, открой калькулятор",
+        "Мы говорили про дайв вчера",
+        "我在看 Dive 的代码",
+        "潜水很好玩",
+        "Dive branch has twenty commits",
+    ] {
+        assert_eq!(monitor_action(aside, true, || true), Ignore, "{aside}");
+    }
+    // Russian local standby controls: Silence bypasses speaker check, Hide requires speaker verification.
+    for text in ["Тихо.", "Замолчи!", "Перестань говорить", "Не говори."] {
+        assert_eq!(monitor_action(text, false, || false), Silence, "{text}");
+    }
+    assert_eq!(monitor_action("Скрой ответ.", false, || true), Hide);
+    assert_eq!(monitor_action("Убери ответ", true, || false), Ignore);
+    for text in ["Перестань слушать", "Скрой вырез", "Не скрывай вырез", "Скрой ответ и перестань слушать"] {
+        assert_eq!(monitor_action(text, true, || true), Ignore, "{text}");
+    }
 }
 
 fn is_cancel_command(text: &str) -> bool {
