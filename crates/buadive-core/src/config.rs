@@ -901,6 +901,9 @@ pub struct AppConfig {
     /// Show a native un-bypassable Windows Confirm dialog before consequential actions
     #[serde(default = "default_true")]
     pub confirm_dialog_enabled: bool,
+    /// Check for and install releases automatically when the app quits.
+    #[serde(default = "default_true")]
+    pub automatic_updates: bool,
     /// Opt-in Dive 4 Phase D4.6 experiments (all default OFF)
     #[serde(default)]
     pub dive4_experiments: Dive4ExperimentsConfig,
@@ -962,6 +965,7 @@ impl Default for AppConfig {
             set_of_mark_enabled: true,
             stuck_escalation_model: String::new(),
             confirm_dialog_enabled: true,
+            automatic_updates: true,
             dive4_experiments: Dive4ExperimentsConfig::default(),
             hotkeys: HotkeyConfig::default(),
             voice: VoiceConfig::default(),
@@ -1252,6 +1256,18 @@ mod tests {
         assert_eq!(SpeechModel::cohere_for_memory(8), SpeechModel::Cohere2Nano);
         assert_eq!(SpeechModel::cohere_for_memory(15), SpeechModel::Cohere2Q6);
         assert_eq!(SpeechModel::cohere_for_memory(31), SpeechModel::Cohere2Q8);
+    }
+
+    #[test]
+    fn automatic_updates_default_on_and_can_be_disabled() {
+        let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(saved["automatic_updates"], true);
+        saved.as_object_mut().unwrap().remove("automatic_updates");
+        let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
+        assert!(cfg.automatic_updates);
+        cfg.automatic_updates = false;
+        let reloaded: AppConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert!(!reloaded.automatic_updates);
     }
 
     #[cfg(target_os = "linux")]

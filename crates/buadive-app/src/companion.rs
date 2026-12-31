@@ -391,7 +391,11 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: if cfg.automatic_updates {
+                "Automatic updates enabled".into()
+            } else {
+                "Automatic updates disabled".into()
+            },
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -551,7 +555,11 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: if cfg.automatic_updates {
+                "Automatic updates enabled".into()
+            } else {
+                "Automatic updates disabled".into()
+            },
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -877,9 +885,13 @@ impl CompanionState {
         });
     }
 
-    fn check_updates(&mut self) {
+    fn check_updates(&mut self, force: bool) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.checking { return; }
+        if !force && !self.cfg_snapshot.automatic_updates {
+            self.update_status = "Automatic updates disabled".into();
+            return;
+        }
         self.checking = true;
         deps.runtime.spawn(async move {
             let result = crate::updates::check().await;
@@ -2094,7 +2106,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let updates = ready_handle.clone();
             ready_deps.runtime.spawn(async move {
                 loop {
-                    updates.update(|s, _| s.check_updates());
+                    updates.update(|s, _| s.check_updates(false));
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
                 }
             });
