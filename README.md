@@ -54,6 +54,8 @@ Open **Settings → Providers → + Add provider**. Choose Codex, Claude or Anti
 
 For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**. Set the model ID, endpoint and key in **Model**, then choose **Test API**. BUA Dive saves OpenAI-compatible, Anthropic, Gemini and Freebuff API keys in macOS Keychain, Windows Credential Manager or a Linux Secret Service keyring. Copying `config.json` to another computer does not transfer the keys.
 
+With an **OpenAI compatible** endpoint selected, **Refresh models** asks the endpoint for its live model list, so a Groq account, a local LM Studio server or Ollama shows exactly the models it serves instead of the OpenAI-hosted presets. Speech, embedding and moderation models are skipped, and a failed refresh keeps the preset list.
+
 If you used an earlier version, save your settings once to migrate existing keys. Until that save succeeds, the old file can still contain plaintext keys. If the credential store is unavailable, unlock it, restart BUA Dive and save again. Migration does not change older backups.
 
 To use models on your own computers through [Trace Engine](https://github.com/YourTraceApps/trace-engine), choose **OpenAI** in **Model**, then **Connect Trace**. BUA Dive shows a code. Approve the same code in Trace Engine, and the address, key and model `default` (the one chosen in Trace Engine) go into a separate account named Trace Engine. The agent sends screenshots, so choose a model that reads images.
