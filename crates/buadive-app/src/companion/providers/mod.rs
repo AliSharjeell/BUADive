@@ -61,6 +61,10 @@ fn presets_row(spec: &'static ByokUi, s: &CompanionState) -> El {
                 .border(1.0, if active { text_primary().alpha(0.55) } else { border_subtle() })
                 .hover(bg_hover())
                 .on_press(move |s: &mut CompanionState| {
+                    // A key entered for another endpoint must not go to AI API.
+                    if !active && target_url == openai::AIAPI_NETWORK_URL {
+                        *(spec.key_edit_mut)(s) = TextEdit::new("");
+                    }
                     *url_edit_mut(s) = TextEdit::new(&target_url);
                     s.commit_config(true);
                 })

@@ -2380,7 +2380,7 @@ mod tests {
     }
 
     #[test]
-    fn aiapi_network_preset_sets_only_the_openai_byok_endpoint() {
+    fn aiapi_network_preset_sets_the_endpoint_and_drops_another_services_key() {
         let url = providers::openai::PRESETS
             .iter()
             .find(|(label, _)| *label == "AI API (aiapi.network)")
@@ -2405,9 +2405,15 @@ mod tests {
         rt.frame(0.1);
         let cfg = &rt.state.cfg_snapshot;
         assert_eq!(cfg.byok.openai_base_url, "https://api.aiapi.network/v1");
-        assert_eq!(cfg.byok.openai_api_key, "test-key");
+        assert_eq!(cfg.byok.openai_api_key, "");
         assert_eq!(cfg.model, "gpt-6.1-terra");
         assert_eq!(cfg.provider, ProviderKind::OpenAiByok);
+
+        // Clicking the active preset again keeps the AI API key.
+        rt.state.openai_key_edit = TextEdit::new("aiapi-key");
+        rt.click("byok-preset-AI API (aiapi.network)");
+        rt.frame(0.2);
+        assert_eq!(rt.state.cfg_snapshot.byok.openai_api_key, "aiapi-key");
     }
 
     #[test]
