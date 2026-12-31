@@ -105,9 +105,6 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(input) => handle(input),
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(st) = state_slot().lock().as_mut() {
-                    st.scale = 1.0;
-                }
                 next_check = Instant::now() + IDLE_CHECK;
                 if animating {
                     next_frame = Instant::now() + FRAME;
@@ -165,7 +162,7 @@ fn handle(input: Input) {
 
 /// Mouse events arrive in points. The shared hit test expects painted pixels.
 fn pixels(x: f64, y: f64) -> (i32, i32) {
-    let scale = state_slot().lock().as_ref().map_or(1.0, |st| st.scale) as f64;
+    let scale = state_slot().lock().as_ref().map_or(1.0, |st| st.backing_scale) as f64;
     ((x * scale) as i32, (y * scale) as i32)
 }
 

@@ -112,10 +112,12 @@ fn pointer_display() -> buadive_cursor::MonitorBinding {
 fn update_display(st: &mut NotchWindowState, display: &buadive_cursor::MonitorBinding) -> bool {
     let bounds = display.monitor_rect;
     let width = (bounds.2 - bounds.0 - 32).max(1);
-    let scale = display.scale.clamp(1.0, 2.5).min(width as f32 / EXP_W as f32);
+    let previous = st.scale;
+    st.backing_scale = display.scale.clamp(1.0, 2.5);
+    st.scale_limit = width as f32 / EXP_W as f32;
+    st.sync_scale();
     let moved = DISPLAY.replace(Some(bounds)) != Some(bounds);
-    let resized = (st.scale - scale).abs() > 0.01;
-    st.scale = scale;
+    let resized = (st.scale - previous).abs() > 0.01;
     moved || resized
 }
 

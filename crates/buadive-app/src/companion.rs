@@ -2566,6 +2566,24 @@ mod tests {
     }
 
     #[test]
+    fn notch_sliders_adjust_size_and_text_independently() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 2;
+        state.cfg_snapshot.overlay_scale.size_percent = 100;
+        state.cfg_snapshot.overlay_scale.text_percent = 100;
+        let mut rt = preview_runtime(state, (1140., 900.), 1.);
+        rt.frame(0.);
+        rt.click("notch-size");
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.text_percent, 100);
+        rt.frame(0.3);
+        rt.click("notch-text");
+        assert!(rt.state.cfg_snapshot.overlay_scale.text_percent > 100);
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
+    }
+
+    #[test]
     fn wake_and_pointer_settings_are_independent_of_reading_aloud() {
         let mut state = CompanionState::preview_demo();
         state.tab = ActiveTab::Models;

@@ -1,4 +1,34 @@
 use super::super::*;
+use buadive_core::config::OverlayScale;
+
+fn overlay_slider(k: &Kit, key: &'static str, label: &'static str, value: f32, max: u16,
+                  set: fn(&mut OverlayScale, u16)) -> El {
+    let percent = (value * 100.).round();
+    col().w_full().gap(4.)
+        .child(row().w_full().justify_between()
+            .child(text(label).font(inter_style(13., 500.)).color(text_primary()))
+            .child(text(format!("{percent:.0}%")).font(inter_style(13., 500.)).color(text_primary())))
+        .child(rune_kit::Slider::new(key, percent)
+            .range(100.0..=max as f32)
+            .step(5.)
+            .fill()
+            .label(label)
+            .hide_label()
+            .value_text(format!("{percent:.0}%"))
+            .on_change(move |s: &mut CompanionState, value, done| {
+                set(&mut s.cfg_snapshot.overlay_scale, value.round() as u16);
+                if let Some(deps) = &s.deps {
+                    let scale = s.cfg_snapshot.overlay_scale;
+                    deps.config.write().overlay_scale = scale;
+                    buadive_cursor::bubbles::resize(scale);
+                    crate::notch::wake();
+                    if done {
+                        s.toast = deps.config.read().save().err().map(|e| format!("Save error: {e}"));
+                    }
+                }
+            })
+            .build(k))
+}
 
 pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
@@ -45,6 +75,10 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                             .build(k),
                     ),
             )
+            .child(overlay_slider(k, "notch-size", "Notch and bubble size",
+                s.cfg_snapshot.overlay_scale.size(), OverlayScale::MAX_SIZE, |v, n| v.size_percent = n))
+            .child(overlay_slider(k, "notch-text", "Notch and bubble text scale",
+                s.cfg_snapshot.overlay_scale.text(), OverlayScale::MAX_TEXT, |v, n| v.text_percent = n))
             .child(toggle_row(
                 "Show notch at bottom",
                 "Keep browser tabs clear. The panel floats above the bottom edge and expands upward.",

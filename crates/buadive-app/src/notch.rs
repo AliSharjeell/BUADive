@@ -99,6 +99,8 @@ impl TrayCommand {
 }
 
 struct NotchRows<'a> {
+    text_scale: f32,
+    page_limit: usize,
     flash: Option<(&'a str, f32)>,
     activity: Activity,
     clock: &'a str,
@@ -254,12 +256,17 @@ struct NotchWindowState {
     tracking_mouse: bool,
     output_page: usize,
     page_timestamp: Option<Instant>,
-    page_scale: f32,
+    page_scale: (f32, f32),
+    page_limit: usize,
     reply_lines: Vec<String>,
     dismissed_output_at: Option<Instant>,
     animation_origin: Instant,
     mic_until: Option<Instant>,
     last_tick: Instant,
+    // Mouse events and native panel placement use backing pixels per point.
+    // Painting and hit testing include the selected zoom as well.
+    backing_scale: f32,
+    scale_limit: f32,
     scale: f32,
     wave: [f32; 16],
     timer_running: bool,
@@ -317,12 +324,15 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         tracking_mouse: false,
         output_page: 0,
         page_timestamp: None,
-        page_scale: 0.,
+        page_scale: (0., 0.),
+        page_limit: REPLY_PAGE_LINES,
         reply_lines: Vec::new(),
         dismissed_output_at: None,
         animation_origin: Instant::now(),
         mic_until: None,
         last_tick: Instant::now(),
+        backing_scale: 1.,
+        scale_limit: f32::INFINITY,
         scale: 1.0,
         wave: [0.0; 16],
         timer_running: false,
@@ -481,36 +491,42 @@ fn is_compact_output_visible(
     output_updated_at.is_some_and(|at| dismissed_output_at != Some(at))
 }
 
-fn compact_output_lines(output: &str, font: Option<&Font>, scale: f32) -> Vec<String> {
+fn compact_output_lines(output: &str, font: Option<&Font>, scale: f32, text_scale: f32) -> Vec<String> {
     let trimmed = output.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
     let max_w = (COMPACT_W as f32 - 74.0) * scale;
-    let px = 11.8 * scale;
+    let px = 11.8 * scale * text_scale;
     wrap_text_lines(trimmed, font, px, max_w, usize::MAX)
 }
 
+#[cfg(test)]
 fn compact_output_target_h(output: &str, show: bool, font: Option<&Font>, scale: f32) -> f32 {
     if !show {
         return 0.0;
     }
-    reply_height(&compact_output_lines(output, font, scale))
+    reply_height(&compact_output_lines(output, font, scale, 1.), 1., REPLY_PAGE_LINES)
+}
+
+// Keep the navigation buttons reachable when both size and line spacing grow.
+fn reply_page_limit(size: f32, text: f32) -> usize {
+    (REPLY_PAGE_LINES as f32 / (size * text)).floor().max(1.) as usize
 }
 
 // Keep navigation stationary and avoid leaving a single orphan line on the last page.
-fn reply_page_size(count: usize) -> usize {
-    let pages = count.div_ceil(REPLY_PAGE_LINES).max(1);
+fn reply_page_size(count: usize, limit: usize) -> usize {
+    let pages = count.div_ceil(limit).max(1);
     count.div_ceil(pages).max(1)
 }
 
-fn reply_height(lines: &[String]) -> f32 {
+fn reply_height(lines: &[String], text_scale: f32, limit: usize) -> f32 {
     if lines.is_empty() {
         return 0.0;
     }
-    let nav = if lines.len() > REPLY_PAGE_LINES { REPLY_NAV_H } else { 0. };
-    let n = reply_page_size(lines.len()) as f32;
-    (COMPACT_OUT_PAD_TOP + n * COMPACT_OUT_LINE_H + COMPACT_OUT_PAD_BOT + nav).max(34.0)
+    let nav = if lines.len() > limit { REPLY_NAV_H } else { 0. };
+    let n = reply_page_size(lines.len(), limit) as f32;
+    (COMPACT_OUT_PAD_TOP + n * COMPACT_OUT_LINE_H * text_scale + COMPACT_OUT_PAD_BOT + nav).max(34.0)
 }
 
 fn compact_hide_button_bounds(lw: f32) -> (f32, f32, f32, f32) {
@@ -583,10 +599,10 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
             }
             if ly >= total_h - REPLY_NAV_H && ly <= total_h {
                 let count = st.reply_lines.len();
-                if count > REPLY_PAGE_LINES {
+                if count > st.page_limit {
                     return if lx < 90. && st.output_page > 0 {
                         NotchHit::ReplyPage(st.output_page - 1)
-                    } else if lx > lw - 90. && st.output_page + 1 < count.div_ceil(REPLY_PAGE_LINES) {
+                    } else if lx > lw - 90. && st.output_page + 1 < count.div_ceil(st.page_limit) {
                         NotchHit::ReplyPage(st.output_page + 1)
                     } else {
                         NotchHit::None
@@ -871,7 +887,7 @@ fn expanded_detail_lines(
     scale: f32,
 ) -> Vec<String> {
     let max_w = (EXP_W as f32 - 36.0) * scale;
-    let font_px = 11.5 * scale;
+    let font_px = 11.5 * scale * rows.text_scale;
     let source = match row_idx {
         0 => rows.speech.to_string(),
         1 => rows.thinking.to_string(),
@@ -909,7 +925,7 @@ fn target_extra_height(
     };
     let lines = expanded_detail_lines(r, rows, font, scale);
     let n = lines.len().clamp(1, MAX_EXPAND_LINES) as f32;
-    EXPAND_PAD_TOP + n * EXPAND_LINE_H + EXPAND_PAD_BOT
+    EXPAND_PAD_TOP + n * EXPAND_LINE_H * rows.text_scale + EXPAND_PAD_BOT
 }
 
 fn reveal(progress: f32, start: f32) -> f32 {
@@ -917,10 +933,19 @@ fn reveal(progress: f32, start: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+impl NotchWindowState {
+    fn sync_scale(&mut self) -> buadive_core::config::OverlayScale {
+        let scale = self.shared.config.read().overlay_scale;
+        self.scale = (self.backing_scale * scale.size()).min(self.scale_limit);
+        scale
+    }
+}
+
 fn tick_notch_animation(hwnd: Window) {
     {
         let mut guard = state_slot().lock();
         let Some(st) = guard.as_mut() else { return };
+        let overlay = st.sync_scale();
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
         let voice = st.shared.voice.ui_state();
@@ -931,7 +956,7 @@ fn tick_notch_animation(hwnd: Window) {
             if let Some(at) = status.output_updated_at {
                 if st.bubble != Some(at) && !status.output_quiet {
                     st.bubble = Some(at);
-                    buadive_cursor::bubbles::show(&status.output_text);
+                    buadive_cursor::bubbles::show(&status.output_text, overlay);
                 }
             }
         } else if st.bubble.take().is_some() {
@@ -964,12 +989,17 @@ fn tick_notch_animation(hwnd: Window) {
             st.page_timestamp = live.output_updated_at;
             st.reply_lines.clear();
         }
+        let page_limit = reply_page_limit(overlay.size(), overlay.text());
         if !compact_output_visible {
             st.reply_lines.clear();
-        } else if st.reply_lines.is_empty() || st.page_scale != st.scale {
-            st.page_scale = st.scale;
-            st.reply_lines = compact_output_lines(&live.output_text, st.font_reg, st.scale);
-            st.output_page = st.output_page.min(st.reply_lines.len().div_ceil(REPLY_PAGE_LINES).saturating_sub(1));
+        } else if st.reply_lines.is_empty()
+            || st.page_scale != (st.scale, overlay.text())
+            || st.page_limit != page_limit
+        {
+            st.page_limit = page_limit;
+            st.page_scale = (st.scale, overlay.text());
+            st.reply_lines = compact_output_lines(&live.output_text, st.font_reg, st.scale, overlay.text());
+            st.output_page = st.output_page.min(st.reply_lines.len().div_ceil(st.page_limit).saturating_sub(1));
         }
         let output_active = compact_output_visible;
         let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
@@ -985,6 +1015,8 @@ fn tick_notch_animation(hwnd: Window) {
         st.expanded = typing || mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
         let speech_str = resolve_speech_text(&voice, &live, st.stop_flash_until);
         let rows = NotchRows {
+            text_scale: overlay.text(),
+            page_limit: st.page_limit,
             speech: &speech_str,
             flash: None,
             activity: live.activity,
@@ -1012,7 +1044,7 @@ fn tick_notch_animation(hwnd: Window) {
         let target_extra = if !st.expanded {
             0.0
         } else if compact {
-            reply_height(&st.reply_lines)
+            reply_height(&st.reply_lines, overlay.text(), st.page_limit)
         } else {
             target_extra_height(st.expanded_row, &rows, st.font_reg, st.scale)
         };
@@ -1082,6 +1114,7 @@ fn notch_hidden(st: &NotchWindowState) -> bool {
 fn render_and_present(hwnd: Window) {
     let mut guard = state_slot().lock();
     let Some(st) = guard.as_mut() else { return };
+    let overlay = st.sync_scale();
     // Presenting would show the window again. The animation tick still runs while hidden,
     // because it is also what watches for Esc during a task.
     let hidden = notch_hidden(st);
@@ -1133,6 +1166,8 @@ fn render_and_present(hwnd: Window) {
         (live.activity, live.tool_text.as_str())
     };
     let rows = NotchRows {
+        text_scale: overlay.text(),
+        page_limit: st.page_limit,
         speech: &speech,
         flash: live.action_flash.as_ref().and_then(|(start, last, label)| {
             let strength = flash_strength(start.elapsed().as_secs_f32(), last.elapsed().as_secs_f32());
@@ -1176,7 +1211,7 @@ fn render_and_present(hwnd: Window) {
         st.font_reg,
         st.font_bold,
     ) {
-        present(hwnd, &frame, st.scale, st.motion.lift.value, bottom);
+        present(hwnd, &frame, st.backing_scale, st.motion.lift.value, bottom);
     }
 }
 
@@ -1532,9 +1567,9 @@ fn paint_compact_notch(
     let max_text_w = (text_right - text_x).max(40.0) * scale;
     let face_bold = bold.or(regular);
     let face_reg = regular.or(bold);
-    let primary_px = 12.6 * scale;
-    let sub_px = 11.2 * scale;
-    let baseline = ((cy + 4.3) * scale) as i32;
+    let primary_px = 12.6 * scale * rows.text_scale;
+    let sub_px = 11.2 * scale * rows.text_scale;
+    let baseline = ((cy + 4.3 * rows.text_scale) * scale) as i32;
 
     if rows.typing_active || !rows.draft.is_empty() {
         if let Some(fr) = face_reg {
@@ -1598,7 +1633,11 @@ fn paint_compact_notch(
                     sub_px,
                     (text_x * scale + primary_w + 6.0 * scale) as i32,
                     baseline,
-                    scale_rgb(if transcribing { (195,195,201) } else { (156,156,164) }, alpha_f),
+                    scale_rgb(if transcribing || phase == CompactPhase::Speaking {
+                        (225, 225, 232)
+                    } else {
+                        (180, 180, 190)
+                    }, alpha_f),
                 );
             }
         }
@@ -1628,7 +1667,7 @@ fn paint_compact_notch(
             frame.fill_path(&pill, &paint, FillRule::Winding, transform, None);
         }
         if let Some(fb) = face_bold {
-            let hide_px = 10.2 * scale;
+            let hide_px = 10.2 * scale * rows.text_scale;
             let hw = buadive_cursor::typography::measure_text("Hide", hide_px, Some(fb));
             let hx = ((hx0 + hx1) * 0.5 * scale - hw * 0.5) as i32;
             let hy = (((hy0 + hy1) * 0.5 + 3.4) * scale) as i32;
@@ -1644,20 +1683,20 @@ fn paint_compact_notch(
         if let Some(fr) = face_reg {
             let fallback;
             let lines = if rows.reply_lines.is_empty() {
-                fallback = compact_output_lines(rows.output, Some(fr), scale);
+                fallback = compact_output_lines(rows.output, Some(fr), scale, rows.text_scale);
                 &fallback[..]
             } else { rows.reply_lines };
-            let px = 11.8 * scale;
-            let pages = lines.len().div_ceil(REPLY_PAGE_LINES);
+            let px = 11.8 * scale * rows.text_scale;
+            let pages = lines.len().div_ceil(rows.page_limit);
             let page = rows.output_page.min(pages.saturating_sub(1));
-            let page_size = reply_page_size(lines.len());
-            if pages > 1 && extra_h >= page_size as f32 * COMPACT_OUT_LINE_H + 35. {
+            let page_size = reply_page_size(lines.len(), rows.page_limit);
+            if pages > 1 && extra_h >= page_size as f32 * COMPACT_OUT_LINE_H * rows.text_scale + 35. {
                 let baseline = ((lh - 11.) * scale) as i32;
                 let number = format!("{} / {pages}", page + 1);
                 for (label, x, enabled) in [
                     ("Previous", 16., page > 0),
                     (number.as_str(), lw / 2. - 14., false),
-                    ("Next", lw - 45., page + 1 < pages),
+                    ("Next", lw - 45. * rows.text_scale, page + 1 < pages),
                 ] {
                     let color = if enabled { (239, 239, 241) } else { (133, 133, 142) };
                     draw_text(&mut frame, fr, label, px, (x * scale) as i32, baseline, scale_rgb(color, out_alpha));
@@ -1665,7 +1704,7 @@ fn paint_compact_notch(
             }
             let visible = lines.chunks(page_size).nth(page).unwrap_or_default();
             for (i, line) in visible.iter().enumerate() {
-                let ly = top_y + COMPACT_OUT_PAD_TOP + 11.5 + (i as f32) * COMPACT_OUT_LINE_H;
+                let ly = top_y + COMPACT_OUT_PAD_TOP + (11.5 + i as f32 * COMPACT_OUT_LINE_H) * rows.text_scale;
                 if ly + 4.0 > lh {
                     break;
                 }
@@ -1935,7 +1974,7 @@ fn paint_notch(
     };
     let phase = phase_owned.as_str();
     let face = bold.or(regular);
-    let badge_w = 34. + buadive_cursor::typography::measure_text(phase, 11. * scale, face) / scale;
+    let badge_w = 34. + buadive_cursor::typography::measure_text(phase, 11. * scale * rows.text_scale, face) / scale;
     let badge_x = if stop_active { lw - 43. - badge_w } else { lw - 14. - badge_w };
     if !phase.is_empty() {
         paint.set_color(Color::from_rgba8(239, 239, 241, alpha));
@@ -1953,7 +1992,7 @@ fn paint_notch(
             frame.fill_path(&tick, &paint, FillRule::Winding, transform, None);
         }
         if let Some(f) = face {
-            draw_text(&mut frame, f, phase, 11. * scale, ((badge_x + 23.) * scale) as i32,
+            draw_text(&mut frame, f, phase, 11. * scale * rows.text_scale, ((badge_x + 23.) * scale) as i32,
                 (24. * scale) as i32, scale_rgb((18, 18, 20), alpha_f));
         }
     }
@@ -1964,7 +2003,7 @@ fn paint_notch(
         let text_x = 116.0;
         let right = if phase.is_empty() { lw - 46. } else { badge_x - 10. };
         let max_w = (right - text_x - 14.).max(30.) * scale;
-        let size = 13.0 * scale;
+        let size = 13.0 * scale * rows.text_scale;
         let shown = if !rows.listening && !rows.running {
             if rows.monitoring { "Standby" } else { "Muted" }.to_string()
         } else if rows.speech.is_empty() {
@@ -1979,7 +2018,7 @@ fn paint_notch(
         } else {
             scale_rgb((246, 246, 249), alpha_f)
         };
-        let baseline = (g.row_y[0].0 + 18.5) * scale;
+        let baseline = (g.row_y[0].0 + 14. + 4.5 * rows.text_scale) * scale;
         draw_text(&mut frame, f, &shown, size, (text_x * scale) as i32, baseline as i32, col);
     }
 
@@ -2000,29 +2039,29 @@ fn paint_notch(
 
         // Subtle micro tag ("Think", "Tools", "Reply")
         if let Some(fb) = bold.or(regular) {
-            let tag_size = 10.2 * scale;
+            let tag_size = 10.2 * scale * rows.text_scale;
             draw_text(
                 &mut frame,
                 fb,
                 label,
                 tag_size,
                 (17.0 * scale) as i32,
-                ((cy + 3.6) * scale) as i32,
+                ((cy + 3.6 * rows.text_scale) * scale) as i32,
                 scale_rgb(if active { (239, 239, 241) } else { (148, 148, 154) }, alpha_f),
             );
         }
 
         // Single-line compact content (head-truncated cleanly so replies & thoughts read left-to-right!)
         if let Some(f) = regular {
-            let content_x = 59.0;
+            let content_x = 17. + 42. * rows.text_scale;
             let has_time = r_idx == 3 && !content.is_empty() && !rows.clock.is_empty();
-            let inset = if has_time { 78. } else { 18. };
+            let inset = if has_time { 78. * rows.text_scale } else { 18. };
             if has_time {
-                draw_text(&mut frame, f, rows.clock, 10.8 * scale, ((lw - 62.) * scale) as i32,
-                    ((cy + 3.8) * scale) as i32, scale_rgb((155, 165, 173), alpha_f));
+                draw_text(&mut frame, f, rows.clock, 10.8 * scale * rows.text_scale, ((lw - 62. * rows.text_scale) * scale) as i32,
+                    ((cy + 3.8 * rows.text_scale) * scale) as i32, scale_rgb((155, 165, 173), alpha_f));
             }
             let max_w = (lw - inset - content_x).max(60.0) * scale;
-            let size = if r_idx == 3 { 12.2 * scale } else { 11.6 * scale };
+            let size = (if r_idx == 3 { 12.2 } else { 11.6 }) * scale * rows.text_scale;
             let flat = content.trim().replace('\n', "  ");
             let display = if flat.is_empty() {
                 if active { format!("{phase}…") } else { "—".into() }
@@ -2042,7 +2081,7 @@ fn paint_notch(
                 &display,
                 size,
                 (content_x * scale) as i32,
-                ((cy + 4.0) * scale) as i32,
+                ((cy + 4.0 * rows.text_scale) * scale) as i32,
                 col,
             );
         }
@@ -2059,14 +2098,14 @@ fn paint_notch(
             }
             if let Some(f) = regular {
                 let lines = expanded_detail_lines(er, rows, Some(f), scale);
-                let px = 11.5 * scale;
+                let px = 11.5 * scale * rows.text_scale;
                 let col = match er {
                     1 => scale_rgb((186, 186, 196), alpha_f),
                     2 => scale_rgb((196, 224, 220), alpha_f),
                     _ => scale_rgb((240, 240, 246), alpha_f),
                 };
                 for (i, line) in lines.iter().enumerate() {
-                    let ly = dy0 + EXPAND_PAD_TOP + 12.0 + (i as f32) * EXPAND_LINE_H;
+                    let ly = dy0 + EXPAND_PAD_TOP + (12.0 + i as f32 * EXPAND_LINE_H) * rows.text_scale;
                     if ly + 3.0 > dy1 {
                         break;
                     }
@@ -2093,7 +2132,7 @@ fn paint_notch(
             let cover = rounded_rect(6., top, lw - 12., bottom - top, 10.)?;
             paint.set_color(Color::from_rgba8(0, 0, 0, (strength * 255.) as u8));
             frame.fill_path(&cover, &paint, FillRule::Winding, transform, None);
-            let size = 19. * scale;
+            let size = 19. * scale * rows.text_scale;
             let title = truncate_head(text, f, size, (lw - 50.) * scale);
             let width: f32 = buadive_cursor::typography::measure_text(&title, size, Some(f));
             let mut layer = Pixmap::new(w as u32, (36. * scale).ceil() as u32)?;
@@ -2207,6 +2246,8 @@ fn action_flash_holds_through_a_burst_and_fades_out() {
 #[test]
 fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
     let base = NotchRows {
+        text_scale: 1.,
+        page_limit: REPLY_PAGE_LINES,
         flash: None,
         activity: Activity::Idle,
         clock: "",
@@ -2283,14 +2324,37 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
 }
 
 #[test]
+fn scaled_speech_tail_fits_with_ellipsis_and_unicode_spaces() {
+    let font = inter(false).unwrap();
+    let text = "an earlier phrase and words\u{3000}near the end";
+    for width in 70..240 {
+        let tail = truncate_tail(text, font, 17., width as f32);
+        assert!(buadive_cursor::typography::measure_text(&tail, 17., Some(font)) <= width as f32 + 0.01);
+        assert!(tail.ends_with("end"));
+    }
+}
+
+#[test]
+fn larger_reply_text_wraps_and_adds_line_spacing() {
+    let message = "Reading the current window. ".repeat(6);
+    let normal = compact_output_lines(&message, inter(false), 1.25, 1.);
+    let large = compact_output_lines(&message, inter(false), 1.25, 1.25);
+    assert!(large.len() > normal.len());
+    let limit = reply_page_limit(1.5, 1.25);
+    assert!(limit < REPLY_PAGE_LINES);
+    assert!(reply_height(&large, 1.25, limit) > reply_height(&large, 1., limit));
+    assert_eq!(large.join(" "), message.trim());
+}
+
+#[test]
 fn reading_drawer_preserves_every_page_and_long_words() {
     let long = format!("{}{}", "A new line.\n".repeat(47), "end".repeat(70));
-    let lines = compact_output_lines(&long, None, 1.);
+    let lines = compact_output_lines(&long, None, 1., 1.);
     assert!(lines.len() > 47);
     assert_eq!(lines.concat(), long.replace('\n', ""));
-    assert_eq!(reply_page_size(19), 10);
+    assert_eq!(reply_page_size(19, REPLY_PAGE_LINES), 10);
     for count in 1..512 {
-        let size = reply_page_size(count);
+        let size = reply_page_size(count, REPLY_PAGE_LINES);
         assert!(size <= REPLY_PAGE_LINES);
         assert_eq!(count.div_ceil(size), count.div_ceil(REPLY_PAGE_LINES));
     }
@@ -2332,9 +2396,18 @@ fn truncate_tail(text: &str, f: &Font, size: f32, max_w: f32) -> String {
         width += char_advance(f, ch, size);
         if width > max_w {
             start = idx + ch.len_utf8();
+            // Reserve space for the ellipsis before choosing a word boundary.
+            width += char_advance(f, '\u{2026}', size) - char_advance(f, ch, size);
+            for next in text[start..].chars() {
+                if width <= max_w {
+                    break;
+                }
+                width -= char_advance(f, next, size);
+                start += next.len_utf8();
+            }
             if let Some(boundary) = text[start..].find(char::is_whitespace) {
                 if boundary < 16 {
-                    start += boundary + 1;
+                    start += boundary;
                 }
             }
             break;
@@ -2513,6 +2586,10 @@ fn tray_menu_opens_or_quits_and_ignores_dismissal() {
 }
 
 pub fn preview(path: &str) -> Result<()> {
+    let config = AppConfig::load();
+    let floating = config.floating_notch;
+    let overlay = config.overlay_scale;
+    let scale = 1.5 * overlay.size();
     let regular = inter(false);
     let bold = inter(true);
     let levels = [
@@ -2523,6 +2600,8 @@ pub fn preview(path: &str) -> Result<()> {
         "Drawing the roof and windows".to_string(),
     ];
     let rows = NotchRows {
+        text_scale: overlay.text(),
+        page_limit: reply_page_limit(overlay.size(), overlay.text()),
         flash: None,
         activity: Activity::Idle,
         clock: "14:08:37",
@@ -2547,7 +2626,6 @@ pub fn preview(path: &str) -> Result<()> {
         typing_active: false,
         draft: "",
     };
-    let floating = AppConfig::load().floating_notch;
     let preview_motion = |compact, extra| {
         let mut motion = NotchMotion::new(floating);
         motion.advance(true, compact, extra, 0., true);
@@ -2556,7 +2634,7 @@ pub fn preview(path: &str) -> Result<()> {
     // Render detailed 4-row preview
     paint_notch(
         preview_motion(false, 0.0),
-        1.5,
+        scale,
         &levels,
         &rows,
         None,
@@ -2578,14 +2656,14 @@ pub fn preview(path: &str) -> Result<()> {
             tools: if activity == Activity::Watching { "Watching for changes…" } else { "Drawing the house…" },
             ..rows
         };
-        paint_notch(preview_motion(false, 0.), 1.5, &levels, &sample, None, None, false, false, false,
+        paint_notch(preview_motion(false, 0.), scale, &levels, &sample, None, None, false, false, false,
             regular, bold).ok_or_else(|| anyhow!("Could not paint activity"))?
             .save_png(format!("{}-{name}.png", path.trim_end_matches(".png")))?;
     }
 
     // Render sleek monotone Compact Notch previews (including expandable/hideable output drawer!)
     let stem = path.trim_end_matches(".png");
-    paint_shell(NotchMotion::new(floating), 3.0).ok_or_else(|| anyhow!("Idle droplet render failed"))?
+    paint_shell(NotchMotion::new(floating), 3.0 * overlay.size()).ok_or_else(|| anyhow!("Idle droplet render failed"))?
         .save_png(format!("{stem}-idle.png"))?;
     let answer = concat!(
         "The small arrow means this is a shortcut. It points to a file or app stored somewhere else.\n",
@@ -2599,24 +2677,24 @@ pub fn preview(path: &str) -> Result<()> {
         "That gives you another link to the same file. Changes made through either shortcut appear in both places."
 
     );
-    debug_assert!(compact_output_lines(answer, regular, 1.5).len() > REPLY_PAGE_LINES);
+    debug_assert!(compact_output_lines(answer, regular, scale, rows.text_scale).len() > rows.page_limit);
     let compact_samples = [
         ("reading", NotchRows {
             compact: true, listening: false, running: false, speaking: false,
             reading_aloud: true, monitoring: true, output: answer, show_compact_output: true, ..rows
-        }, compact_output_target_h(answer, true, regular, 1.5)),
+        }),
         ("reply", NotchRows {
             compact: true, listening: false, running: false, speaking: false,
             output: answer, show_compact_output: true, ..rows
-        }, compact_output_target_h(answer, true, regular, 1.5)),
+        }),
         ("reply-next", NotchRows {
             compact: true, listening: false, running: false, speaking: false, output_page: 1,
             output: answer, show_compact_output: true, ..rows
-        }, compact_output_target_h(answer, true, regular, 1.5)),
+        }),
         ("typing", NotchRows {
             compact: true, typing_active: true, listening: false,
             speech: "", output: "", draft: "Open my calendar", ..rows
-        }, 0.0),
+        }),
         (
             "compact-speaking",
             NotchRows {
@@ -2628,7 +2706,6 @@ pub fn preview(path: &str) -> Result<()> {
                 output: "",
                 ..rows
             },
-            0.0,
         ),
         (
             "compact-listening",
@@ -2641,7 +2718,6 @@ pub fn preview(path: &str) -> Result<()> {
                 output: "",
                 ..rows
             },
-            0.0,
         ),
         (
             "compact-starting-cli",
@@ -2654,7 +2730,6 @@ pub fn preview(path: &str) -> Result<()> {
                 output: "",
                 ..rows
             },
-            0.0,
         ),
         (
             "compact-offline",
@@ -2665,7 +2740,6 @@ pub fn preview(path: &str) -> Result<()> {
                 network_badge: Some("Offline - retrying 2/3"),
                 ..rows
             },
-            0.0,
         ),
         (
             "compact-thinking",
@@ -2678,7 +2752,6 @@ pub fn preview(path: &str) -> Result<()> {
                 output: "",
                 ..rows
             },
-            0.0,
         ),
         (
             "compact-acting",
@@ -2691,7 +2764,6 @@ pub fn preview(path: &str) -> Result<()> {
                 output: "",
                 ..rows
             },
-            0.0,
         ),
         (
             "compact-watching",
@@ -2703,7 +2775,6 @@ pub fn preview(path: &str) -> Result<()> {
                 output: "",
                 ..rows
             },
-            0.0,
         ),
         (
             "compact-output",
@@ -2716,22 +2787,20 @@ pub fn preview(path: &str) -> Result<()> {
                 output: "Calculator shows 25 × 4 = 100. Ready for your next command whenever you want.",
                 ..rows
             },
-            compact_output_target_h(
-                "Calculator shows 25 × 4 = 100. Ready for your next command whenever you want.",
-                true,
-                regular,
-                1.5,
-            ),
         ),
     ];
-    for (suffix, sample, eh) in compact_samples {
-        paint_notch(preview_motion(true, eh), 1.5, &levels, &sample, None, None, false, false, false, regular, bold)
+    for (suffix, sample) in compact_samples {
+        let eh = if sample.show_compact_output {
+            let lines = compact_output_lines(sample.output, regular, scale, sample.text_scale);
+            reply_height(&lines, sample.text_scale, sample.page_limit)
+        } else { 0. };
+        paint_notch(preview_motion(true, eh), scale, &levels, &sample, None, None, false, false, false, regular, bold)
             .ok_or_else(|| anyhow!("Could not paint {suffix}"))?
             .save_png(format!("{stem}-{suffix}.png"))?;
     }
 
     // Also render expanded Row 4 (Output) preview alongside for visual verification!
-    let extra = target_extra_height(Some(3), &rows, regular, 1.5);
+    let extra = target_extra_height(Some(3), &rows, regular, scale);
     let exp_path = if let Some(stem) = path.strip_suffix(".png") {
         format!("{}-expanded.png", stem)
     } else {
@@ -2739,7 +2808,7 @@ pub fn preview(path: &str) -> Result<()> {
     };
     paint_notch(
         preview_motion(false, extra),
-        1.5,
+        scale,
         &levels,
         &rows,
         Some(3),

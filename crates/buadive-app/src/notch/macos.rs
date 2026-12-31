@@ -222,7 +222,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         let now = Instant::now();
         if animating && now >= next_frame {
             let moving = state_slot().lock().as_mut().is_some_and(|st| {
-                st.scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
+                st.backing_scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
                 st.motion.moving()
             });
             let hz = DISPLAY_HZ.load(Ordering::Relaxed);
@@ -249,7 +249,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
                     }
                 }
                 if let Some(st) = state_slot().lock().as_mut() {
-                    st.scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
+                    st.backing_scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
                 }
                 next_check = Instant::now() + IDLE_CHECK;
                 render_and_present(Window);
@@ -322,7 +322,7 @@ fn handle(input: Input) {
 
 /// Mouse events arrive in points. The shared hit test expects painted pixels.
 fn pixels(x: f64, y: f64) -> (i32, i32) {
-    let scale = state_slot().lock().as_ref().map_or(1.0, |st| st.scale) as f64;
+    let scale = state_slot().lock().as_ref().map_or(1.0, |st| st.backing_scale) as f64;
     ((x * scale) as i32, (y * scale) as i32)
 }
 
