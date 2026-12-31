@@ -20,7 +20,7 @@ pub(crate) mod x11;
 use platform::Backend;
 pub use platform::enumerate_visible_windows;
 #[cfg(windows)]
-pub use platform::window_info_from_hwnd;
+pub use platform::{foreground_window, window_info_from_hwnd};
 #[cfg(target_os = "macos")]
 pub use platform::{
     foreground_window, is_system_hud_at, is_system_hud_owner, is_verified_system_hud_owner,
@@ -167,10 +167,20 @@ impl UiaEngine {
                             let _ = reply.send(backend.expand_subtree(&element_id, limit));
                         }
                         UiaCommand::SnapshotForeground { observe_only, max_nodes, reply } => {
-                            let _ = reply.send(backend.snapshot(None, max_nodes, observe_only));
+                            let captured_at = std::time::Instant::now();
+                            let snapshot = backend.snapshot(None, max_nodes, observe_only).map(|mut snapshot| {
+                                snapshot.captured_at = Some(captured_at);
+                                snapshot
+                            });
+                            let _ = reply.send(snapshot);
                         }
                         UiaCommand::SnapshotWindow { hwnd, max_nodes, reply } => {
-                            let _ = reply.send(backend.snapshot(Some(hwnd), max_nodes, false));
+                            let captured_at = std::time::Instant::now();
+                            let snapshot = backend.snapshot(Some(hwnd), max_nodes, false).map(|mut snapshot| {
+                                snapshot.captured_at = Some(captured_at);
+                                snapshot
+                            });
+                            let _ = reply.send(snapshot);
                         }
                         UiaCommand::ListWindows { reply } => {
                             let _ = reply.send(Ok(enumerate_visible_windows()));

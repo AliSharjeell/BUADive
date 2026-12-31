@@ -631,11 +631,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
                     notch::wake();
                     if !runner.status().running {
-                        let prep_runner = runner.clone();
                         let prep_cfg = settings.read().clone();
-                        tokio::spawn(async move {
-                            prep_runner.prepare_for_activation(&prep_cfg).await;
-                        });
+                        tokio::spawn(runner.prepare_for_activation(prep_cfg));
                     }
                     continue;
                 }
