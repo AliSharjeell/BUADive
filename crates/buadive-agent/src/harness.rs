@@ -48,8 +48,6 @@ pub struct LiveStatus {
     pub offline_retry: Option<String>,
     pub step: usize,
     pub goal: String,
-    /// Identifies each accepted prompt, including repeated text in the same session.
-    pub goal_updated_at: Option<Instant>,
     pub status_text: String,
     pub last_run_id: Option<String>,
     pub paused_tasks: Vec<PausedTaskStatus>,
@@ -74,11 +72,6 @@ pub struct LiveStatus {
 }
 
 impl LiveStatus {
-    fn set_goal(&mut self, text: &str) {
-        self.goal = text.to_owned();
-        self.goal_updated_at = Some(Instant::now());
-    }
-
     pub fn compact_tool(&self) -> Option<(Activity, &str)> {
         let (activity, at, text) = self.tool_caption.as_ref()?;
         // Keep a fast tool legible through the beginning of the next planning turn.
@@ -397,7 +390,6 @@ impl AgentHarness {
                 self.hub.set_task_active(true);
             }
             status.running = true;
-            status.set_goal(&input.text);
             status.paused_tasks.clear();
             status.activity = Activity::Reading;
             status.output_text.clear();
@@ -495,6 +487,7 @@ impl AgentHarness {
             let mut st = self.live_status.write();
             st.running = true;
             st.step = 0;
+            st.goal = input.text.clone();
             st.status_text = format!("Starting: {}", input.text);
             st.thinking_text.clear();
             st.tool_text.clear();
@@ -1103,7 +1096,7 @@ impl AgentHarness {
                 self.traces.update_goal(&run_id, &input.text);
                 {
                     let mut st = self.live_status.write();
-                    st.set_goal(&input.text);
+                    st.goal = input.text.clone();
                     st.activity = Activity::Reading;
                     st.action_flash = None;
                     st.tool_caption = None;
@@ -6118,7 +6111,7 @@ impl AgentHarness {
                 }
                 apply_cumulative_voice_update(input, committed_prefix, ev);
                 self.traces.update_goal(run_id, &input.text);
-                self.live_status.write().set_goal(&input.text);
+                self.live_status.write().goal = input.text.clone();
                 let label = if ev.is_final {
                     "Final Utterance Steer"
                 } else {

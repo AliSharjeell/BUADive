@@ -543,7 +543,10 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_KEYDOWN if wparam.0 == VK_UP.0 as usize || wparam.0 == VK_DOWN.0 as usize => {
-            recall_prompt(hwnd, wparam.0 == VK_UP.0 as usize);
+            // One history step per press, even when Windows repeats the key.
+            if lparam.0 & (1 << 30) == 0 {
+                browse_replies(hwnd, wparam.0 == VK_UP.0 as usize);
+            }
             LRESULT(0)
         }
         WM_CHAR => {

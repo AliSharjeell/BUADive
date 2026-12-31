@@ -123,7 +123,8 @@ struct NotchRows<'a> {
     running: bool,
     listening: bool,
     typing_active: bool,
-    has_prompt: bool,
+    has_reply: bool,
+    previous_reply: bool,
     draft: &'a str,
 }
 
@@ -263,7 +264,7 @@ struct NotchWindowState {
     page_limit: usize,
     reply_lines: Vec<String>,
     dismissed_output_at: Option<Instant>,
-    prompt: PromptHistory,
+    replies: ReplyHistory,
     animation_origin: Instant,
     mic_until: Option<Instant>,
     last_tick: Instant,
@@ -421,7 +422,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         page_limit: REPLY_PAGE_LINES,
         reply_lines: Vec::new(),
         dismissed_output_at: None,
-        prompt: PromptHistory::default(),
+        replies: ReplyHistory::default(),
         animation_origin: Instant::now(),
         mic_until: None,
         last_tick: Instant::now(),
@@ -515,7 +516,7 @@ fn toggle_notch_mode(hwnd: Window) {
 /// Dismiss only this reply. The next reply has a different timestamp.
 pub fn dismiss_output() {
     if let Some(st) = state_slot().lock().as_mut() {
-        st.dismissed_output_at = live_status(st).output_updated_at.or(st.dismissed_output_at);
+        st.dismiss_reply();
         st.hovered_hide = false;
         st.expanded_row = None;
     }
@@ -529,60 +530,74 @@ fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, o
         || (!running && (output_fresh || (cli_booting && !listening)))
 }
 
-/// Only the latest submitted prompt is retained, in memory, for the current session.
-#[derive(Default)]
-struct PromptHistory {
+struct SavedReply {
     text: String,
-    updated_at: Option<Instant>,
-    #[cfg(windows)]
-    saved_draft: Option<String>,
+    clock: String,
+    at: Instant,
 }
 
-impl PromptHistory {
-    fn remember(&mut self, text: &str, at: Instant) {
-        if self.updated_at.is_none_or(|old| at > old) && !text.trim().is_empty() {
-            self.text = text.trim().to_owned();
-            self.updated_at = Some(at);
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplySelection {
+    Latest,
+    Previous,
+}
 
-    #[cfg(windows)]
-    fn recall(&mut self, draft: &mut String, previous: bool) -> bool {
-        if previous && !self.text.is_empty() && self.saved_draft.is_none() {
-            self.saved_draft = Some(std::mem::replace(draft, self.text.clone()));
-            return true;
-        }
-        if !previous {
-            if let Some(saved) = self.saved_draft.take() {
-                *draft = saved;
-                return true;
-            }
-        }
-        false
-    }
+/// The two most recent replies stay in memory only for the current session.
+/// Browsing changes the reading drawer, never the editable command.
+#[derive(Default)]
+struct ReplyHistory {
+    latest: Option<SavedReply>,
+    previous: Option<SavedReply>,
+    selected: Option<ReplySelection>,
+    cleared_at: Option<Instant>,
+}
 
-    // Compose only the notch's copy. Speech and desktop bubbles still get the original reply.
-    fn compose(&self, live: &mut LiveStatus, dismissed: Option<Instant>) {
-        let Some(at) = self.updated_at else { return };
-        if self.text.is_empty() || dismissed.is_some_and(|d| d >= at) {
+impl ReplyHistory {
+    fn remember(&mut self, live: &LiveStatus) {
+        let Some(at) = live.output_updated_at else { return };
+        if self.cleared_at.is_some_and(|t| at <= t)
+            || self.latest.as_ref().is_some_and(|r| at <= r.at)
+            || !is_compact_output_visible(&live.output_text, Some(at), None)
+        {
             return;
         }
-        if live.output_updated_at.is_some_and(|reply| reply >= at) {
-            if is_compact_output_visible(&live.output_text, live.output_updated_at, dismissed) {
-                live.output_text = format!("You: {}\nReply: {}", self.text, live.output_text);
-            }
-        } else {
-            live.output_text = format!("You: {}", self.text);
-            live.output_updated_at = Some(at);
-            live.output_clock.clear();
+        self.previous = self.latest.replace(SavedReply {
+            text: live.output_text.clone(),
+            clock: live.output_clock.clone(),
+            at,
+        });
+        self.selected = None;
+    }
+
+    #[cfg(windows)]
+    fn browse(&mut self, older: bool, visible: Option<Instant>) {
+        use ReplySelection::*;
+        let latest_visible = self.latest.as_ref().is_some_and(|r| Some(r.at) == visible);
+        self.selected = match (older, self.selected) {
+            (true, Some(Previous)) => Some(Previous),
+            (true, _) if latest_visible && self.previous.is_some() => Some(Previous),
+            (true, _) | (false, Some(Previous)) => Some(Latest),
+            (false, _) => None,
+        };
+    }
+
+    fn display(&self, live: &mut LiveStatus) {
+        let reply = match self.selected {
+            Some(ReplySelection::Latest) => self.latest.as_ref(),
+            Some(ReplySelection::Previous) => self.previous.as_ref(),
+            None => None,
+        };
+        if let Some(reply) = reply {
+            live.output_text.clone_from(&reply.text);
+            live.output_clock.clone_from(&reply.clock);
+            live.output_updated_at = Some(reply.at);
         }
     }
 }
 
-pub fn clear_prompt_history() {
+pub fn clear_reply_history() {
     if let Some(st) = state_slot().lock().as_mut() {
-        let now = Instant::now();
-        st.prompt = PromptHistory { updated_at: Some(now), ..Default::default() };
+        st.replies = ReplyHistory { cleared_at: Some(Instant::now()), ..Default::default() };
         st.dismissed_output_at = st.shared.harness.status().output_updated_at;
         st.draft.clear();
         st.reply_lines.clear();
@@ -599,10 +614,7 @@ fn notch_status(st: &NotchWindowState, mut live: LiveStatus) -> LiveStatus {
     if cfg.shows_answers_on_screen() || cfg.reply_bubbles {
         live.output_updated_at = None;
     }
-    // Detailed mode already has a dedicated goal row during execution.
-    if !live.running || cfg.notch_mode == NotchMode::Compact || st.typing_active || !st.draft.is_empty() {
-        st.prompt.compose(&mut live, st.dismissed_output_at);
-    }
+    st.replies.display(&mut live);
     live
 }
 
@@ -896,7 +908,7 @@ fn notch_button(hwnd: Window, phase: ButtonPhase, x: i32, y: i32) {
             st.shared.harness.lens.clear();
             st.expanded_row = None;
             st.hovered_stop = false;
-            st.dismissed_output_at = live.output_updated_at;
+            st.dismiss_reply();
             if live.running {
                 st.shared.harness.set_status_text("Stopping…");
             }
@@ -911,8 +923,7 @@ fn notch_button(hwnd: Window, phase: ButtonPhase, x: i32, y: i32) {
             render_and_present(hwnd);
         }
         NotchHit::HideOutput => {
-            let live = live_status(st);
-            st.dismissed_output_at = live.output_updated_at;
+            st.dismiss_reply();
             st.hovered_hide = false;
             start_animation(hwnd, st);
             drop(guard);
@@ -949,18 +960,24 @@ fn notch_button(hwnd: Window, phase: ButtonPhase, x: i32, y: i32) {
 }
 
 #[cfg(windows)]
-fn recall_prompt(hwnd: Window, previous: bool) {
+fn browse_replies(hwnd: Window, older: bool) {
     let mut guard = state_slot().lock();
     let Some(st) = guard.as_mut() else { return };
-    if st.typing_active && st.prompt.recall(&mut st.draft, previous) {
-        if previous {
-            st.dismissed_output_at = None;
-            st.output_page = 0;
-        }
-        start_animation(hwnd, st);
-        drop(guard);
-        render_and_present(hwnd);
+    if !st.typing_active || st.replies.latest.is_none() {
+        return;
     }
+    let visible = live_status(st).output_updated_at.filter(|at| Some(*at) != st.dismissed_output_at);
+    st.replies.browse(older, visible);
+    if st.replies.selected.is_some() {
+        st.dismissed_output_at = None;
+    } else {
+        st.dismiss_reply();
+    }
+    st.reply_lines.clear();
+    st.output_page = 0;
+    start_animation(hwnd, st);
+    drop(guard);
+    render_and_present(hwnd);
 }
 
 #[cfg(windows)]
@@ -973,11 +990,7 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
     match ch {
         '\r' | '\n' => {
             let text = st.draft.trim().to_string();
-            st.prompt.saved_draft = None;
-            let commands = buadive_core::app_command::parse(&text);
-            if commands.is_none() {
-                st.prompt.remember(&text, Instant::now());
-            }
+            st.replies.selected = None;
             st.draft.clear();
             st.typing_active = false;
             let hub = st.shared.hub.clone();
@@ -987,7 +1000,7 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             drop(guard);
             platform::deactivate_focus(hwnd);
             if !text.is_empty() {
-                if let Some(commands) = commands {
+                if let Some(commands) = buadive_core::app_command::parse(&text) {
                     hub.send_app_commands(&commands);
                 } else {
                     let words = text.split_whitespace().count();
@@ -1003,7 +1016,6 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             render_and_present(hwnd);
         }
         '\x1b' => {
-            st.prompt.saved_draft = None;
             if !st.draft.is_empty() {
                 st.draft.clear();
             } else {
@@ -1118,6 +1130,11 @@ fn reveal(progress: f32, start: f32) -> f32 {
 }
 
 impl NotchWindowState {
+    fn dismiss_reply(&mut self) {
+        self.replies.selected = None;
+        self.dismissed_output_at = self.shared.harness.status().output_updated_at;
+    }
+
     fn sync_scale(&mut self) -> buadive_core::config::OverlayScale {
         let scale = self.shared.config.read().overlay_scale;
         self.scale = (self.backing_scale * scale.size()).min(self.scale_limit);
@@ -1146,9 +1163,7 @@ fn tick_notch_animation(hwnd: Window) {
         } else if st.bubble.take().is_some() {
             buadive_cursor::bubbles::clear();
         }
-        if let Some(at) = status.goal_updated_at {
-            st.prompt.remember(&status.goal, at);
-        }
+        st.replies.remember(&status);
         let live = notch_status(st, status);
         if live.running
             && !buadive_cursor::is_synthetic_escape_active()
@@ -1226,7 +1241,8 @@ fn tick_notch_animation(hwnd: Window) {
             running: live.running,
             listening,
             typing_active: st.typing_active,
-            has_prompt: !st.prompt.text.is_empty(),
+            has_reply: st.replies.latest.is_some(),
+            previous_reply: st.replies.selected == Some(ReplySelection::Previous),
             draft: &st.draft,
         };
         let target_extra = if !st.expanded {
@@ -1386,7 +1402,8 @@ fn render_and_present(hwnd: Window) {
         running: live.running,
         listening,
         typing_active: st.typing_active,
-        has_prompt: !st.prompt.text.is_empty(),
+        has_reply: st.replies.latest.is_some(),
+        previous_reply: st.replies.selected == Some(ReplySelection::Previous),
         draft: &st.draft,
     };
     let flashing = st.stop_flash_until.is_some_and(|until| Instant::now() < until);
@@ -1493,11 +1510,9 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
     if rows.listening {
         return (CompactPhase::Listening, "Listening", String::new());
     }
-    if rows.show_compact_output && rows.has_prompt && rows.clock.is_empty() {
-        return (CompactPhase::Done, "Last prompt", String::new());
-    }
     if !rows.output.trim().is_empty() {
-        return (CompactPhase::Done, "Done", rows.output.trim().replace('\n', " "));
+        let label = if rows.previous_reply { "Previous reply" } else { "Done" };
+        return (CompactPhase::Done, label, rows.output.trim().replace('\n', " "));
     }
     (CompactPhase::Listening, if rows.monitoring { "Standby" } else { "Muted" }, String::new())
 }
@@ -1775,7 +1790,13 @@ fn paint_compact_notch(
     if rows.typing_active || !rows.draft.is_empty() {
         if let Some(fr) = face_reg {
             let (shown, col) = if rows.draft.is_empty() {
-                let hint = if rows.has_prompt { "Type or \u{2191} for last prompt" } else { "Control computer" };
+                let hint = if rows.previous_reply {
+                    "Previous reply  \u{2193} Latest"
+                } else if rows.has_reply {
+                    "Type or \u{2191} for previous reply"
+                } else {
+                    "Control computer"
+                };
                 (truncate_head(hint, fr, primary_px, max_text_w), scale_rgb((165, 178, 198), alpha_f))
             } else {
                 (truncate_tail(rows.draft, fr, primary_px, max_text_w - 4.0 * scale), scale_rgb((244, 246, 250), alpha_f))
@@ -2472,7 +2493,8 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
         running: false,
         listening: true,
         typing_active: false,
-        has_prompt: false,
+        has_reply: false,
+        previous_reply: false,
         draft: "",
     };
     let (p, lbl, _) = resolve_compact_phase(&base);
@@ -2565,54 +2587,61 @@ fn reading_drawer_preserves_every_page_and_long_words() {
 }
 
 #[test]
-fn notch_keeps_the_prompt_through_completion_until_hidden_or_replaced() {
-    let mut history = PromptHistory::default();
+fn notch_retains_replies_without_prompts_or_cancellation_notices() {
+    let mut history = ReplyHistory::default();
     let at = Instant::now();
-    let reply_at = at + Duration::from_secs(30);
-    history.remember("Open the report", at);
-    let mut pending = LiveStatus::default();
-    history.compose(&mut pending, None);
-    assert_eq!(pending.output_text, "You: Open the report");
-    assert_eq!(pending.output_updated_at, Some(at));
-
-    let reply = LiveStatus {
+    let mut live = LiveStatus {
+        goal: "Open the report".into(),
         output_text: "Opened it.".into(),
-        output_updated_at: Some(reply_at),
+        output_clock: "12:03".into(),
+        output_updated_at: Some(at),
         ..Default::default()
     };
-    let mut shown = reply.clone();
-    history.compose(&mut shown, None);
-    assert_eq!(shown.output_text, "You: Open the report\nReply: Opened it.");
-    assert_eq!(shown.output_updated_at, Some(reply_at));
-    let mut hidden = reply.clone();
-    history.compose(&mut hidden, Some(reply_at));
-    assert!(!is_compact_output_visible(&hidden.output_text, hidden.output_updated_at, Some(reply_at)));
-
-    let next = reply_at + Duration::from_secs(1);
-    history.remember("Open the report", next);
-    let mut repeated = reply;
-    history.compose(&mut repeated, Some(reply_at));
-    assert_eq!(repeated.output_text, "You: Open the report");
-    assert_eq!(repeated.output_updated_at, Some(next));
-    history.remember("New request", next + Duration::from_secs(1));
-    history.remember("Stale goal", at);
-    assert_eq!(history.text, "New request");
+    history.remember(&live);
+    history.remember(&live);
+    live.output_text = "Cancelled by user.".into();
+    live.output_updated_at = Some(at + Duration::from_secs(1));
+    history.remember(&live);
+    assert!(history.previous.is_none());
+    history.selected = Some(ReplySelection::Latest);
+    let mut shown = LiveStatus::default();
+    history.display(&mut shown);
+    assert_eq!(shown.output_text, "Opened it.");
+    assert_eq!(shown.output_clock, "12:03");
+    assert_eq!(shown.output_updated_at, Some(at));
+    let mut cleared = ReplyHistory { cleared_at: Some(at), ..Default::default() };
+    cleared.remember(&shown);
+    assert!(cleared.latest.is_none());
 }
 
 #[cfg(windows)]
 #[test]
-fn notch_prompt_recall_preserves_the_current_draft() {
-    let mut history = PromptHistory::default();
-    let mut draft = String::from("In progress");
-    assert!(!history.recall(&mut draft, true));
-    history.remember("Previous prompt", Instant::now());
-    assert!(history.recall(&mut draft, true));
-    assert_eq!(draft, "Previous prompt");
-    draft.push('!');
-    assert!(!history.recall(&mut draft, true));
-    assert!(history.recall(&mut draft, false));
-    assert_eq!(draft, "In progress");
-    assert_eq!(history.text, "Previous prompt");
+fn notch_browses_older_and_newer_replies_and_reopens_hidden_answers() {
+    let mut history = ReplyHistory::default();
+    let mut live = LiveStatus::default();
+    let at = Instant::now();
+    for (i, text) in ["First answer", "Second answer"].into_iter().enumerate() {
+        live.output_text = text.into();
+        live.output_updated_at = Some(at + Duration::from_secs(i as u64));
+        history.remember(&live);
+    }
+    history.browse(true, None);
+    history.display(&mut live);
+    assert_eq!(live.output_text, "Second answer");
+    history.browse(true, live.output_updated_at);
+    history.display(&mut live);
+    assert_eq!(live.output_text, "First answer");
+    history.browse(false, live.output_updated_at);
+    history.display(&mut live);
+    assert_eq!(live.output_text, "Second answer");
+    history.browse(false, live.output_updated_at);
+    assert!(history.selected.is_none());
+    history.browse(true, live.output_updated_at);
+    assert!(history.selected == Some(ReplySelection::Previous));
+    live.output_updated_at = Some(at + Duration::from_secs(2));
+    live.output_text = "Third answer".into();
+    history.remember(&live);
+    assert!(history.selected.is_none());
 }
 
 #[test]
@@ -2878,7 +2907,8 @@ pub fn preview(path: &str) -> Result<()> {
         running: false,
         listening: true,
         typing_active: false,
-        has_prompt: false,
+        has_reply: false,
+        previous_reply: false,
         draft: "",
     };
     let preview_motion = |compact, extra| {
@@ -2946,9 +2976,14 @@ pub fn preview(path: &str) -> Result<()> {
             compact: true, listening: false, running: false, speaking: false, output_page: 1,
             output: answer, show_compact_output: true, ..rows
         }),
-        ("prompt", NotchRows {
-            compact: true, listening: false, running: false, speaking: false, has_prompt: true,
-            clock: "", show_compact_output: true, output: "You: Open my calendar and check tomorrow's meetings.", ..rows
+        ("previous-reply", NotchRows {
+            compact: true, listening: false, running: false, speaking: false, has_reply: true,
+            previous_reply: true, clock: "09:15", show_compact_output: true, output: "Your first meeting tomorrow is at 10 AM.", ..rows
+        }),
+        ("browsing", NotchRows {
+            compact: true, typing_active: true, listening: false, running: false, speaking: false,
+            has_reply: true, previous_reply: true, clock: "09:15", show_compact_output: true,
+            output: "Your first meeting tomorrow is at 10 AM.", ..rows
         }),
         ("typing", NotchRows {
             compact: true, typing_active: true, listening: false,
