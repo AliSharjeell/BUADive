@@ -79,7 +79,7 @@ impl<'a> MacOpenApp<'a> {
 
     pub fn launch(&self, args: Option<&str>) -> Result<String> {
         if !self.direct {
-            open_application(&self.target, args)?;
+            run(&mut build_application_command(&self.target, args))?;
         } else {
             shell_execute(&self.target, args)?;
         }
@@ -90,6 +90,9 @@ impl<'a> MacOpenApp<'a> {
 impl AppCatalog {
     pub fn macos_open_app<'a>(&self, query: &'a str) -> Result<MacOpenApp<'a>> {
         let q = query.trim();
+        if super::is_macos_settings_uri(query) {
+            return Ok(MacOpenApp { target: super::normalize_url(query)?, reuse_names: None, direct: true });
+        }
         let path = Path::new(q);
         // A URL host can end in .app. Only local targets can name our own bundle.
         let non_file_url = q.split_once("://").is_some_and(|(scheme, _)| {
@@ -137,6 +140,7 @@ fn open_app_mac_exact_catalog() {
     let target = |q| apps.macos_open_app(q).unwrap().target;
     assert_eq!(target("Dia"), "Dia");
     assert_eq!(target("Chrome"), "Google Chrome");
+    assert_eq!(target("Chrome.APP"), "Chrome.APP");
     assert_eq!(target("Brave"), "Brave Browser");
     add("Dia");
     assert_eq!(target("Dia"), "/Applications/Dia.app");
@@ -153,6 +157,15 @@ fn open_app_explicit_targets() {
     let bare = apps.macos_open_app("src").unwrap();
     assert_eq!(bare.reuse_names(), Some(("src", "src")));
     assert_eq!(bare.names(), None);
+    let collision = build_application_command("src", Some("--new-window"));
+    assert!(collision.get_args().eq(["-a", "src", "--args", "--new-window"]));
+    let settings = apps.macos_open_app("X-APPLE.SYSTEMPREFERENCES:com.apple.settings.app").unwrap();
+    assert_eq!(settings.target, "x-apple.systempreferences:com.apple.settings.app");
+    assert_eq!(settings.reuse_names(), None);
+    let command = build_open_command(&settings.target, Some("--new-window"));
+    assert!(command.get_args().eq([settings.target.as_str()]));
+    assert!(apps.macos_open_app("X-APPLE.SYSTEMPREFERENCES:bad;id").is_err());
+    assert!(apps.macos_open_app("x-apple.systempreferences:privacy\n").is_err());
     for q in [
         "./src", "Cargo.toml", "./BUADive.pdf", "https://example.org/buadive.pdf", "/Applications/Dia.app",
         "https://buadive.app/", "https://example.org/BUADive.app/",
@@ -175,6 +188,11 @@ const PRIVATE_BROWSERS: &[(&str, &[&str], &str)] = &[
 ];
 
 pub(super) fn open_private(url: &str) -> Result<Option<&'static str>> {
+    anyhow::ensure!(
+        (url.starts_with("https://") || url.starts_with("http://"))
+            && !url.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Expected safe http/https URL"
+    );
     for (app, flags, label) in PRIVATE_BROWSERS {
         if let Some(path) = app_folders().iter().map(|f| f.join(format!("{app}.app"))).find(|p| p.exists()) {
             // A new instance hands the flags to the browser that is already running.
@@ -185,17 +203,26 @@ pub(super) fn open_private(url: &str) -> Result<Option<&'static str>> {
     Ok(None)
 }
 
-pub(super) fn shell_execute(target: &str, args: Option<&str>) -> Result<()> {
-    let is_url = target.contains("://") || ["mailto:", "x-apple."].iter().any(|p| target.starts_with(p));
-    let is_app = target.ends_with(".app") || !(is_url || Path::new(target).exists());
+pub(super) fn is_url_target(target: &str) -> bool {
+    let low = target.to_ascii_lowercase();
+    low.contains("://")
+        || low.starts_with("mailto:")
+        || low.starts_with("x-apple.systempreferences:")
+}
+
+pub(super) fn build_open_command(target: &str, args: Option<&str>) -> Command {
+    let is_url = is_url_target(target);
+    let is_app = !is_url && (target.ends_with(".app") || !Path::new(target).exists());
     if !is_app {
-        return run(Command::new("/usr/bin/open").arg(target));
+        let mut open = Command::new("/usr/bin/open");
+        open.arg(target);
+        return open;
     }
-    open_application(target, args)
+    build_application_command(target, args)
 }
 
 // Always use -a for a resolved name, even if a local document has the same name.
-fn open_application(target: &str, args: Option<&str>) -> Result<()> {
+fn build_application_command(target: &str, args: Option<&str>) -> Command {
     let mut open = Command::new("/usr/bin/open");
     open.arg("-a").arg(target);
     if let Some(args) = args.map(str::trim).filter(|a| !a.is_empty()) {
@@ -208,6 +235,11 @@ fn open_application(target: &str, args: Option<&str>) -> Result<()> {
             open.arg("--args").args(args.split_whitespace());
         }
     }
+    open
+}
+
+pub(super) fn shell_execute(target: &str, args: Option<&str>) -> Result<()> {
+    let mut open = build_open_command(target, args);
     run(&mut open)
 }
 
