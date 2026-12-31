@@ -7,6 +7,7 @@ pub(crate) struct Paused {
     pub status: PausedTaskStatus,
     pub input: SteerEvent,
     pub queued: bool,
+    pub record: Option<crate::task_record::TaskRecord>,
     pub prefix: String,
     pub actions: Vec<String>,
     pub last_result: String,
@@ -228,6 +229,7 @@ pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
     let raw = clean(raw_text);
     let english = buadive_core::russian::interpret(&raw)
         .or_else(|| buadive_core::arabic::interpret(&raw))
+        .or_else(|| buadive_core::bengali::interpret(&raw))
         .or_else(|| buadive_core::romanian::interpret(&raw))
         .or_else(|| buadive_core::french::interpret(&raw))
         .or_else(|| buadive_core::chinese::interpret(&raw));
@@ -296,6 +298,7 @@ fn clean(s: &str) -> String {
 pub(crate) fn unfinished_request(s: &str) -> bool {
     if buadive_core::russian::is_unfinished(s)
         || buadive_core::arabic::is_unfinished(s)
+        || buadive_core::bengali::is_unfinished(s)
         || buadive_core::romanian::is_unfinished(s)
         || buadive_core::french::is_unfinished(s)
         || buadive_core::chinese::is_unfinished(s)
@@ -342,6 +345,7 @@ pub(crate) enum SpeechRouteKind {
 pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
     if buadive_core::french::is_thanks(raw_text)
         || buadive_core::chinese::is_thanks(raw_text)
+        || buadive_core::bengali::is_thanks(raw_text)
     {
         return true;
     }
@@ -501,6 +505,7 @@ pub(crate) fn is_destructive_goal(goal: &str) -> bool {
     .any(|kw| low == *kw || low.starts_with(kw) || low.contains(&format!(" {kw}")))
         || buadive_core::french::is_destructive(goal)
         || buadive_core::chinese::is_destructive(goal)
+        || buadive_core::bengali::is_destructive(goal)
 }
 
 fn norm_words(s: &str) -> Vec<String> {
@@ -593,7 +598,8 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
         && ev.utterance == planned_for.utterance;
     if same_utterance {
         let prev = norm_words(&planned_for.text);
-        let next = norm_words(&ev.text);
+        let clause = revised_clause(&ev.text);
+        let next = norm_words(clause.as_deref().unwrap_or(&ev.text));
         if prev.is_empty() || next.is_empty() || prev == next {
             return false;
         }
@@ -605,6 +611,7 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
         }
         return suffix_changes_target_or_negates(&prev, &next[prev.len()..]);
     }
+    if hold_enter(&ev.text) { return true; }
     if !ev.is_final {
         return false;
     }
@@ -624,6 +631,7 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
     ]
     .iter()
     .any(|start| text.starts_with(start))
+        || is_draft_qualifier(text)
         || text.contains("not click")
         || text.contains("don't click")
         || text.contains("do not click")
@@ -656,7 +664,7 @@ fn extract_abandonment_pivot(raw_text: &str, normalized: &str) -> Option<Option<
         if !matched {
             continue;
         }
-        let pos = normalized.find(marker).unwrap_or(0);
+        let Some(pos) = normalized.find(marker) else { return Some(None) };
         let tail = normalized[pos + marker.len()..]
             .trim_start_matches([' ', ',', '.', '?', '!'])
             .trim();
@@ -679,12 +687,36 @@ fn extract_abandonment_pivot(raw_text: &str, normalized: &str) -> Option<Option<
     None
 }
 
+pub(crate) fn revised_clause(raw: &str) -> Option<String> {
+    strip_mid_sentence_reversal(raw)
+        .or_else(|| extract_abandonment_pivot(raw, &clean(raw)).flatten())
+}
+
+pub(crate) fn hold_enter(text: &str) -> bool {
+    let lower = clean(text);
+    ["don't press enter", "dont press enter", "do not press enter", "don't hit enter",
+        "do not hit enter", "without pressing enter", "draft only", "don't submit", "do not submit"]
+        .iter().any(|phrase| lower.contains(phrase))
+}
+
+pub(crate) fn is_draft_qualifier(text: &str) -> bool {
+    let text = clean(text);
+    ["in the prompt", "into the prompt", "in the message box", "in the text box",
+        "in the editor", "in that same field", "don't press enter", "do not press enter",
+        "don't hit enter", "do not hit enter", "don't send", "do not send", "draft only"]
+        .iter().any(|lead| text.strip_prefix(lead)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', ',', '.'])))
+}
+
 /// True when `incoming` is a dependent continuation clause, pronoun follow-up, VAD split
 /// fragment, or feedback/coaching line for `active` that MUST stay attached to the active
 /// workflow instead of pausing the prerequisite task and jumping ahead!
 fn is_dependent_continuation(active_text: &str, raw_incoming: &str, normalized_incoming: &str) -> bool {
     let words: Vec<&str> = normalized_incoming.split_whitespace().collect();
     if words.is_empty() {
+        return true;
+    }
+    if is_draft_qualifier(normalized_incoming) {
         return true;
     }
     // 1. Single-word VAD split spillover (e.g. "game." after "Just search Tetris and play")
@@ -993,10 +1025,13 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         return match pivot {
             None => Some(Change::Discard),
             Some(tail) => {
-                let tail_norm = clean(&tail);
+                // A revised ASR tail after the same pivot edits the ongoing request.
+                let previous = norm_words(&active.text);
+                let revised = norm_words(&tail);
                 if same_live_utterance
-                    && !active_clean.is_empty()
-                    && (tail_norm == active_clean || tail_norm.starts_with(&active_clean))
+                    && !previous.is_empty()
+                    && (revised.starts_with(&previous)
+                        || (previous.len() >= 2 && revised.starts_with(&previous[..2])))
                 {
                     return None;
                 }
@@ -1364,6 +1399,42 @@ mod tests {
         assert_eq!(ev.text, "打开画图");
         assert!(route(&voice(1, "画一个"), &voice(2, "湖边的小木屋")).is_none());
         assert!(is_destructive_goal("删除下载文件夹") && !is_destructive_goal("打开下载文件夹"));
+    }
+
+    #[test]
+    fn bengali_follow_ups_reach_the_right_task() {
+        let first = voice(1, "একটা ঘর আঁকো");
+        for text in ["এবং একটা চিমনি যোগ করো", "ওটাকে লাল করো", "হ্যাঁ", "চালিয়ে যাও"] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["খোলো ক্যালকুলেটর"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        }
+        for text in ["থামো", "থামো!", "সব থামাও", "বাতিল করো"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+        }
+        for text in ["ওটা বাদ দাও", "কিছু না", "ওটা ভুলে যাও"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "আগের কাজ বাতিল করো")), Some(Change::DropPrevious)));
+        for text in ["ধন্যবাদ!", "অনেক ধন্যবাদ।", "চমৎকার"] {
+            assert!(is_standalone_acknowledgment(text) && route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["ট্যাব বন্ধ করো", "থামো না", "সংগীত থামাও"] {
+            assert!(
+                !matches!(
+                    route(&first, &voice(2, text)),
+                    Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)
+                ),
+                "{text}"
+            );
+        }
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "ওটা বাদ দাও, খোলো পেইন্ট")) else {
+            panic!()
+        };
+        assert_eq!(ev.text, "খোলো পেইন্ট");
+        assert!(unfinished_request("খোলো"));
+        assert!(is_destructive_goal("সব মুছে ফেলো") && !is_destructive_goal("খোলো ডাউনলোড ফোল্ডার"));
     }
 
     #[test]

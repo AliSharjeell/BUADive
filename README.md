@@ -40,11 +40,23 @@ buadive run --provider codex --fast "Open Calculator and compute 12 + 34"
 
 This requests priority processing for supported Codex models and can use more credits. It keeps the selected model and reasoning effort. With the switch off, BUA Dive inherits the Codex CLI's own speed setting. The flag also works with `test-suite`. Neither option edits your global Codex configuration. See [Codex speed and availability](https://developers.openai.com/codex/speed/).
 
+**Codex Ultrafast (optional)** can use more credits. To prefer it for Codex Fast turns, set `BUADIVE_CODEX_ULTRAFAST=1` when launching BUA Dive. For example, in a POSIX shell:
+
+```sh
+BUADIVE_CODEX_ULTRAFAST=1 buadive run --provider codex --fast "Open Calculator and compute 12 + 34"
+```
+
+This applies to all Codex Fast turns in that process, including readiness checks. BUA Dive requests `ultrafast` for one turn only if the current account's Codex app-server lists it for the selected model. Otherwise, including on older CLIs or the `codex exec` fallback, Fast still requests priority. CLI isolation still requires app-server. With Fast off, the variable has no effect. BUA Dive's **Ultra-fast mode** preset alone does not opt you into Codex Ultrafast.
+
 ### Add or switch accounts
 
 Open **Settings → Providers → + Add provider**. Choose Codex, Claude or Antigravity, name the account, then choose **Sign in**. The vendor CLI opens its own login window. Select **Default** to return to the login you already use on this PC. Each named account has a separate CLI directory, model and reasoning effort.
 
-For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**. Set the model ID, endpoint and key in **Model**, then choose **Test API**. API keys are saved in the local configuration file. Keep that file private.
+For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**. Set the model ID, endpoint and key in **Model**, then choose **Test API**. BUA Dive saves OpenAI-compatible, Anthropic, Gemini and Freebuff API keys in macOS Keychain, Windows Credential Manager or a Linux Secret Service keyring. Copying `config.json` to another computer does not transfer the keys.
+
+With an **OpenAI compatible** endpoint selected, **Refresh models** asks the endpoint for its live model list, so a Groq account, a local LM Studio server or Ollama shows exactly the models it serves instead of the OpenAI-hosted presets. Speech, embedding and moderation models are skipped, and a failed refresh keeps the preset list.
+
+If you used an earlier version, save your settings once to migrate existing keys. Until that save succeeds, the old file can still contain plaintext keys. If the credential store is unavailable, unlock it, restart BUA Dive and save again. Migration does not change older backups.
 
 To use models on your own computers through [Trace Engine](https://github.com/YourTraceApps/trace-engine), choose **OpenAI** in **Model**, then **Connect Trace**. BUA Dive shows a code. Approve the same code in Trace Engine, and the address, key and model `default` (the one chosen in Trace Engine) go into a separate account named Trace Engine. The agent sends screenshots, so choose a model that reads images.
 
@@ -161,7 +173,7 @@ Open **Settings → Voice → Speech model** and pick **GigaAM (RU+EN)**. BUA Di
 
 ### Speak Indonesian
 
-Pick **Qwen3 (ID+EN)** in the same place. BUA Dive downloads [Qwen3-ASR 0.6B](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) (562 MiB, Apache-2.0) and checks its SHA-256 hash. It needs more CPU than the other models, so live text appears later on a slow PC. “Berhenti”, “Stop dulu”, “Hentikan” and “Batal” cancel the task without a model turn, and “Batalkan” drops the current task. Other Indonesian commands go to your provider in your original words.
+Pick **Qwen3-ASR (Chinese, Indonesian + English)** in the same place. BUA Dive downloads [Qwen3-ASR 0.6B](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) (562 MiB, Apache-2.0) and checks its SHA-256 hash. It needs more CPU than the other models, so live text appears later on a slow PC. “Berhenti”, “Stop dulu”, “Hentikan” and “Batal” cancel the task without a model turn, and “Batalkan” drops the current task. Other Indonesian commands go to your provider in your original words.
 
 ### Speak Romanian
 

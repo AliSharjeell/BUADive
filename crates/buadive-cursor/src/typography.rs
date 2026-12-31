@@ -1,3 +1,4 @@
+// not Bend: upstream fontdue adapter for Linux font collections.
 //! Inter is shipped with the app so native overlays and the Rune UI share metrics.
 //! When text contains scripts missing from Inter (such as Arabic), we fall back to a system font
 //! and apply contextual shaping + visual BiDi ordering for `fontdue`'s glyph-by-glyph rasterizer.
@@ -24,6 +25,66 @@ pub fn inter(semibold: bool) -> Option<&'static Font> {
     };
     slot.get_or_init(|| Font::from_bytes(bytes, FontSettings::default()).ok())
         .as_ref()
+}
+
+// Noto Sans CJK's regional TTC faces share Unicode coverage but not glyph shapes.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn noto_face(locale: &str) -> u32 {
+    let tag = locale
+        .split(['.', '@'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut parts = tag.split(['-', '_']);
+    match parts.next() {
+        Some("ko") => 1,
+        Some("zh") => match (parts.next(), parts.next()) {
+            (Some("hans"), _) => 2,
+            (Some("hk" | "mo"), _) | (Some("hant"), Some("hk" | "mo")) => 4,
+            (Some("hant" | "tw"), _) => 3,
+            _ => 2,
+        },
+        _ => 0, // Japanese and the existing default for unrelated locales.
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn noto_candidates(single_face: &str) -> [(&str, u32); 5] {
+    const DEBIAN: &str = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+    const ARCH: &str = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc";
+    let index = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty())
+        .map_or(0, |locale| noto_face(&locale));
+    // Older collections can lack a regional face. Keep the original fallbacks.
+    [
+        (DEBIAN, index),
+        (ARCH, index),
+        (DEBIAN, 0),
+        (ARCH, 0),
+        (single_face, 0),
+    ]
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn noto_collection_respects_script_region_and_posix_suffixes() {
+    for (locale, index) in [
+        ("C", 0),
+        ("en_US.UTF-8", 0),
+        ("ja_JP", 0),
+        ("ko_KR.utf8", 1),
+        ("zh_CN", 2),
+        ("zh-SG", 2),
+        ("zh-Hans-TW", 2),
+        ("zh_TW.UTF-8", 3),
+        ("zh-Hant", 3),
+        ("zh_HK", 4),
+        ("zh-Hant-MO", 4),
+    ] {
+        assert_eq!(noto_face(locale), index, "{locale}");
+    }
 }
 
 /// System fallback font for Simplified Chinese scripts missing from Inter.
@@ -64,11 +125,8 @@ fn chinese_fallback(semibold: bool) -> Option<&'static Font> {
             (r"C:\Windows\Fonts\msyh.ttc", 0),
         ];
         #[cfg(not(any(target_os = "macos", windows)))]
-        let candidates: &[(&str, u32)] = &[
-            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
-            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
-            ("/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf", 0),
-        ];
+        let candidates: &[(&str, u32)] =
+            &noto_candidates("/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf");
 
         for &(path, collection_index) in candidates {
             let Ok(bytes) = std::fs::read(path) else {
@@ -123,11 +181,8 @@ fn cjk_fallback(semibold: bool) -> Option<&'static Font> {
             (r"C:\Windows\Fonts\msyh.ttc", 0),
         ];
         #[cfg(not(any(target_os = "macos", windows)))]
-        let candidates: &[(&str, u32)] = &[
-            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
-            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
-            ("/usr/share/fonts/truetype/noto/NotoSansKR-Regular.otf", 0),
-        ];
+        let candidates: &[(&str, u32)] =
+            &noto_candidates("/usr/share/fonts/truetype/noto/NotoSansKR-Regular.otf");
 
         for &(path, collection_index) in candidates {
             let Ok(bytes) = std::fs::read(path) else {
