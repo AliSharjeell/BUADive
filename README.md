@@ -44,7 +44,9 @@ This requests priority processing for supported Codex models and can use more cr
 
 Open **Settings → Providers → + Add provider**. Choose Codex, Claude or Antigravity, name the account, then choose **Sign in**. The vendor CLI opens its own login window. Select **Default** to return to the login you already use on this PC. Each named account has a separate CLI directory, model and reasoning effort.
 
-For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**. Set the model ID, endpoint and key in **Model**, then choose **Test API**. API keys are saved in the local configuration file. Keep that file private.
+For an API connection, choose **OpenAI compatible**, **Anthropic** or **Gemini**. Set the model ID, endpoint and key in **Model**, then choose **Test API**. BUA Dive saves OpenAI-compatible, Anthropic, Gemini and Freebuff API keys in macOS Keychain, Windows Credential Manager or a Linux Secret Service keyring. Copying `config.json` to another computer does not transfer the keys.
+
+If you used an earlier version, save your settings once to migrate existing keys. Until that save succeeds, the old file can still contain plaintext keys. If the credential store is unavailable, unlock it, restart BUA Dive and save again. Migration does not change older backups.
 
 To use models on your own computers through [Trace Engine](https://github.com/YourTraceApps/trace-engine), choose **OpenAI** in **Model**, then **Connect Trace**. BUA Dive shows a code. Approve the same code in Trace Engine, and the address, key and model `default` (the one chosen in Trace Engine) go into a separate account named Trace Engine. The agent sends screenshots, so choose a model that reads images.
 

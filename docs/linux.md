@@ -114,7 +114,7 @@ On Wayland, bind a stop shortcut before running tasks. Global Esc detection is a
 
 ## Data and verification
 
-Settings and API keys live in `$XDG_CONFIG_HOME/BUADive-Computer` (default `~/.config/BUADive-Computer`). Voice models, native libraries and staged updates use `$XDG_DATA_HOME/BUADive-Computer` (default `~/.local/share/BUADive-Computer`). The built-in voice downloads target glibc x86-64 and AArch64. Other CPUs and musl distributions need compatible native speech libraries. Microphone capture uses CPAL and ALSA.
+Saving provider API keys requires an unlocked Secret Service provider such as GNOME Keyring on the session D-Bus. CLI logins do not require a keyring through BUA Dive. Settings live in `$XDG_CONFIG_HOME/BUADive-Computer` (default `~/.config/BUADive-Computer`). Voice models, native libraries and staged updates use `$XDG_DATA_HOME/BUADive-Computer` (default `~/.local/share/BUADive-Computer`). The built-in voice downloads target glibc x86-64 and AArch64. Other CPUs and musl distributions need compatible native speech libraries. Microphone capture uses CPAL and ALSA.
 
 Run the suite in an isolated display. It uses disposable GTK controls and changes that display's clipboard and pointer.
 

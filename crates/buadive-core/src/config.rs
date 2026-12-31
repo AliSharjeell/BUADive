@@ -1,6 +1,8 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+mod credentials;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -657,17 +659,17 @@ fn find_handy_q8_nemotron() -> Option<String> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ByokConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub openai_api_key: String,
     #[serde(default)]
     pub openai_base_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub anthropic_api_key: String,
     #[serde(default)]
     pub anthropic_base_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub gemini_api_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub freebuff_api_key: String,
     #[serde(default)]
     pub gemini_base_url: String,
@@ -816,6 +818,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub jev_navigation: bool,
     pub byok: ByokConfig,
+    /// Never overwrite stored keys when the OS denied access during startup.
+    #[serde(skip)]
+    pub credentials_unavailable: bool,
 }
 
 impl Default for AppConfig {
@@ -867,6 +872,7 @@ impl Default for AppConfig {
             #[cfg(target_os = "linux")]
             jev_navigation: false,
             byok: ByokConfig::default(),
+            credentials_unavailable: false,
         }
     }
 }
@@ -988,7 +994,7 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut cfg) = credentials::decode(&raw, &credentials::SystemStore) {
                 cfg.normalize_model_variant();
                 // Retire the original 24-round default for existing installations.
                 if cfg.max_steps == 24 { cfg.max_steps = 0; }
@@ -1098,27 +1104,7 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
-        }
-        let body = serde_json::to_string_pretty(self)?;
-        #[cfg(target_os = "linux")]
-        {
-            use std::{io::Write, os::unix::fs::OpenOptionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?;
-            file.write_all(body.as_bytes())?;
-        }
-        #[cfg(not(target_os = "linux"))]
-        std::fs::write(&path, body)
-            .with_context(|| format!("failed to write config {}", path.display()))?;
-        Ok(())
+        credentials::save(self, &Self::config_path(), &credentials::SystemStore)
     }
 
     pub fn model_display_name(&self) -> String {
