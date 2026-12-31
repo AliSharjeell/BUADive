@@ -296,11 +296,22 @@ fn layout(
             };
             let mut buffer = rustybuzz::UnicodeBuffer::new();
             buffer.push_str(run);
+            // Keep missing symbols addressable even next to combining marks.
+            buffer.set_cluster_level(rustybuzz::BufferClusterLevel::MonotoneCharacters);
             buffer.set_direction(rustybuzz::Direction::RightToLeft);
             buffer.set_script(rustybuzz::script::ARABIC);
             let shaped = rustybuzz::shape(face, &[], buffer);
             let scale = px / face.units_per_em() as f32;
             for (glyph, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+                if glyph.glyph_id == 0 {
+                    // Clusters are UTF-8 byte offsets. Keep the visual position
+                    // chosen by the shaper and advance by the fallback's width.
+                    let tail = &run[glyph.cluster as usize..];
+                    if let Some(ch) = tail.chars().next() {
+                        plain(&tail[..ch.len_utf8()], &mut pen, &mut emit);
+                        continue;
+                    }
+                }
                 emit(
                     font,
                     glyph.glyph_id as u16,
@@ -461,13 +472,39 @@ mod tests {
         assert_ne!(joined, [glyphs("ا"), glyphs("ل")].concat());
         let ltr = glyphs("GitHub 123");
         assert!(glyphs("افتح GitHub 123 الآن").windows(ltr.len()).any(|w| w == ltr));
-        if font.lookup_glyph_index('ٻ') != 0 {
+        if "سنڌي ٻولي".chars().all(|ch| font.lookup_glyph_index(ch) != 0) {
             assert!(!glyphs("سنڌي ٻولي").contains(&0));
             let joined = glyphs("ٻٻٻ");
             assert_eq!(joined.len(), 3);
-            assert!(joined.iter().all(|&id| id != 0 && id != font.lookup_glyph_index('ٻ')));
+            assert!(!joined.contains(&0));
+            // Windows' Segoe UI has distinct initial and final forms. Other
+            // system faces may cover the character without both substitutions.
+            #[cfg(windows)]
             assert_ne!(joined[0], joined[2]);
         }
+    }
+
+    #[test]
+    fn missing_rtl_symbol_uses_primary_face_and_advance() {
+        let Some((arabic, _)) = arabic_font() else { return };
+        let primary = inter(false).unwrap();
+        // Pick a neutral symbol so it stays inside the Arabic bidi run.
+        let Some(ch) = ('\u{2190}'..='\u{2bff}').find(|&ch| {
+            unicode_bidi::bidi_class(ch) == unicode_bidi::BidiClass::ON
+                && primary.lookup_glyph_index(ch) != 0
+                && arabic.lookup_glyph_index(ch) == 0
+        }) else { return };
+        let mut glyphs = Vec::new();
+        let width = layout(primary, &format!("ب{ch}ت"), 22., |face, id, x, _| {
+            glyphs.push((std::ptr::eq(face, primary), id, x));
+        });
+        assert_eq!(glyphs.len(), 3);
+        assert_eq!(glyphs[0].1, arabic.lookup_glyph_index('ت'));
+        assert!(glyphs[1].0);
+        assert_eq!(glyphs[1].1, primary.lookup_glyph_index(ch));
+        assert_eq!(glyphs[2].1, arabic.lookup_glyph_index('ب'));
+        assert!((glyphs[2].2 - glyphs[1].2 - char_advance(primary, ch, 22.)).abs() < 0.01);
+        assert_eq!(width, measure_text(&format!("ب{ch}ت"), 22., Some(primary)));
     }
 
     #[cfg(any(target_os = "macos", windows))]
