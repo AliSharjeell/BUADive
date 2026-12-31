@@ -753,6 +753,156 @@ def load_real_gui_grounding_v2(
     return vis_train, vis_val, eyes_train, eyes_val, foveated_val, bg_pool
 
 
+def load_os_atlas_desktop(
+    rng: random.Random,
+    img_dir: Path,
+    n_screens: int = 2400,
+    max_edge: int = 896,
+) -> tuple[list[dict], list[dict], list[dict], list[dict], list[dict], list[tuple[str, str, str]]]:
+    """Loads real high-res macOS + Linux desktop screens from `OS-Copilot/OS-Atlas-data`
+    directly from zip archives in memory (no disk extraction waste!) to generate:
+      - High-res 896px full-screen desktop grounding (up to 5 elements/screen)
+      - Lossless 1:1 native 448x448 foveated zoom crops (up to 2 crops/screen)
+      - Multi-element real desktop `[LIVE EYES]` captions
+      - Held-out full-res 2-stage foveated val samples!
+    """
+    vis_tr, vis_va = [], []
+    eye_tr, eye_va = [], []
+    fov_va: list[dict] = []
+    bg_pool: list[tuple[str, str, str]] = []
+    if n_screens <= 0:
+        return vis_tr, vis_va, eye_tr, eye_va, fov_va, bg_pool
+
+    import zipfile
+    from huggingface_hub import hf_hub_download
+
+    per_os = max(1, n_screens // 2)
+    img_idx = 0
+    crop_idx = 0
+    fov_idx = 0
+
+    for os_name, json_file, zip_file in [
+        ("linux", "desktop_domain/linux_splited.json", "desktop_domain/linux_images.zip"),
+        ("macos", "desktop_domain/macos_splited.json", "desktop_domain/macos_images.zip"),
+    ]:
+        print(f"[build_v2] Downloading OS-Atlas {os_name} desktop metadata + zip...", flush=True)
+        try:
+            meta_p = Path(hf_hub_download("OS-Copilot/OS-Atlas-data", json_file, repo_type="dataset"))
+            zip_p = Path(hf_hub_download("OS-Copilot/OS-Atlas-data", zip_file, repo_type="dataset"))
+            records = json.loads(meta_p.read_text(encoding="utf-8"))
+            rng.shuffle(records)
+            with zipfile.ZipFile(zip_p, "r") as zf:
+                name_map = {Path(m).name: m for m in zf.namelist() if not m.endswith("/")}
+                used = 0
+                for rec in records:
+                    if used >= per_os + 60:
+                        break
+                    fname = Path(str(rec.get("img_filename") or "")).name
+                    member = name_map.get(fname)
+                    if not member:
+                        continue
+                    raw_elems = rec.get("elements") or []
+                    clean_elems: list[tuple[str, list[int]]] = []
+                    for el in raw_elems:
+                        inst = " ".join(str(el.get("instruction") or "").split()).strip()
+                        bb = el.get("bbox")
+                        if not inst or len(inst) > 110 or not bb or len(bb) != 4:
+                            continue
+                        try:
+                            vals = [float(v) for v in bb]
+                        except (TypeError, ValueError):
+                            continue
+                        if min(vals) < -0.02 or max(vals) > 1.05:
+                            continue
+                        bn = [clamp_1000(v * 1000.0) for v in vals]
+                        if bn[2] <= bn[0] + 4 or bn[3] <= bn[1] + 4:
+                            continue
+                        clean_elems.append((inst, bn))
+                    if not clean_elems:
+                        continue
+
+                    try:
+                        with zf.open(member) as mf:
+                            orig_pil = Image.open(io.BytesIO(mf.read())).convert("RGB")
+                    except Exception:
+                        continue
+
+                    is_val = used >= per_os
+                    img_idx += 1
+                    rel = f"imgs/osatlas_{os_name}_{img_idx:05d}.jpg"
+                    save_resized_jpeg(orig_pil, img_dir / rel, max_edge=max_edge, quality=90)
+
+                    uniq_lbls: list[str] = []
+                    for lbl, _ in clean_elems:
+                        short = lbl[:32]
+                        if short.lower() not in {u.lower() for u in uniq_lbls}:
+                            uniq_lbls.append(short)
+                        if len(uniq_lbls) >= 6:
+                            break
+                    view_lbl = f"{os_name.title()} desktop window"
+                    vis_lbl = ", ".join(uniq_lbls)
+                    if len(bg_pool) < 1200 and not is_val:
+                        bg_pool.append((rel, view_lbl, vis_lbl))
+
+                    picked = rng.sample(clean_elems, k=min(5 if not is_val else 2, len(clean_elems)))
+                    for e_idx, (e_inst, e_bb) in enumerate(picked):
+                        cx = (e_bb[0] + e_bb[2]) // 2
+                        cy = (e_bb[1] + e_bb[3]) // 2
+                        prompt_line, target, sub_tag = make_grounding_prompt_and_target(
+                            rng, e_inst, cx, cy, img_idx * 7 + e_idx
+                        )
+                        row = make_ril_row(
+                            "vision_ril", f"osatlas_{os_name}_{sub_tag}", VISION_RIL_SYSTEM,
+                            f"<image>\n{prompt_line}", target, images=[rel], bbox_norm=e_bb,
+                        )
+                        (vis_va if is_val else vis_tr).append(row)
+
+                        if is_val and e_idx == 0 and fov_idx < 80 and sub_tag == "click":
+                            fov_idx += 1
+                            orig_rel = f"imgs_orig/fov_osatlas_{os_name}_{fov_idx:04d}.jpg"
+                            save_resized_jpeg(orig_pil, img_dir / orig_rel, max_edge=1920, quality=92)
+                            fov_va.append({
+                                "source": f"osatlas_{os_name}",
+                                "instruction": e_inst,
+                                "full_img": rel,
+                                "orig_img": orig_rel,
+                                "bbox_norm": e_bb,
+                                "target": f"«click!{cx},{cy}»",
+                            })
+
+                        if e_idx < 2:
+                            res = extract_foveated_1to1_crop(orig_pil, e_bb, rng, crop_side=448)
+                            if res is not None:
+                                c_pil, c_bb, ccx, ccy = res
+                                crop_idx += 1
+                                c_rel = f"imgs_crop/osatlas_{os_name}_c{crop_idx:06d}.jpg"
+                                c_path = img_dir / c_rel
+                                c_path.parent.mkdir(parents=True, exist_ok=True)
+                                c_pil.convert("RGB").save(c_path, format="JPEG", quality=92)
+                                cp, ct, cs = make_grounding_prompt_and_target(
+                                    rng, e_inst, ccx, ccy, crop_idx, force_click=(sub_tag == "click" and crop_idx % 6 != 0)
+                                )
+                                c_row = make_ril_row(
+                                    "vision_ril_crop", f"osatlas_{os_name}_crop_{cs}", VISION_RIL_SYSTEM,
+                                    f"<image>\n{cp}", ct, images=[c_rel], bbox_norm=c_bb,
+                                )
+                                (vis_va if is_val else vis_tr).append(c_row)
+
+                    if used % 2 == 0 or is_val:
+                        er = make_live_eyes_row(
+                            f"eyes_osatlas_{os_name}", view_lbl, picked[0][0], view_lbl, vis_lbl, "ready", rel
+                        )
+                        (eye_va if is_val else eye_tr).append(er)
+
+                    used += 1
+                    if used % 400 == 0:
+                        print(f"  [os-atlas {os_name}] {used}/{per_os} screens (vis={len(vis_tr)}, crops={crop_idx})", flush=True)
+        except Exception as e:
+            print(f"[build_v2] WARN OS-Atlas {os_name} failed: {e}", flush=True)
+
+    return vis_tr, vis_va, eye_tr, eye_va, fov_va, bg_pool
+
+
 # ---------------------------------------------------------------------------
 # Mode C (512x288 2-Frame Stream) + High-Res 854x480 GitHub / Chess / Canvas
 # ---------------------------------------------------------------------------
@@ -1283,6 +1433,8 @@ def main() -> None:
     ap.add_argument("--n-waveui", type=int, default=12000)
     ap.add_argument("--n-showui-desktop", type=int, default=6500)
     ap.add_argument("--n-showui-web-pages", type=int, default=2500)
+    ap.add_argument("--n-os-atlas-screens", type=int, default=0)
+    ap.add_argument("--signal-groups", type=int, default=0, help="Optional v3 temporal groups (6 rows each)")
     ap.add_argument("--n-stream", type=int, default=3200)
     ap.add_argument("--n-gh-highlight", type=int, default=1200)
     ap.add_argument("--n-chess", type=int, default=900)
@@ -1298,6 +1450,15 @@ def main() -> None:
     vis_tr, vis_va, eyes_r_tr, eyes_r_va, fov_val, bg_pool = load_real_gui_grounding_v2(
         rng, args.out_dir, args.n_waveui, args.n_showui_desktop, args.n_showui_web_pages, args.max_edge
     )
+    oa_tr, oa_va, oa_e_tr, oa_e_va, oa_fov, oa_bg = load_os_atlas_desktop(
+        rng, args.out_dir, args.n_os_atlas_screens, args.max_edge
+    )
+    vis_tr.extend(oa_tr)
+    vis_va.extend(oa_va)
+    eyes_r_tr.extend(oa_e_tr)
+    eyes_r_va.extend(oa_e_va)
+    fov_val.extend(oa_fov)
+    bg_pool.extend(oa_bg)
     svis_tr, svis_va, str_tr, str_va, seye_tr, seye_va = build_synthetic_scenes_and_stream(
         rng, args.out_dir, args.n_stream, args.n_gh_highlight, args.n_chess
     )
@@ -1309,6 +1470,12 @@ def main() -> None:
     val_all = dom_va + vis_va + svis_va + str_va + oj_va + eyes_r_va + seye_va + beye_va
     rng.shuffle(train_all)
     rng.shuffle(val_all)
+
+    if args.signal_groups > 0:
+        from temporal_pairs import build_pairs
+        train_all.extend(build_pairs(args.out_dir, args.signal_groups, args.seed, False))
+        val_all.extend(build_pairs(args.out_dir, max(1, args.signal_groups // 10), args.seed, True))
+        random.Random(args.seed).shuffle(train_all)
 
     def write_jsonl(path: Path, items: list[dict]) -> None:
         with path.open("w", encoding="utf-8") as f:

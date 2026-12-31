@@ -18,7 +18,12 @@ pub struct LocalLaunch {
 fn command(goal: &str) -> String {
     if let Some(english) = buadive_core::russian::command(goal)
         .or_else(|| buadive_core::arabic::command(goal))
+        .or_else(|| buadive_core::bengali::command(goal))
         .or_else(|| buadive_core::romanian::command(goal))
+        .or_else(|| buadive_core::french::command(goal))
+        .or_else(|| buadive_core::chinese::command(goal))
+        // Only acts when an installed program has this name.
+        .or_else(|| buadive_core::french::program_name(goal).map(|name| format!("open {name}")))
     {
         return english;
     }
@@ -111,8 +116,13 @@ fn known_site_url(name: &str) -> Option<&'static str> {
         "gemini" => Some("https://gemini.google.com/"),
         "github" | "git hub" => Some("https://github.com/"),
         "google" => Some("https://www.google.com/"),
-        "excalidraw" | "xcalidraw" | "xkly draw" | "x carry draw" | "x-carry draw"
-        | "excaliber draw" | "excalibur draw" => Some("https://excalidraw.com/"),
+        "excalidraw" | "xcalidraw" | "xcalydraw" | "xkly draw" | "x carry draw"
+        | "x-carry draw" | "excaliber draw" | "excalibur draw" | "excalibur" | "excaliber" => {
+            Some("https://excalidraw.com/")
+        }
+        "2048" | "2048 game" | "twenty forty eight" | "twenty forty eight game" => {
+            Some("https://play2048.co/")
+        }
         "figma" => Some("https://www.figma.com/"),
         "krea" | "krea ai" => Some("https://www.krea.ai/"),
         "reddit" => Some("https://www.reddit.com/"),
@@ -125,6 +135,8 @@ fn known_site_url(name: &str) -> Option<&'static str> {
         "instagram" => Some("https://www.instagram.com/"),
         "amazon" => Some("https://www.amazon.com/"),
         "wikipedia" => Some("https://www.wikipedia.org/"),
+        "facebook" => Some("https://www.facebook.com/"),
+        "tiktok" | "tik tok" => Some("https://www.tiktok.com/"),
         "google drive" | "drive" => Some("https://drive.google.com/"),
         "google calendar" | "calendar" => Some("https://calendar.google.com/"),
         "google maps" | "maps" => Some("https://maps.google.com/"),
@@ -425,9 +437,12 @@ pub fn launch_with_catalog_state(
         "gemini" => Some(("open_url", json!({"url":"https://gemini.google.com/"}))),
         "github" => Some(("open_url", json!({"url":"https://github.com/"}))),
         "google" => Some(("open_url", json!({"url":"https://www.google.com/"}))),
-        "excalidraw" | "xcalidraw" | "xkly draw" | "x carry draw" | "x-carry draw"
-        | "excaliber draw" | "excalibur draw" => {
+        "excalidraw" | "xcalidraw" | "xcalydraw" | "xkly draw" | "x carry draw"
+        | "x-carry draw" | "excaliber draw" | "excalibur draw" | "excalibur" | "excaliber" => {
             Some(("open_url", json!({"url":"https://excalidraw.com/"})))
+        }
+        "2048" | "2048 game" | "twenty forty eight" | "twenty forty eight game" => {
+            Some(("open_url", json!({"url":"https://play2048.co/"})))
         }
         "figma" => Some(("open_url", json!({"url":"https://www.figma.com/"}))),
         "krea" | "krea ai" => Some(("open_url", json!({"url":"https://www.krea.ai/"}))),
@@ -441,6 +456,8 @@ pub fn launch_with_catalog_state(
         "instagram" => Some(("open_url", json!({"url":"https://www.instagram.com/"}))),
         "amazon" => Some(("open_url", json!({"url":"https://www.amazon.com/"}))),
         "wikipedia" => Some(("open_url", json!({"url":"https://www.wikipedia.org/"}))),
+        "facebook" => Some(("open_url", json!({"url":"https://www.facebook.com/"}))),
+        "tiktok" | "tik tok" => Some(("open_url", json!({"url":"https://www.tiktok.com/"}))),
         "google drive" | "drive" => Some(("open_url", json!({"url":"https://drive.google.com/"}))),
         "google calendar" | "calendar" => {
             Some(("open_url", json!({"url":"https://calendar.google.com/"})))
@@ -491,7 +508,8 @@ pub fn launch_with_catalog_state(
             if !name.contains(char::is_whitespace)
                 && [
                     ".com", ".ai", ".io", ".org", ".dev", ".app", ".net", ".co", ".gg", ".tv",
-                    ".so",
+                    ".so", ".ci", ".fr", ".be", ".ch", ".ca", ".sn", ".cm", ".ma", ".tn", ".ro",
+                    ".id", ".eu",
                 ]
                 .iter()
                 .any(|tld| name.ends_with(tld) && name.len() > tld.len() + 1)
@@ -866,8 +884,45 @@ fn direct_folder_or_web_search(goal: &str, is_final: bool) -> Option<LocalLaunch
         }
     }
     if is_final {
-        let google_q = cmd
-            .strip_prefix("google ")
+        let bare_google_q = cmd.strip_prefix("google ").filter(|rest| {
+            // Never hijack Google product names ("Google Docs, which he opened", "Google Drive",
+            // "Google Sheets", "Google Chrome") as a literal `google.com/search?q=docs...`!
+            let first_word = rest
+                .trim_start()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            !matches!(
+                first_word,
+                "docs"
+                    | "doc"
+                    | "sheets"
+                    | "sheet"
+                    | "slides"
+                    | "slide"
+                    | "drive"
+                    | "calendar"
+                    | "maps"
+                    | "mail"
+                    | "chrome"
+                    | "meet"
+                    | "photos"
+                    | "translate"
+                    | "keep"
+                    | "classroom"
+                    | "cloud"
+                    | "forms"
+                    | "gemini"
+                    | "earth"
+                    | "finance"
+                    | "flights"
+                    | "news"
+                    | "scholar"
+                    | "workspace"
+                    | "account"
+            )
+        });
+        let google_q = bare_google_q
             .or_else(|| cmd.strip_prefix("search google for "))
             .or_else(|| cmd.strip_prefix("search on google for "))
             .or_else(|| {
@@ -944,6 +999,11 @@ pub fn early_launch(
         " și",
         " si",
         " apoi",
+        " et puis",
+        " et ensuite",
+        " et",
+        " puis",
+        " ensuite",
         ",",
         "،",
     ] {
@@ -978,6 +1038,11 @@ pub fn early_launch(
         " și ",
         " si ",
         " apoi ",
+        " et puis ",
+        " et ensuite ",
+        " et ",
+        " puis ",
+        " ensuite ",
         ", ",
         "، ",
     ] {
@@ -1734,6 +1799,14 @@ mod tests {
         let li = early_launch(&final_ev("But can you open LinkedIn"), None).unwrap();
         assert_eq!(li.args["url"], "https://www.linkedin.com/");
 
+        // Regression for S278: "Google Docs, which he opened." must switch to the open Google Docs
+        // tab (with trailing clause), NEVER hijack into `google.com/search?q=docs...`!
+        let gd = early_launch(&final_ev("Google Docs, which he opened."), None).unwrap();
+        assert_eq!(gd.tool, "switch_tab");
+        assert_eq!(gd.args["target"], "google docs");
+        assert!(gd.has_trailing_clause);
+        assert!(early_launch(&final_ev("Google Drive folder from earlier"), None).is_none());
+
         let g = early_launch(&final_ev("Search rust async on google"), None).unwrap();
         assert_eq!(g.args["url"], "https://www.google.com/search?q=rust+async");
 
@@ -1819,6 +1892,12 @@ mod tests {
         assert_eq!(x_final.args["url"], "https://x.com/");
         let xcali = early_launch(&final_ev("go to xcalidraw"), None).unwrap();
         assert_eq!(xcali.args["url"], "https://excalidraw.com/");
+        let xcaly = early_launch(&final_ev("Open Xcalydraw"), None).unwrap();
+        assert_eq!(xcaly.args["url"], "https://excalidraw.com/");
+        let excal = early_launch(&final_ev("Open Excalibur"), None).unwrap();
+        assert_eq!(excal.args["url"], "https://excalidraw.com/");
+        let g2048 = early_launch(&final_ev("Open 2048 game"), None).unwrap();
+        assert_eq!(g2048.args["url"], "https://play2048.co/");
         // Finalized bare well-known site ("LinkedIn.") fast-switches locally in <50ms!
         let bare_li = early_launch(&final_ev("LinkedIn."), None).unwrap();
         assert_eq!(bare_li.tool, "switch_tab");
@@ -1970,6 +2049,127 @@ mod tests {
         for text in ["Salut, deschide fur.", "Salut, deschide folderul."] {
             let half = buadive_core::SteerEvent::voice_partial(text, text, 3);
             assert!(early_launch(&half, None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn french_commands_use_the_same_local_actions() {
+        let event = |text: &str| {
+            buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count())
+        };
+        for (text, tool, trailing) in [
+            ("Ouvre la calculatrice.", "open_app", false),
+            ("Ouvre mes téléchargements.", "open_path", false),
+            ("Descends.", "scroll", false),
+            ("Descends tout en bas", "hotkey", false),
+            ("Tu peux fermer l'onglet ?", "hotkey", false),
+            ("Monte le son", "hotkey", false),
+            ("Réduis la fenêtre", "window_control", false),
+            ("Retourne sur YouTube", "switch_tab", false),
+            ("Faut ouvrir WhatsApp", "open_url", false),
+            ("Va sur jumia.ci", "open_url", false),
+            ("Cherche Himra sur YouTube", "open_url", false),
+            ("Mets Tiken Jah sur YouTube", "open_url", true),
+            ("Cherche la météo à Bouaké sur Google", "open_url", false),
+            ("Ouvre YouTube et mets la première vidéo.", "open_url", true),
+            ("Ouvre le bloc-notes, puis écris bonjour", "open_app", true),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(
+                (launch.tool, launch.has_trailing_clause),
+                (tool, trailing),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            early_launch(&event("Cherche l'histoire d'Onoda sur YouTube"), None)
+                .unwrap()
+                .args["url"],
+            "https://www.youtube.com/results?search_query=l%27histoire+d%27Onoda"
+        );
+        for text in [
+            "Dessine une maison et un arbre",
+            "Ouvre la vidéo de chats",
+            "N'ouvre pas la calculatrice",
+            "Ne ferme pas l'onglet",
+            // No installed program has this name, so the model decides.
+            "Ouvre Pycharm",
+        ] {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
+        }
+        // Heard while "Ouvre le dossier Téléchargements" is still being said.
+        for text in ["Ouvre le", "Ouvre le dossier", "Va sur"] {
+            let half = buadive_core::SteerEvent::voice_partial(text, text, 2);
+            assert!(early_launch(&half, None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn chinese_commands_use_the_same_local_actions() {
+        let event = |text: &str| {
+            buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count().max(1))
+        };
+        for (text, tool, trailing) in [
+            ("帮我打开计算器。", "open_app", false),
+            ("打开下载文件夹。", "open_path", false),
+            ("往下滑。", "scroll", false),
+            ("滑到底部", "hotkey", false),
+            ("关闭标签页", "hotkey", false),
+            ("调大音量", "hotkey", false),
+            ("最小化窗口", "window_control", false),
+            ("回到 YouTube", "switch_tab", false),
+            ("在YouTube搜索 Rust 教程", "open_url", false),
+            ("打开谷歌搜索明天天气", "open_url", false),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(
+                (launch.tool, launch.has_trailing_clause),
+                (tool, trailing),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            early_launch(&event("在YouTube搜索 Rust 教程"), None)
+                .unwrap()
+                .args["url"],
+            "https://www.youtube.com/results?search_query=Rust+%E6%95%99%E7%A8%8B"
+        );
+        for text in [
+            "画一个房子和一棵树",
+            "不要打开计算器",
+            "别关闭标签页",
+            "打开 https://example.com/path",
+        ] {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
+        }
+        for text in ["打开", "帮我打开", "搜索"] {
+            let half = buadive_core::SteerEvent::voice_partial(text, text, 1);
+            assert!(early_launch(&half, None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn bengali_commands_use_the_same_local_actions() {
+        let event = |text: &str| {
+            buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count())
+        };
+        for (text, tool, trailing) in [
+            ("খোলো ক্যালকুলেটর।", "open_app", false),
+            ("খোলো ডাউনলোড ফোল্ডার।", "open_path", false),
+            ("স্ক্রল করো নিচে।", "scroll", false),
+            ("ট্যাব বন্ধ করো", "hotkey", false),
+            ("ফিরে যাও ইউটিউবে", "switch_tab", false),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(
+                (launch.tool, launch.has_trailing_clause),
+                (tool, trailing),
+                "{text}"
+            );
+        }
+        for text in ["একটা ঘর আঁকো", "খোলো ভিডিও ক্যাটদের নিয়ে", "খোলো না ক্যালকুলেটর"]
+        {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
         }
     }
 

@@ -14,6 +14,7 @@ pub mod onejev;
 pub mod readiness;
 pub mod ril;
 pub mod stream_parser;
+pub mod trace_engine;
 pub mod types;
 
 pub use cli_runners::test_byok_connection;
@@ -27,8 +28,9 @@ pub use local_reflex::{
     LocalReflexClient, LocalReflexReply, LocalReflexStatus, discover_local_reflex, reflex_pack_dir,
 };
 pub use onejev::{
-    LiveVisualEyeSummary, OneJevClient, OneJevStatus, VisualCheckResult, discover_dive_vision,
-    discover_onejev, onejev_pack_dir, shared_onejev, vision_max_tokens_for, vision_pack_dir,
+    DIVE_VISION_DISPLAY_NAME, DIVE_VISION_VERSION, LiveVisualEyeSummary, OneJevClient,
+    OneJevStatus, VisualCheckResult, discover_dive_vision, discover_onejev, onejev_pack_dir,
+    shared_onejev, vision_max_tokens_for, vision_pack_dir,
 };
 pub use readiness::{ReadinessCache, ReadinessKey};
 pub use ril::{

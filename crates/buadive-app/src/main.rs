@@ -4,12 +4,16 @@ mod companion;
 mod confirm;
 mod connect;
 mod dependencies;
+mod i18n;
 mod install;
 mod instance;
+mod locales;
 mod mcp;
 mod notch;
 mod package;
 mod startup;
+#[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+mod tts;
 mod updates;
 #[cfg(target_os = "linux")]
 mod voice_route;
@@ -210,6 +214,9 @@ enum Commands {
         out: String,
         #[arg(long, default_value = "timeline")]
         tab: String,
+        /// Render the UI in this language (`en`, `zh-CN`, `bn`)
+        #[arg(long)]
+        lang: Option<String>,
     },
 }
 
@@ -408,19 +415,26 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Commands::Snap { out, tab } => {
+        Commands::Snap { out, tab, lang } => {
             if tab == "notch" {
                 return notch::preview(&out);
             }
             if tab == "annotations" {
                 return buadive_cursor::annotate::preview(&out);
             }
+            let lang = match lang {
+                Some(code) => Some(
+                    buadive_core::UiLanguage::from_code(&code)
+                        .ok_or_else(|| anyhow::anyhow!("Unknown UI language `{code}`"))?,
+                ),
+                None => None,
+            };
             let t = match tab.to_ascii_lowercase().as_str() {
                 "models" => companion::ActiveTab::Models,
                 "tests" => companion::ActiveTab::Tests,
                 _ => companion::ActiveTab::Timeline,
             };
-            companion::render_headless_snap(&out, t, &tab)?;
+            companion::render_headless_snap(&out, t, &tab, lang)?;
             println!("Rendered Rune UI snapshot to {}", out);
             Ok(())
         }
@@ -481,8 +495,16 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         buadive_cursor::screenshot::request_screen_recording();
     }
     let cfg = Arc::new(RwLock::new(AppConfig::load()));
-    let hub = SteeringHub::new();
-    let traces = TraceStore::new();
+    let pointer_config = Arc::clone(&cfg);
+    let hub = SteeringHub::new().with_point_reader(move |text| {
+        if !buadive_core::steer::pointing_question(text)
+            || !pointer_config.try_read()?.pointer_context
+        {
+            return None;
+        }
+        buadive_cursor::lens::user_pointer()
+    });
+    let traces = TraceStore::new_persistent();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
@@ -505,16 +527,27 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .with_short_pause(buadive_agent::controller::short_navigation_request)
         .with_early_navigation(buadive_agent::controller::early_navigation_request);
     let voice = VoiceEngine::start(cfg.read().voice.clone(), voice_hub);
+    #[cfg(target_os = "macos")]
+    let speaker = tts::Speaker::start(&rt, voice.clone(), cfg.read().voice.always_listening);
+    #[cfg(target_os = "macos")]
+    {
+        let speaker = speaker.clone();
+        executor = executor.with_action_speech(move |action| speaker.announce(action));
+    }
     let confirm_cfg = Arc::clone(&cfg);
     let confirm_voice = voice.clone();
     let confirm_hub = hub.clone();
     let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
         .with_confirm_handler(move |action, target, detail| {
             // Respect live config toggle even if flipped mid-run via "Bypass all"
-            if !confirm_cfg.read().confirm_dialog_enabled {
+            let (confirm_enabled, ui_lang) = {
+                let c = confirm_cfg.read();
+                (c.confirm_dialog_enabled, c.ui_language)
+            };
+            if !confirm_enabled {
                 return true;
             }
-            match confirm::request_human_confirmation_live(
+            match confirm::request_human_confirmation_live_with_lang(
                 &confirm::ConfirmRequest {
                     action: action.to_string(),
                     target: target.to_string(),
@@ -522,6 +555,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 },
                 Some(confirm_voice.clone()),
                 Some(confirm_hub.clone()),
+                ui_lang,
             ) {
                 confirm::ConfirmOutcome::Approved => true,
                 confirm::ConfirmOutcome::BypassAll => {
@@ -550,15 +584,18 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // Pre-warm active ACP provider + standby configured session in background for 0ms first-turn setup!
     let warm_cfg = cfg.read().clone();
     let reflex_warm = harness.local_reflex.clone();
-    if warm_cfg.local_reflex_enabled && buadive_providers::discover_local_reflex().is_ready() {
-        rt.spawn(async move {
+    rt.spawn(async move {
+        if let Ok(true) = crate::install::migrate_legacy_vision_pack_if_current().await {
+            tracing::info!("Promoted verified Dive-Vision-0.8B v2.5 pack to versioned filenames");
+        }
+        if warm_cfg.local_reflex_enabled && buadive_providers::discover_local_reflex().is_ready() {
             if let Err(e) = reflex_warm.warm_up().await {
                 tracing::debug!("Local Reflex background warm-up skipped: {e:#}");
             } else {
-                tracing::info!("Local Reflex (Dive-Reflex-0.6B) warm and KV-pinned");
+                tracing::info!("Local Reflex (Dive-Vision-0.8B v2.5 / Reflex) warm and KV-pinned");
             }
-        });
-    }
+        }
+    });
     let providers_warm = providers
         .for_account(warm_cfg.account_id(&warm_cfg.provider))
         .with_cli_isolation(warm_cfg.cli_isolation_enabled());
@@ -639,19 +676,21 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let settings = Arc::clone(&cfg);
     let new_session_signal = Arc::new(AtomicBool::new(false));
     let new_session_bg = Arc::clone(&new_session_signal);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let speaker = tts::Speaker::start(&rt, voice.clone());
     rt.spawn(async move {
         let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
         loop {
             let ev = match events.recv().await {
                 #[cfg(target_os = "linux")]
-                Ok(ev)
-                    if ev
-                        .queued_epoch
-                        .is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) =>
-                {
+                Ok(ev) if ev.queued_epoch.is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) => continue,
+                #[cfg(target_os = "macos")]
+                Ok(ev) if ev.signal == SteerSignal::Stop => {
+                    speaker.stop();
                     continue;
                 }
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
+                    notch::wake();
                     if !runner.status().running {
                         let prep_runner = runner.clone();
                         let prep_cfg = settings.read().clone();
@@ -666,20 +705,15 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 _ => continue,
             };
-            if runner.status().running {
-                continue;
-            }
+            if runner.status().running { continue; }
+            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+            speaker.stop();
+            #[cfg(target_os = "macos")]
+            tracing::trace!(target: "buadive_echo_probe", signal = ?ev.signal, text = %ev.text, "app accepted command");
             #[cfg(target_os = "linux")]
             {
                 let enabled = settings.read().jev_voice_filter;
-                if voice_route::skip(
-                    &ev,
-                    &runner.hub,
-                    enabled,
-                    buadive_providers::jev::is_aside(&ev.text),
-                )
-                .await
-                {
+                if voice_route::skip(&ev, &runner.hub, enabled, buadive_providers::jev::is_aside(&ev.text)).await {
                     continue;
                 }
             }
@@ -688,11 +722,19 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
             }
             notch::wake();
             let config = settings.read().clone();
-            match runner
-                .run_with_events(ev, config, None, active_session.as_ref(), &mut events)
-                .await
-            {
+            match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
                 Ok(outcome) => {
+                    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+                    {
+                        let live = runner.status();
+                        if let Some(published_at) = live.output_updated_at.filter(|_| !live.output_quiet) {
+                            #[cfg(target_os = "macos")]
+                            tracing::trace!(target: "buadive_echo_probe", published_to_queue_ms = published_at.elapsed().as_millis(), "reply queued for read aloud");
+                            #[cfg(windows)]
+                            let _ = published_at;
+                            speaker.read(&live.output_text);
+                        }
+                    }
                     active_session = Some(outcome);
                     notch::wake();
                 }
@@ -883,7 +925,7 @@ async fn run_cli_task(
     if let Some(m) = model {
         cfg.model = m;
     }
-    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+    if let Some(e) = effort.as_deref().and_then(ReasoningEffort::from_str_loose) {
         cfg.reasoning_effort = e;
     }
     if no_cursor {
@@ -912,7 +954,11 @@ async fn run_cli_task(
         executor = executor.with_uia_signal(w.change_signal());
         w.set_task_active(true);
     }
-    let harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+    let mut harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+    harness.fixed_effort = effort
+        .as_deref()
+        .and_then(ReasoningEffort::from_str_loose)
+        .is_some();
 
     let mut events = hub.subscribe();
     let initial_event = if let Some(extra_steer) = steer_after {

@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: f32) -> El {
-    #[cfg(not(target_os = "macos"))]
+    let lang = s.lang();
     let win_btn = |key: &'static str, ic: &'static Icon, hover_bg: Color, label: &'static str| {
         row()
             .key(key)
@@ -11,7 +11,7 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
             .fill(Color::TRANSPARENT)
             .hover(hover_bg)
             .role("button")
-            .label(label)
+            .label(tr(lang, label))
             .child(icon(ic, 12.5).color(text_muted()))
     };
 
@@ -23,8 +23,8 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
             .fill(text_primary().alpha(0.14))
             .border(1.0, text_primary().alpha(0.55))
             .child(
-                text("Recording shortcut · Press keys (Esc to cancel)")
-                    .font(inter_style(10.5, 500.0).lh(13.0))
+                text(tr(lang, "Recording shortcut · Press keys (Esc to cancel)"))
+                    .font(ui_style(lang, 10.5, 500.0).lh(13.0))
                     .color(text_primary()),
             )
     } else {
@@ -43,12 +43,12 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
             .fill(warning_color().alpha(0.12))
             .hover(warning_color().alpha(0.22))
             .role("button")
-            .label("Stop execution and mic")
+            .label(tr(lang, "Stop execution and mic"))
             .on_press(|s: &mut CompanionState| s.stop_active())
             .child(icon(&ICON_STOP, 11.).color(warning_color()))
             .child(
-                text("Stop")
-                    .font(inter_style(12., 560.).lh(15.))
+                text(tr(lang, "Stop"))
+                    .font(ui_style(lang, 12., 560.).lh(15.))
                     .color(warning_color()),
             )
     } else {
@@ -76,10 +76,6 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
         )
         .child(kill_switch);
 
-    #[cfg(target_os = "macos")]
-    return bar;
-
-    #[cfg(not(target_os = "macos"))]
     bar.child(
         win_btn("win-min", &ICON_WIN_MIN, bg_hover(), "Minimize")
             .on_press(|_: &mut CompanionState, tx: &mut Tx| tx.minimize()),
@@ -101,6 +97,7 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
 }
 
 pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titlebar: bool) -> El {
+    let lang = s.lang();
     let titlebar =
         has_titlebar.then(|| row().key("sidebar-titlebar").w_full().h(34.).window_drag());
     let brand = row()
@@ -115,7 +112,11 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
                 .font(inter_style(18., 620.).lh(24.))
                 .color(text_primary()),
         )
-        .child(pill_badge(APP_SHORT_VERSION, text_muted()));
+        .child(
+            text(APP_SHORT_VERSION)
+                .font(inter_style(12., 510.).lh(15.))
+                .color(text_muted()),
+        );
     let brand = if has_titlebar {
         // Preserve the logo center and navigation position below the 34-point strip.
         brand.h(64.).pb(8.)
@@ -133,7 +134,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .radius(10.)
         .hover(bg_hover())
         .role("button")
-        .label("Change model")
+        .label(tr(lang, "Change model"))
         .on_press(|s: &mut CompanionState| {
             s.menu_open = false;
             s.tab = ActiveTab::Models;
@@ -146,9 +147,9 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
                 .min_w(0.)
                 .gap(3.)
                 .child(
-                    text(s.cfg_snapshot.model_effort_label())
+                    text(sidebar_model_effort_label(s))
                         .truncate()
-                        .font(inter_style(13.5, 550.).lh(17.))
+                        .font(ui_style(lang, 13.5, 550.).lh(17.))
                         .color(text_primary()),
                 )
                 .child(
@@ -160,54 +161,55 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         )
         .child(icon(&ICON_NEXT, 14.).color(text_dim()));
 
-    let nav_item = |label: &'static str, ic: &'static Icon, tab: ActiveTab, key: &'static str| {
-        let active = s.tab == tab;
-        row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .w_full()
-            .h(37.)
-            .px(12.)
-            .gap(10.)
-            .items_center()
-            .radius(9.)
-            .fill(if active {
-                text_primary().alpha(0.08)
-            } else {
-                Color::TRANSPARENT
-            })
-            .hover(text_primary().alpha(0.11))
-            .on_press(move |s: &mut CompanionState| {
-                {
-                    s.menu_open = false;
-                }
-                if tab == ActiveTab::Timeline {
-                    s.fresh_session = false;
-                }
-                s.tab = tab;
-            })
-            .child(icon(ic, 17.0).color(if active { text_primary() } else { text_muted() }))
-            .child(
-                text(label)
-                    .font(inter_style(14., if active { 560. } else { 450. }).lh(19.))
-                    .color(if active { text_primary() } else { text_muted() }),
-            )
-    };
+    let nav_item =
+        |en_label: &'static str, ic: &'static Icon, tab: ActiveTab, key: &'static str| {
+            let label = tr(lang, en_label);
+            let active = s.tab == tab;
+            row()
+                .key(key)
+                .role("button")
+                .label(label)
+                .w_full()
+                .h(37.)
+                .px(12.)
+                .gap(10.)
+                .items_center()
+                .radius(9.)
+                .fill(if active {
+                    text_primary().alpha(0.08)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(text_primary().alpha(0.11))
+                .on_press(move |s: &mut CompanionState| {
+                    {
+                        s.menu_open = false;
+                    }
+                    if tab == ActiveTab::Timeline {
+                        s.fresh_session = false;
+                    }
+                    s.tab = tab;
+                })
+                .child(icon(ic, 17.0).color(if active { text_primary() } else { text_muted() }))
+                .child(
+                    text(label)
+                        .font(ui_style(lang, 14., if active { 560. } else { 450. }).lh(19.))
+                        .color(if active { text_primary() } else { text_muted() }),
+                )
+        };
 
     let new_session = row()
         .key("new-session-btn")
         .role("button")
-        .label("New session")
+        .label(tr(lang, "New session"))
         .w_full()
-        .h(38.)
+        .h(37.)
         .px(12.)
         .gap(10.)
-        .radius(10.)
+        .radius(9.)
         .items_center()
-        .fill(accent().alpha(0.045))
-        .border(1., border_strong())
-        .hover(accent().alpha(0.11))
+        .fill(Color::TRANSPARENT)
+        .hover(text_primary().alpha(0.11))
         .on_press(|s: &mut CompanionState| {
             s.menu_open = false;
             s.tab = ActiveTab::Timeline;
@@ -216,14 +218,19 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
             }
             s.fresh_session = true;
             s.details = false;
-            s.toast =
-                Some("Next command starts a new session. Saved memory stays available.".into());
+            s.toast = Some(
+                tr(
+                    s.lang(),
+                    "Next command starts a new session. Saved memory stays available.",
+                )
+                .into(),
+            );
         })
-        .child(icon(&ICON_NEW, 17.).color(accent()))
+        .child(icon(&ICON_NEW, 17.).color(text_muted()))
         .child(
-            text("New session")
-                .font(inter_style(14., 560.))
-                .color(accent()),
+            text(tr(lang, "New session"))
+                .font(ui_style(lang, 14., 450.).lh(19.))
+                .color(text_muted()),
         );
 
     let nav = col()
@@ -245,39 +252,21 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         ));
 
     let mut runs_list = col().w_full().gap(4.);
-    if s.runs.is_empty() {
-        runs_list = runs_list.child(
-            text("Your tasks will appear here.")
-                .font(inter_style(13., 420.).lh(18.))
-                .color(text_dim())
-                .wrap()
-                .px(11.)
-                .py(6.),
-        );
-    }
     for run in s.runs.iter().rev().take(24) {
         let id = run.run_id.clone();
         let selected = !s.fresh_session
             && s.tab == ActiveTab::Timeline
             && s.selected_run_id.as_ref() == Some(&id);
-        let count = run
-            .events
-            .iter()
-            .filter(|e| e.kind == TraceEventKind::RunStarted)
-            .count();
+        let count = run.command_count();
         let label = if count > 1 {
-            format!("{count} commands")
+            i18n::commands_count(lang, count)
         } else {
-            short_model(&run.model)
+            sidebar_model_name(s, &run.model)
         };
-        let status = match run.success {
-            Some(true) => "Completed",
-            Some(false) => "Stopped",
-            None => "Running",
-        };
+        let status = i18n::run_status(lang, run.success);
         let duration = run
             .total_ms
-            .map(|ms| format!("{:.1} s", ms as f64 / 1000.))
+            .map(|ms| i18n::duration_secs_1(lang, ms))
             .unwrap_or_else(|| status.into());
         runs_list = runs_list.child(
             row()
@@ -316,7 +305,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
                         .child(
                             text(run.goal.clone())
                                 .truncate()
-                                .font(inter_style(13.5, 500.).lh(18.))
+                                .font(ui_style(lang, 13.5, 500.).lh(18.))
                                 .color(if selected {
                                     text_primary()
                                 } else {
@@ -326,7 +315,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
                         .child(
                             text(format!("{label}  ·  {duration}"))
                                 .truncate()
-                                .font(inter_style(12., 420.).lh(16.))
+                                .font(ui_style(lang, 12., 420.).lh(16.))
                                 .color(text_dim()),
                         ),
                 ),
@@ -334,7 +323,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
     }
 
     let shortcut = if s.recording_hotkey {
-        "Press keys…".to_string()
+        tr(lang, "Press keys…").to_string()
     } else {
         s.cfg_snapshot.hotkeys.toggle_notch.replace('+', " + ")
     };
@@ -348,8 +337,8 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .items_center()
         .hover(bg_hover())
         .role("button")
-        .label("Change microphone shortcut")
-        .help("Record a new shortcut. Press Esc to cancel.")
+        .label(tr(lang, "Change microphone shortcut"))
+        .help(tr(lang, "Record a new shortcut. Press Esc to cancel."))
         .on_press(|s: &mut CompanionState| s.start_recording_hotkey())
         .child(icon(&ICON_MIC, 17.).color(if s.voice_ui.listening {
             accent()
@@ -357,8 +346,8 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
             text_muted()
         }))
         .child(
-            text("Voice")
-                .font(inter_style(13., 500.))
+            text(tr(lang, "Voice"))
+                .font(ui_style(lang, 13., 500.))
                 .color(text_muted()),
         )
         .child(el().grow(1.))
@@ -373,7 +362,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
                 .border(1., text_primary().alpha(0.08))
                 .child(
                     text(shortcut)
-                        .font(inter_style(11.5, 500.).lh(14.))
+                        .font(ui_style(lang, 11.5, 500.).lh(14.))
                         .truncate()
                         .color(if s.recording_hotkey {
                             accent()
@@ -395,25 +384,31 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .items_center()
         .hover(bg_hover())
         .role("button")
-        .label("Feedback / Complaints")
-        .help("Open the BUA Dive feedback & complaints form in your default browser.")
+        .label(tr(lang, "Feedback / Complaints"))
+        .help(tr(
+            lang,
+            "Open the BUA Dive feedback & complaints form in your default browser.",
+        ))
         .on_press(|s: &mut CompanionState| {
+            let lang = s.lang();
             s.menu_open = false;
             if s.deps.is_some() {
                 if let Err(err) = buadive_cursor::AppCatalog::open_url(FEEDBACK_FORM_URL) {
-                    s.toast = Some(format!("Couldn't open feedback form: {err}"));
+                    s.toast = Some(i18n::couldnt_open_feedback(lang, err));
                 } else {
-                    s.toast = Some("Opened Feedback / Complaints form in your browser.".into());
+                    s.toast =
+                        Some(tr(lang, "Opened Feedback / Complaints form in your browser.").into());
                 }
             } else {
-                s.toast = Some("Opened Feedback / Complaints form in your browser.".into());
+                s.toast =
+                    Some(tr(lang, "Opened Feedback / Complaints form in your browser.").into());
             }
         })
         .child(icon(&ICON_FEEDBACK, 15.5).color(text_muted()))
         .child(
-            text("Feedback / Complaints")
+            text(tr(lang, "Feedback / Complaints"))
                 .truncate()
-                .font(inter_style(12.5, 500.).lh(16.))
+                .font(ui_style(lang, 12.5, 500.).lh(16.))
                 .color(text_muted()),
         )
         .child(el().grow(1.))
@@ -428,7 +423,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .border_sides([1., 0., 0., 0.], text_primary().alpha(0.07));
     if crate::updates::ready() {
         footer = footer.child(
-            Button::new("Update ready")
+            Button::new(tr(lang, "Update ready"))
                 .on_press(|s: &mut CompanionState| {
                     s.menu_open = false;
                     s.tab = ActiveTab::Models;
@@ -462,11 +457,11 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .child(brand)
         .child(nav)
         .child(
-            text("Recent activity")
+            text(tr(lang, "Recent activity"))
                 .px(23.)
                 .pt(24.)
                 .pb(9.)
-                .font(inter_style(12.5, 520.).lh(17.))
+                .font(ui_style(lang, 12.5, 520.).lh(17.))
                 .color(text_dim()),
         )
         .child(
@@ -484,14 +479,15 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
 pub(super) fn ultra_fast_switch(s: &CompanionState, k: &Kit, key: &'static str) -> El {
     Switch::new(s.cfg_snapshot.ultra_fast_mode)
         .key(key)
-        .label("Ultra-fast mode")
+        .label(tr(s.lang(), "Ultra-fast mode"))
         .hide_label()
-        .track_on_color(Color::srgb(0x96969E))
+        .track_on_color(Color::srgb(0x0A84FF))
         .on_toggle(CompanionState::toggle_ultra_fast)
         .build(k)
 }
 
 pub(super) fn ultra_shortcut(s: &CompanionState, k: &Kit, key: &'static str) -> El {
+    let lang = s.lang();
     let ink = if s.cfg_snapshot.ultra_fast_mode {
         text_primary()
     } else {
@@ -512,6 +508,10 @@ pub(super) fn ultra_shortcut(s: &CompanionState, k: &Kit, key: &'static str) -> 
                 .gap(10.)
                 .a11y_hidden()
                 .child(icon(&ICON_BOLT, 17.).color(ink))
-                .child(text("Ultra-fast").font(inter_style(13., 500.)).color(ink)),
+                .child(
+                    text(tr(lang, "Ultra-fast"))
+                        .font(ui_style(lang, 13., 500.))
+                        .color(ink),
+                ),
         )
 }

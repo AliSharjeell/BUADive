@@ -164,9 +164,13 @@ impl ObservationRing {
                         None => true,
                         Some(prev) => prev.diff(&curr).is_visual_change(),
                     };
+                    let min_gap_elapsed =
+                        last_infer_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(2400));
                     let stale =
-                        last_infer_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(3200));
-                    if (changed || stale)
+                        last_infer_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(4500));
+                    let fg_busy = buadive_providers::shared_onejev().is_foreground_busy();
+                    if !fg_busy
+                        && ((changed && min_gap_elapsed) || stale)
                         && ring.active.load(Ordering::Acquire)
                         && ring.visual_enabled.load(Ordering::Acquire)
                     {
@@ -180,6 +184,8 @@ impl ObservationRing {
                                 .map(|s| s.window.title.clone())
                                 .unwrap_or_default();
                             let goal = ring.goal_hint.read().clone();
+                            // Inference time counts against the frame freshness budget.
+                            let captured_at = Instant::now();
                             let shot = tokio::task::spawn_blocking(|| {
                                 buadive_cursor::capture_screenshot(
                                     buadive_cursor::ScreenResolution::P480,
@@ -192,31 +198,33 @@ impl ObservationRing {
                             .and_then(Result::ok);
 
                             if let Some(shot) = shot {
-                                if let Ok(Ok(eye)) = tokio::time::timeout(
-                                    Duration::from_millis(1600),
-                                    buadive_providers::shared_onejev().describe_screen_live(
-                                        &win_title,
-                                        &goal,
-                                        &shot.base64_data,
-                                    ),
-                                )
-                                .await
-                                {
-                                    ring.record_visual_eyes(LiveVisualEyes {
-                                        hwnd: curr.hwnd,
-                                        win_title,
-                                        summary: eye.summary,
-                                        infer_ms: eye.elapsed_ms,
-                                        captured_at: Instant::now(),
-                                    });
-                                    last_luma = Some(curr);
-                                    last_infer_at = Some(Instant::now());
+                                if !buadive_providers::shared_onejev().is_foreground_busy() {
+                                    if let Ok(Ok(eye)) = tokio::time::timeout(
+                                        Duration::from_millis(4500),
+                                        buadive_providers::shared_onejev().describe_screen_live(
+                                            &win_title,
+                                            &goal,
+                                            &shot.base64_data,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        ring.record_visual_eyes(LiveVisualEyes {
+                                            hwnd: curr.hwnd,
+                                            win_title,
+                                            summary: eye.summary,
+                                            infer_ms: eye.elapsed_ms,
+                                            captured_at,
+                                        });
+                                        last_luma = Some(curr);
+                                        last_infer_at = Some(Instant::now());
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(320)).await;
+                tokio::time::sleep(Duration::from_millis(450)).await;
             }
         });
     }
@@ -246,7 +254,7 @@ impl ObservationRing {
             .and_then(Result::ok);
             let Some(shot) = shot else { return };
             if let Ok(Ok(eye)) = tokio::time::timeout(
-                Duration::from_millis(1600),
+                Duration::from_millis(4500),
                 buadive_providers::shared_onejev().describe_screen_live(
                     &win_title,
                     "",

@@ -29,6 +29,7 @@ pub(super) struct Window;
 enum Input {
     Wake,
     Toggle,
+    MicShortcut(bool),
     Lens,
     ToggleMode,
     Hover(f64, f64),
@@ -43,6 +44,7 @@ static BACKING_SCALE: AtomicU32 = AtomicU32::new(0);
 // Keep the panel placement in sync with the rounded or flat pixels it displays.
 struct NotchFrame {
     pixels: Pixmap,
+    bottom: bool,
     lift: f32,
 }
 
@@ -157,7 +159,12 @@ fn pointer_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     Some(screen)
 }
 
-fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>) {
+fn create(
+    mtm: MainThreadMarker,
+    open_companion: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+    lang: UiLanguage,
+) {
     if let Some(screen) = pointer_screen(mtm) {
         BACKING_SCALE.store(
             (screen.backingScaleFactor() as f32).to_bits(),
@@ -185,10 +192,19 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
 
     let logo = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec();
     let spec = TraySpec::new("buadive", "BUA Dive", TrayIcon::rgba(256, 256, logo))
-        .tooltip("BUA Dive · Click to toggle the mic · Right-click to open or quit")
+        .tooltip(tr(
+            lang,
+            "BUA Dive · Click to toggle the mic · Right-click to open or quit",
+        ))
         .menu(vec![
-            TrayItem::action(TrayCommand::Open.id().to_string(), "Open BUA Dive"),
-            TrayItem::action(TrayCommand::Quit.id().to_string(), "Quit BUA Dive"),
+            TrayItem::action(
+                TrayCommand::Open.id().to_string(),
+                tr(lang, "Open BUA Dive"),
+            ),
+            TrayItem::action(
+                TrayCommand::Quit.id().to_string(),
+                tr(lang, "Quit BUA Dive"),
+            ),
         ]);
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => send(Input::Toggle),
@@ -212,7 +228,8 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         .set(tx)
         .map_err(|_| anyhow!("The notch is already running"))?;
     let (open_companion, quit) = (Arc::clone(&shared.open_companion), Arc::clone(&shared.quit));
-    on_main(move |mtm| create(mtm, open_companion, quit));
+    let lang = shared.config.read().ui_language;
+    on_main(move |mtm| create(mtm, open_companion, quit, lang));
     wake();
 
     let mut next_frame = Instant::now();
@@ -280,6 +297,30 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
 fn handle(input: Input) {
     match input {
         Input::Toggle => toggle_mic(Window),
+        Input::MicShortcut(pressed) => {
+            // Remember who opened the mic. Releasing a key must not mute an
+            // already active conversation or a mic started from the tray.
+            static HELD: AtomicBool = AtomicBool::new(false);
+            let mut guard = state_slot().lock();
+            let Some(st) = guard.as_mut() else { return };
+            if pressed {
+                if !st.shared.config.read().hotkeys.hold_to_talk {
+                    drop(guard);
+                    toggle_mic(Window);
+                    return;
+                }
+                if !st.shared.voice.is_listening() {
+                    HELD.store(true, Ordering::Relaxed);
+                    st.shared.voice.start_listening();
+                    st.shared
+                        .hub
+                        .send(buadive_core::SteerEvent::prepare_session(""));
+                }
+            } else if HELD.swap(false, Ordering::Relaxed) && st.shared.voice.is_listening() {
+                st.shared.voice.finish_listening();
+            }
+            start_animation(Window, st);
+        }
         Input::Lens => trigger_dive_lens_point(Window),
         Input::ToggleMode => toggle_notch_mode(Window),
         Input::Wake => {
@@ -358,10 +399,11 @@ pub(super) fn hide(_: Window) {
     });
 }
 
-pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32) {
+pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32, bottom: bool) {
     let scale = scale.max(1.0);
     let frame = NotchFrame {
         pixels: frame.clone(),
+        bottom,
         lift,
     };
     if NEXT_FRAME.lock().replace((frame, scale)).is_some() {
@@ -388,6 +430,7 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32) {
         }
         let NotchFrame {
             pixels: frame,
+            bottom,
             lift,
         } = frame;
         let Some(image) = image_from_pixmap(&frame) else {
@@ -400,7 +443,13 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32) {
         let bounds = screen.frame();
         let camera = screen.safeAreaInsets().top;
         let inset = notch_inset(bounds, screen.visibleFrame(), camera, lift);
-        let rect = below_camera(bounds, inset, size);
+        let mut rect = below_camera(bounds, inset, size);
+        if bottom {
+            // AppKit coordinates grow upward. Keep clear of the Dock.
+            let visible = screen.visibleFrame();
+            rect.origin.y = visible.origin.y
+                + f64::from(FLOATING_GAP).min((visible.size.height - size.height).max(0.));
+        }
         UI.with_borrow(|ui| {
             if let Some((panel, _)) = ui {
                 show_image(panel, rect, &image, 1.0);
@@ -472,8 +521,17 @@ pub fn rebind(previous: &str, requested: &str) -> Result<()> {
         return Ok(());
     }
     let new = handle
-        .register_shortcut(chord, |_, _| send(Input::Toggle))
-        .map_err(|_| anyhow!("Shortcut unavailable. Try a different combination."))?;
+        .register_hold_shortcut(chord.clone(), |_, event, _| {
+            send(Input::MicShortcut(
+                event.phase == rune::ShortcutPhase::Pressed,
+            ))
+        })
+        .map_err(|error| match handle.shortcut_owner(&chord) {
+            Some(owner) => {
+                anyhow!("Shortcut already used by {owner}. Try a different combination.")
+            }
+            None => anyhow!("Could not register {requested}: {error}"),
+        })?;
     if let Some(old) = id.replace(new) {
         let _ = handle.unregister_shortcut(old);
     }
@@ -523,6 +581,36 @@ mod tests {
         assert_eq!(floating_inset(screen, visible, 0.), 47.);
         assert_eq!(floating_inset(screen, screen, 32.), 42.);
         assert_eq!(floating_inset(screen, screen, 0.), 10.);
+    }
+
+    #[test]
+    fn floating_press_keeps_the_pointer_inside_until_release() {
+        let screen = NSRect::new(NSPoint::ZERO, NSSize::new(1512., 982.));
+        let visible = NSRect::new(NSPoint::ZERO, NSSize::new(1512., 945.));
+        let pointer = NSPoint::new(756., 933.);
+        for compact in [true, false] {
+            let mut motion = NotchMotion::new(true);
+            for (pressed, expanded) in
+                [(false, false), (true, false), (false, true), (false, false)]
+            {
+                motion.pressed = pressed;
+                for _ in 0..40 {
+                    let settled = motion.advance(expanded, compact, 0., 1. / 60., false);
+                    let frame = paint_shell(motion, 1.).unwrap();
+                    let size = NSSize::new(frame.width().into(), frame.height().into());
+                    let inset = notch_inset(screen, visible, 32., motion.lift.value);
+                    let rect = below_camera(screen, inset, size);
+                    assert_eq!(rect.origin.y + size.height, 935.);
+                    assert!(contains_pointer(rect, pointer));
+                    assert_eq!(frame.pixel(0, 0).unwrap().alpha(), 0);
+                    if settled {
+                        break;
+                    }
+                }
+                assert!(!motion.moving());
+            }
+            assert_eq!(motion.width(), IDLE_W as f32);
+        }
     }
 
     #[test]

@@ -24,9 +24,11 @@ pub mod model_profile;
 pub mod numbers;
 pub mod observer;
 pub mod plan_guard;
+mod point;
 pub mod prepare;
 pub mod prompt;
 pub mod reflex_guard;
+mod route_watch;
 pub mod sandbox;
 mod search;
 pub mod settle;
@@ -36,6 +38,7 @@ pub mod thought_spec;
 pub mod tictactoe;
 pub mod verify;
 
+pub use agenda::PausedTaskStatus;
 pub use arena::{ArenaReport, ArenaScenarioOutcome, run_dive_arena};
 pub use executor::{ExecutedAction, ToolExecutor};
 pub use harness::{AgentHarness, AgentRunOutcome, LiveStatus, SessionTurn};
@@ -45,3 +48,5 @@ pub use sandbox::{
     run_sandbox_window_process, run_test_case,
 };
 pub use task_record::TaskRecord;
+
+mod session_recall;

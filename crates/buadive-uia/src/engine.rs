@@ -14,13 +14,19 @@ mod platform;
 #[cfg(target_os = "linux")]
 #[path = "engine/linux.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
 
 use platform::Backend;
 pub use platform::enumerate_visible_windows;
 #[cfg(windows)]
 pub use platform::window_info_from_hwnd;
 #[cfg(target_os = "macos")]
-pub use platform::{foreground_window, window_at, window_element, window_info, window_pid};
+pub use platform::{
+    WindowHit, foreground_window, is_system_hud_at, is_system_hud_owner,
+    is_verified_system_hud_owner, window_at, window_element, window_hit_at, window_info,
+    window_pid,
+};
 
 #[derive(Debug, Clone)]
 pub struct UiaActionResult {

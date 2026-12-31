@@ -702,7 +702,7 @@ async fn offline_first_turn_retries_and_recovers_without_desktop_actions() {
     assert_eq!(
         run.events
             .iter()
-            .filter(|e| e.title == "Offline retry")
+            .filter(|e| e.title == "Network retry")
             .count(),
         1
     );

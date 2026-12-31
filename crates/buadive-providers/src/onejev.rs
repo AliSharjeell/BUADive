@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
@@ -20,8 +21,12 @@ use tokio::sync::Mutex;
 
 pub const ONEJEV_MODEL_FILE: &str = "OneJev-0.8B.Q4_K_M.gguf";
 pub const ONEJEV_MMPROJ_FILE: &str = "OneJev-0.8B.mmproj-Q8_0.gguf";
-pub const DIVE_VISION_MODEL_FILE: &str = "dive-vision-0.8b-Q4_K_M.gguf";
-pub const DIVE_VISION_MMPROJ_FILE: &str = "dive-vision-0.8b.mmproj-Q8_0.gguf";
+pub const DIVE_VISION_VERSION: &str = "v2.5";
+pub const DIVE_VISION_DISPLAY_NAME: &str = "Dive-Vision 0.8B v2.5";
+pub const DIVE_VISION_MODEL_FILE: &str = "dive-vision-0.8b-v2.5-Q4_K_M.gguf";
+pub const DIVE_VISION_MMPROJ_FILE: &str = "dive-vision-0.8b-v2.5.mmproj-Q8_0.gguf";
+pub const DIVE_VISION_LEGACY_MODEL_FILE: &str = "dive-vision-0.8b-Q4_K_M.gguf";
+pub const DIVE_VISION_LEGACY_MMPROJ_FILE: &str = "dive-vision-0.8b.mmproj-Q8_0.gguf";
 
 const SYSTEM_PROMPT: &str = "Apply the question to the state. Choose exactly one of the listed options. \
 Respond with only its uppercase letter, with no explanation or reasoning.";
@@ -37,13 +42,22 @@ pub struct OneJevStatus {
     pub mmproj_path: Option<PathBuf>,
     pub server_exe: Option<PathBuf>,
     pub total_size_mb: u64,
-    /// True when the unified 4-mode `Dive-Vision-0.8B` model is installed and backing this slot.
+    /// True when the unified 5-mode `Dive-Vision-0.8B` model is installed and backing this slot.
     pub is_unified_vision: bool,
+    /// True when an older legacy `Dive-Vision-0.8B` pack (v1) is installed on disk and an
+    /// upgrade to `DIVE_VISION_VERSION` (`v2.5`) is available.
+    pub needs_update: bool,
+    /// Installed version label for unified Dive-Vision (`Some("v2.5")` or `Some("v1")`).
+    pub installed_version: Option<&'static str>,
 }
 
 impl OneJevStatus {
     pub fn is_installed(&self) -> bool {
         self.model_path.is_some() && self.mmproj_path.is_some()
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.is_installed() && !self.needs_update
     }
 
     pub fn is_ready(&self) -> bool {
@@ -55,17 +69,29 @@ impl OneJevStatus {
     }
 
     pub fn summary(&self) -> String {
+        if self.is_unified_vision && self.needs_update {
+            return format!(
+                "Update available · Dive-Vision 0.8B v1 installed — upgrade to {DIVE_VISION_VERSION} (90.7% ScreenSpot, Live Eyes)"
+            );
+        }
         let label = if self.is_unified_vision {
-            "Dive-Vision 0.8B"
+            DIVE_VISION_DISPLAY_NAME
         } else {
             "OneJev 0.8B"
         };
         match (&self.model_path, &self.mmproj_path, &self.server_exe) {
             (Some(_), Some(_), Some(_)) => {
-                format!(
-                    "Ready · {label} · {} MB (Vision + Reflex + Voice, offline)",
-                    self.total_size_mb
-                )
+                if self.is_unified_vision {
+                    format!(
+                        "Ready · {label} · {} MB (Vision + Live Eyes + Reflex, offline)",
+                        self.total_size_mb
+                    )
+                } else {
+                    format!(
+                        "Ready · {label} · {} MB (Vision + Voice, offline)",
+                        self.total_size_mb
+                    )
+                }
             }
             (Some(_), None, Some(_)) => {
                 format!(
@@ -77,9 +103,23 @@ impl OneJevStatus {
                 "Installed, but llama-server not found (install ggml.llamacpp)".into()
             }
             (None, _, Some(_)) => {
-                "Not installed (752 MB · offline voice filter + visual verifier)".into()
+                if self.is_unified_vision {
+                    format!(
+                        "Not installed (620 MB · {DIVE_VISION_DISPLAY_NAME} offline vision, Live Eyes + reflex)"
+                    )
+                } else {
+                    "Not installed (752 MB · offline voice filter + visual verifier)".into()
+                }
             }
-            (None, _, None) => "Not installed (752 MB · requires llama-server)".into(),
+            (None, _, None) => {
+                if self.is_unified_vision {
+                    format!(
+                        "Not installed (620 MB · {DIVE_VISION_DISPLAY_NAME} requires llama-server)"
+                    )
+                } else {
+                    "Not installed (752 MB · requires llama-server)".into()
+                }
+            }
         }
     }
 }
@@ -102,35 +142,76 @@ pub fn onejev_pack_dir() -> Option<PathBuf> {
     )
 }
 
-/// Discovers the unified 4-mode `Dive-Vision-0.8B` local pack (`vision-pack/` or env overrides).
-pub fn discover_dive_vision() -> OneJevStatus {
-    let dir = vision_pack_dir();
-    let model_path = std::env::var("BUADIVE_VISION_MODEL")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let d = dir.as_ref()?;
+fn discover_dive_vision_in(
+    dir: Option<&std::path::Path>,
+    env_model: Option<PathBuf>,
+    env_mmproj: Option<PathBuf>,
+) -> OneJevStatus {
+    let env_model = env_model.filter(|p| p.is_file());
+    let env_mmproj = env_mmproj.filter(|p| p.is_file());
+
+    let current_model = env_model.or_else(|| {
+        let d = dir?;
+        [
+            DIVE_VISION_MODEL_FILE,
+            "dive-vision-0.8b-v2.5-Q5_K_M.gguf",
+            "dive-vision-0.8b-v2.5-Q8_0.gguf",
+        ]
+        .iter()
+        .map(|n| d.join(n))
+        .find(|p| p.is_file())
+    });
+    let current_mmproj = env_mmproj.or_else(|| {
+        let d = dir?;
+        [
+            DIVE_VISION_MMPROJ_FILE,
+            "dive-vision-0.8b-v2.5.mmproj-f16.gguf",
+        ]
+        .iter()
+        .map(|n| d.join(n))
+        .find(|p| p.is_file())
+    });
+
+    let legacy_model = if current_model.is_none() {
+        dir.and_then(|d| {
             [
-                DIVE_VISION_MODEL_FILE,
+                DIVE_VISION_LEGACY_MODEL_FILE,
                 "dive-vision-0.8b-Q5_K_M.gguf",
                 "dive-vision-0.8b-Q8_0.gguf",
             ]
             .iter()
             .map(|n| d.join(n))
             .find(|p| p.is_file())
-        });
-    let mmproj_path = std::env::var("BUADIVE_VISION_MMPROJ")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let d = dir.as_ref()?;
-            [DIVE_VISION_MMPROJ_FILE, "dive-vision-0.8b.mmproj-f16.gguf"]
-                .iter()
-                .map(|n| d.join(n))
-                .find(|p| p.is_file())
-        });
+        })
+    } else {
+        None
+    };
+    let legacy_mmproj = if current_mmproj.is_none() {
+        dir.and_then(|d| {
+            [
+                DIVE_VISION_LEGACY_MMPROJ_FILE,
+                "dive-vision-0.8b.mmproj-f16.gguf",
+            ]
+            .iter()
+            .map(|n| d.join(n))
+            .find(|p| p.is_file())
+        })
+    } else {
+        None
+    };
+
+    let using_legacy = legacy_model.is_some() || legacy_mmproj.is_some();
+    let model_path = current_model.or(legacy_model);
+    let mmproj_path = current_mmproj.or(legacy_mmproj);
+    let needs_update = using_legacy && model_path.is_some();
+    let installed_version = if model_path.is_none() {
+        None
+    } else if needs_update {
+        Some("v1")
+    } else {
+        Some(DIVE_VISION_VERSION)
+    };
+
     let mut bytes = 0u64;
     if let Some(ref p) = model_path {
         bytes += std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -166,7 +247,23 @@ pub fn discover_dive_vision() -> OneJevStatus {
         server_exe,
         total_size_mb: bytes >> 20,
         is_unified_vision: true,
+        needs_update,
+        installed_version,
     }
+}
+
+/// Discovers the unified 5-mode `Dive-Vision-0.8B v2.5` local pack (`vision-pack/` or env overrides),
+/// falling back cleanly to legacy `v1` files with `needs_update = true` so existing users keep
+/// working and get prompted to upgrade.
+pub fn discover_dive_vision() -> OneJevStatus {
+    let dir = vision_pack_dir();
+    let env_model = std::env::var("BUADIVE_VISION_MODEL")
+        .ok()
+        .map(PathBuf::from);
+    let env_mmproj = std::env::var("BUADIVE_VISION_MMPROJ")
+        .ok()
+        .map(PathBuf::from);
+    discover_dive_vision_in(dir.as_deref(), env_model, env_mmproj)
 }
 
 pub fn discover_onejev() -> OneJevStatus {
@@ -225,6 +322,8 @@ pub fn discover_onejev() -> OneJevStatus {
         server_exe,
         total_size_mb: bytes >> 20,
         is_unified_vision: false,
+        needs_update: false,
+        installed_version: None,
     }
 }
 
@@ -277,11 +376,21 @@ struct RunningOneJevServer {
     media_marker: String,
 }
 
+struct ForegroundBusyGuard(Arc<AtomicUsize>);
+
+impl Drop for ForegroundBusyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Persistent warm loopback `llama-server` driver for `OmniJev/OneJev-0.8B`.
 #[derive(Clone)]
 pub struct OneJevClient {
     server: Arc<Mutex<Option<RunningOneJevServer>>>,
     http: reqwest::Client,
+    foreground_busy: Arc<AtomicUsize>,
+    background_busy: Arc<AtomicUsize>,
 }
 
 impl Default for OneJevClient {
@@ -305,7 +414,33 @@ impl OneJevClient {
         Self {
             server: Arc::new(Mutex::new(None)),
             http,
+            foreground_busy: Arc::new(AtomicUsize::new(0)),
+            background_busy: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// True while a latency-critical foreground call (`infer_dom_ril`, `infer_vision_ril`,
+    /// `infer_stream_ril`, or `decide`) is using the single-slot local `llama-server`.
+    /// Background `[LIVE EYES]` polling checks this so it never starves foreground turns!
+    pub fn is_foreground_busy(&self) -> bool {
+        self.foreground_busy.load(Ordering::Acquire) > 0
+    }
+
+    /// True while a background `[LIVE EYES]` call is actively occupying the single-slot
+    /// local `llama-server` — foreground `Local Reflex` checks this to bypass in 0 ms
+    /// instead of queuing behind a 3s vision read and timing out!
+    pub fn is_background_busy(&self) -> bool {
+        self.background_busy.load(Ordering::Acquire) > 0
+    }
+
+    fn acquire_foreground(&self) -> ForegroundBusyGuard {
+        self.foreground_busy.fetch_add(1, Ordering::AcqRel);
+        ForegroundBusyGuard(Arc::clone(&self.foreground_busy))
+    }
+
+    fn acquire_background(&self) -> ForegroundBusyGuard {
+        self.background_busy.fetch_add(1, Ordering::AcqRel);
+        ForegroundBusyGuard(Arc::clone(&self.background_busy))
     }
 
     async fn ensure_running(&self) -> Result<(u16, bool, String)> {
@@ -413,6 +548,7 @@ impl OneJevClient {
     /// using OneJev-0.8B's exact `qev-labels-v2` prompt + cached prefix + single-token logprobs.
     /// Returns the exact same `{"answers": {...}}` JSON structure expected by `jev.rs`.
     pub async fn decide(&self, request: &Value, png_base64: Option<&str>) -> Result<Value> {
+        let _fg = self.acquire_foreground();
         let (port, has_vision, media_marker) = self.ensure_running().await?;
         if png_base64.is_some() && !has_vision {
             return Err(anyhow!(
@@ -548,6 +684,7 @@ impl OneJevClient {
         hist: &[String],
         compact_dom: &str,
     ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let _fg = self.acquire_foreground();
         let (port, _, _) = self.ensure_running().await?;
         let started = Instant::now();
         let wc = speech.split_whitespace().count();
@@ -596,6 +733,7 @@ impl OneJevClient {
         img_base64: &str,
         target_rect: (i32, i32, i32, i32),
     ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let _fg = self.acquire_foreground();
         let (port, has_vision, media_marker) = self.ensure_running().await?;
         if !has_vision {
             return Err(anyhow!("Dive-Vision-0.8B mmproj not installed"));
@@ -638,6 +776,7 @@ impl OneJevClient {
         curr_img_base64: &str,
         target_rect: (i32, i32, i32, i32),
     ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let _fg = self.acquire_foreground();
         let (port, has_vision, media_marker) = self.ensure_running().await?;
         if !has_vision {
             return Err(anyhow!("Dive-Vision-0.8B mmproj not installed"));
@@ -676,6 +815,12 @@ impl OneJevClient {
         goal_hint: &str,
         img_base64: &str,
     ) -> Result<LiveVisualEyeSummary> {
+        if self.is_foreground_busy() {
+            return Err(anyhow!(
+                "background live eyes yielded to active foreground reflex"
+            ));
+        }
+        let _bg = self.acquire_background();
         let (port, has_vision, media_marker) = self.ensure_running().await?;
         if !has_vision {
             return Err(anyhow!("Dive-Vision-0.8B mmproj not installed"));
@@ -687,7 +832,7 @@ impl OneJevClient {
                 "prompt_string": prompt_str,
                 "multimodal_data": [img_base64]
             },
-            "n_predict": 52,
+            "n_predict": 64,
             "temperature": 0.0,
             "top_k": 1,
             "cache_prompt": true,
@@ -1136,5 +1281,78 @@ mod tests {
             Some((600, 450))
         );
         assert_eq!(extract_located_point(&d, (0, 0, 100, 100)), None);
+    }
+
+    #[test]
+    fn foreground_busy_guard_sets_and_releases_cleanly() {
+        let client = OneJevClient::new();
+        assert!(!client.is_foreground_busy());
+        {
+            let _g1 = client.acquire_foreground();
+            assert!(client.is_foreground_busy());
+            {
+                let _g2 = client.acquire_foreground();
+                assert!(client.is_foreground_busy());
+            }
+            assert!(client.is_foreground_busy());
+        }
+        assert!(!client.is_foreground_busy());
+        assert!(!client.is_background_busy());
+        {
+            let _bg = client.acquire_background();
+            assert!(client.is_background_busy());
+        }
+        assert!(!client.is_background_busy());
+    }
+
+    #[test]
+    fn discover_dive_vision_distinguishes_legacy_v1_from_current_v2_5() {
+        let dir = std::env::temp_dir().join(format!("buadive-vision-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Empty dir -> not installed, no update prompt.
+        let empty = discover_dive_vision_in(Some(&dir), None, None);
+        assert!(!empty.is_installed());
+        assert!(!empty.needs_update);
+        assert_eq!(empty.installed_version, None);
+
+        // Legacy v1 files -> still works, but flags `needs_update = true` and `v1`!
+        std::fs::write(dir.join(DIVE_VISION_LEGACY_MODEL_FILE), b"v1-model").unwrap();
+        std::fs::write(dir.join(DIVE_VISION_LEGACY_MMPROJ_FILE), b"v1-mmproj").unwrap();
+        let legacy = discover_dive_vision_in(Some(&dir), None, None);
+        assert!(legacy.is_installed());
+        assert!(legacy.needs_update);
+        assert!(!legacy.is_current());
+        assert_eq!(legacy.installed_version, Some("v1"));
+        assert!(
+            legacy.summary().contains("Update available")
+                && legacy.summary().contains(DIVE_VISION_VERSION)
+        );
+
+        // Versioned v2.5 files -> preferred over legacy and `needs_update = false`!
+        std::fs::write(dir.join(DIVE_VISION_MODEL_FILE), b"v25-model").unwrap();
+        std::fs::write(dir.join(DIVE_VISION_MMPROJ_FILE), b"v25-mmproj").unwrap();
+        let current = discover_dive_vision_in(Some(&dir), None, None);
+        assert!(current.is_installed());
+        assert!(!current.needs_update);
+        assert!(current.is_current());
+        assert_eq!(current.installed_version, Some(DIVE_VISION_VERSION));
+        assert!(
+            current
+                .model_path
+                .as_ref()
+                .unwrap()
+                .ends_with(DIVE_VISION_MODEL_FILE)
+        );
+        assert!(
+            current
+                .mmproj_path
+                .as_ref()
+                .unwrap()
+                .ends_with(DIVE_VISION_MMPROJ_FILE)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

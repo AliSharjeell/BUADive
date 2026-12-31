@@ -76,7 +76,8 @@ def main() -> None:
             else [
                 "--max-edge", "896",
                 "--n-dom-synth", "7500", "--n-mind2web", "3500",
-                "--n-waveui", "12000", "--n-showui-desktop", "6500", "--n-showui-web-pages", "2500",
+                "--n-waveui", "12000", "--n-showui-desktop", "6500", "--n-showui-web-pages", "0",
+                "--n-os-atlas-screens", "2400",
                 "--n-stream", "3200", "--n-gh-highlight", "1200", "--n-chess", "900",
                 "--n-onejev-voice", "2800", "--n-onejev-visual", "2600", "--n-eyes-states", "2000",
             ]

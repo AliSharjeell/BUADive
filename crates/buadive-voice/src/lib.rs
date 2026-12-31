@@ -6,6 +6,7 @@ pub mod custom_stt;
 #[cfg(target_os = "macos")]
 mod echo;
 pub mod ffi;
+mod playback;
 #[cfg(windows)]
 pub mod raw_mic;
 pub mod resampler;
@@ -13,13 +14,14 @@ pub mod ring;
 pub mod silero;
 pub mod speaker;
 pub mod speech_out;
+pub use playback::play_speech;
 pub mod steerer;
 pub mod vad;
 
 pub use capture::{VoiceEngine, VoiceUiState, list_input_devices, probe_microphone};
 pub use corrector::{ContextSpeechCorrector, CorrectionContext, CorrectionOutcome};
 #[cfg(target_os = "macos")]
-pub use echo::show_microphone_modes;
+pub use echo::{microphone_access, show_microphone_modes};
 pub use ffi::TranscribeEngine;
 pub use resampler::Resampler16k;
 pub use ring::{AudioRingBuffer, TimestampedFrame};

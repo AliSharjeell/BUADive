@@ -26,7 +26,7 @@ TOOLS (use exact schema):
 - draw_strokes {strokes?,shapes?,smooth?} | clipboard_read {max_chars?} | clipboard_write {text,paste?,x?,y?}
 - snippet {window?,crop?,max_width?,attach?,x?,y?,width?,height?,resolution?,copy_to_clipboard?,save_path?}
 - annotate_screen {id?,name?,visual?,color?,label?,duration_ms?,items?} | clear_annotations {} | app_control {action:"stop_listening|hide_notch|show_notch|open_window"}
-- wait {wait_for_button?,wait_for?,wait_gone?,watch_id?,watch_name?,current_value?,watch_text?,until_change?,ms?}
+- wait {wait_for_exact?,wait_for_button?,wait_for?,wait_gone?,watch_id?,watch_name?,current_value?,watch_text?,until_change?,ms?}
 - inspect {} | screenshot {resolution:"96p|144p|240p|360p|480p|720p",scope?,region?,som?}
 - memory_save {kind,key,content} | memory_search {query} | memory_read {file} | done {summary}
 
@@ -104,7 +104,7 @@ TOOLS:
 23. annotate_screen {"id":"optional e18","name":"optional 'setup.exe'","color":"green|cyan|yellow|orange|red|pink|purple|#HEX","label":"setup.exe is here","duration_ms":9000,"items":[{"type":"box|circle|arrow|line|label",...}]} — draw click-through highlights, boxes, circles, arrows, freehand lines, and callout labels directly over the user's screen (auto-resolves UIA `id`/`name` rects!). For "show me where X is", "where is this file?", "where is X written?" or "where does it say X?", highlight the matching visible row, control or text with annotate_screen before replying. Prefer one box with a short identifying label. Use a screenshot if no UIA match. Do not click or launch the target unless requested.
 24. clear_annotations {} — immediately hide all on-screen annotations.
 24b. app_control {"action":"stop_listening|hide_notch|show_notch|open_window"} — control BUA Dive itself, only when the user asks for it: stop listening to them, hide or show the notch (speech often hears "note"), open its window or settings. The only way to control BUA Dive. Not for muting calls, music or other apps.
-25. wait {"wait_for_button":"optional exact enabled button labels separated by |, follow with click({one_of: same labels})","wait_for":"optional 'DESCEND'","wait_gone":"optional 'Uploading'","watch_id":"optional e28","watch_name":"optional 'Score'","current_value":"optional '205'","watch_text":"optional last sent message","until_change":false,"ms":10000} — SMART PARSED-DOM TRIGGER! Pass `wait_for` (wakes exact ms element/text appears), `wait_gone` (wakes exact ms spinner/countdown disappears), `watch_id`/`watch_name`+`current_value` (wakes exact ms that element changes from current value), or `watch_text` (wakes exact ms a new chat reply appears after your last message — 0 LLM turns while waiting, zero false wakeups!). Use `until_change:true` for 0-UIA GPU apps. NEVER use `wait` while the user is speaking.
+25. wait {"wait_for_exact":"optional unique exact status text","wait_for_button":"optional exact enabled button labels separated by |, follow with click({one_of: same labels})","wait_for":"optional 'DESCEND'","wait_gone":"optional 'Uploading'","watch_id":"optional e28","watch_name":"optional 'Score'","current_value":"optional '205'","watch_text":"optional last sent message","until_change":false,"ms":10000} — SMART PARSED-DOM TRIGGER! Pass `wait_for` (wakes exact ms element/text appears), `wait_gone` (wakes exact ms spinner/countdown disappears), `watch_id`/`watch_name`+`current_value` (wakes exact ms that element changes from current value), or `watch_text` (wakes exact ms a new chat reply appears after your last message — 0 LLM turns while waiting, zero false wakeups!). Use `until_change:true` for 0-UIA GPU apps. NEVER use `wait` while the user is speaking.
 26. inspect {} — refresh UIA DOM (rarely needed; fresh DOM is auto-returned after every action).
 27. screenshot {"resolution":"96p|144p|240p|360p|480p|720p","scope":"window|screen","region":[x,y,w,h],"copy_to_clipboard":false,"annotate":false} — ultra-fast GDI visual fallback (~15ms!). Pick the SMALLEST resolution sufficient (`144p` layout, `240p` icons, `360p`/`480p` medium text, `720p` tiny text).
 28. memory_save {"kind":"scratchpad|memory|note","key":"short title","content":"markdown text"} — persist active task scratchpad, drafts/messages to send, or long-term facts to `.md` files (instant <1ms).
@@ -213,29 +213,36 @@ pub const ON_SCREEN_ANSWERS: &str = r#"
 - QUIET: when you did what was asked and the user can see it on screen (opened or switched to an app, site, tab or file, clicked, typed, scrolled, played, paused, highlighted), put "quiet":true before the text: {"quiet":true,"done":"Opened GitHub"}, or in a batch {"tool":"done","args":{"quiet":true,"summary":"Opened GitHub"}}. The text is then kept in the history and not shown. Never use quiet for an answer or information the user asked for, for a result they cannot see (such as a file saved in the background or text copied), or when anything failed, is unconfirmed or differs from the request.
 - LENGTH: any other `done` text is written over the user's screen, so use as few words as possible. For a question: just the answer, usually under 20 words. Explain in at most two short sentences. Do not repeat the question, describe your steps, add background nobody asked for, offer more help or use markdown. Write more only when the user asks for detail, a list or steps, or when a short answer would mislead. Always say so if something failed or is unfinished."#;
 
+fn desktop_rules() -> &'static str {
+    if cfg!(windows) {
+        r#"
+You control the desktop through JSON steps. For a missing app, try open_app first. If launch fails, use hotkey {"keys":"win"}, type_text with the app name, inspect Start results and click the matching app. Verify the foreground window. Never run arbitrary commands or launch an uncertain match."#
+    } else if cfg!(target_os = "macos") {
+        MAC_RULES
+    } else {
+        ""
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn both_planners_know_start_search() {
+    for prompt in [core_system_prompt(), system_prompt()] {
+        assert!(prompt.contains(r#"hotkey {"keys":"win"}"#));
+    }
+}
+
 pub fn system_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| {
-        localized(SYSTEM_PROMPT, SYSTEM_ON_MAC)
-            + if cfg!(target_os = "macos") {
-                MAC_RULES
-            } else {
-                ""
-            }
-    });
+    static TEXT: LazyLock<String> =
+        LazyLock::new(|| localized(SYSTEM_PROMPT, SYSTEM_ON_MAC) + desktop_rules());
     &TEXT
 }
 
 /// Compact ~420-token Core Action Kernel (Dive 5 Phase D5.0) — byte-identical prefix for fast TTFT
 /// and prompt-cache reuse across all platforms (Windows, macOS, Linux).
 pub fn core_system_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| {
-        localized(CORE_KERNEL, SYSTEM_ON_MAC)
-            + if cfg!(target_os = "macos") {
-                MAC_RULES
-            } else {
-                ""
-            }
-    });
+    static TEXT: LazyLock<String> =
+        LazyLock::new(|| localized(CORE_KERNEL, SYSTEM_ON_MAC) + desktop_rules());
     &TEXT
 }
 
