@@ -334,6 +334,8 @@ impl ToolExecutor {
         let mut image_meta: Option<ExecutedImageMeta> = None;
         #[cfg(target_os = "linux")]
         let mut opened_fallback = false;
+        #[cfg(target_os = "macos")]
+        let mut launched_app_q = None;
         let mut confirmed_site = None;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
@@ -664,7 +666,8 @@ impl ToolExecutor {
             }
 
             "open_app" => {
-                let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let raw_app = args.get("app").and_then(|v| v.as_str()).unwrap_or("");
+                let app = raw_app.trim();
                 let extra_args = args.get("args").and_then(|v| v.as_str());
                 if app.is_empty() {
                     return Err(anyhow!("open_app requires 'app'"));
@@ -675,20 +678,34 @@ impl ToolExecutor {
                         "BUA Dive is already running as the overlay agent — never launch or focus BUA Dive's own window; target the user's app or browser instead"
                     ));
                 }
+                #[cfg(target_os = "macos")]
+                let window_keys = app_window_keys_for(app, None);
+                #[cfg(not(target_os = "macos"))]
                 let window_keys = app_window_keys(app, &self.apps);
                 let reuse_existing = extra_args.is_none() && is_reuse_window_app(&window_keys);
+                #[cfg(target_os = "macos")]
+                let request = self.apps.macos_open_app(raw_app)?;
+                #[cfg(target_os = "macos")]
+                let reuse_existing = reuse_existing && request.reuse_names().is_some();
+                #[cfg(target_os = "macos")]
+                let matches_app = |w: &WindowInfo| request.reuse_names().as_ref().is_some_and(|q| mac_app_matches(w, q));
+                #[cfg(not(target_os = "macos"))]
+                let matches_app = |w: &WindowInfo| {
+                    !buadive_uia::is_self_window(w) && window_matches_app(w, &window_keys)
+                };
                 let existing_win = if reuse_existing {
                     self.uia.list_windows().await.ok().and_then(|wins| {
                         wins.into_iter()
-                            .filter(|w| {
-                                !buadive_uia::is_self_window(w)
-                                    && window_matches_app(w, &window_keys)
-                            })
+                            .filter(matches_app)
                             .next_back()
                     })
                 } else {
                     None
                 };
+                #[cfg(target_os = "macos")]
+                {
+                    launched_app_q = if existing_win.is_some() { request.reuse_names() } else { request.names() };
+                }
                 if let Some(existing) = existing_win {
                     let was_minimized = existing.is_minimized;
                     manage_window_hwnd(existing.hwnd, WindowAction::Focus).with_context(|| {
@@ -701,12 +718,10 @@ impl ToolExecutor {
                     // confirm it actually came to the front instead of guessing.
                     let deadline = Instant::now() + Duration::from_millis(900);
                     loop {
-                        let front = self
-                            .uia
-                            .foreground_window_info()
-                            .await
-                            .map(|w| w.hwnd)
-                            .unwrap_or(0);
+                        let front = self.uia.foreground_window_info().await;
+                        #[cfg(target_os = "macos")]
+                        let front = front.ok().filter(matches_app);
+                        let front = front.map(|w| w.hwnd).unwrap_or(0);
                         if front == existing.hwnd {
                             break;
                         }
@@ -735,6 +750,9 @@ impl ToolExecutor {
                     };
                 } else {
                     summary = format!("Opening {}", short_label(app, 22));
+                    #[cfg(target_os = "macos")]
+                    let launch = request.launch(extra_args);
+                    #[cfg(not(target_os = "macos"))]
                     let launch = self.apps.launch_app(app, extra_args);
                     #[cfg(windows)]
                     let launch = if extra_args.is_none() && !app.contains([':', '/', '\\']) {
@@ -743,6 +761,8 @@ impl ToolExecutor {
                         launch
                     };
                     output = launch?;
+                    #[cfg(target_os = "macos")]
+                    let observe_after = observe_after && launched_app_q.is_some();
                     if observe_after {
                         let wait_budget_ms = if is_slow_launch_app(&app_low) { 4500 } else { 1500 };
                         let settle_after_ms = if is_slow_launch_app(&app_low) { 500 } else { 260 };
@@ -753,10 +773,7 @@ impl ToolExecutor {
                             }
                             tokio::time::sleep(Duration::from_millis(180)).await;
                             if let Ok(wins) = self.uia.list_windows().await {
-                                if let Some(launched) = wins.into_iter().find(|w| {
-                                    !buadive_uia::is_self_window(w)
-                                        && window_matches_app(w, &window_keys)
-                                }) {
+                                if let Some(launched) = wins.into_iter().find(matches_app) {
                                     let _ = manage_window_hwnd(launched.hwnd, WindowAction::Focus);
                                     tokio::time::sleep(Duration::from_millis(settle_after_ms)).await;
                                     break;
@@ -2886,6 +2903,7 @@ impl ToolExecutor {
                 || opened_url.contains("sheets.new")
                 || opened_url.contains("slides.new");
             let is_youtube_results = opened_url.contains("youtube.com/results?");
+            #[cfg(not(target_os = "macos"))]
             let launched_app_q = if tool == "open_app" {
                 args.get("app")
                     .and_then(|v| v.as_str())
@@ -2917,6 +2935,9 @@ impl ToolExecutor {
                 let Some(now) = fresh.as_ref() else { break; };
                 let still_self = matches!(tool, "open_url" | "open_app" | "open_path")
                     && buadive_uia::is_self_process(&now.window.process_name);
+                #[cfg(target_os = "macos")]
+                let app_ready = launched_app_q.as_ref().is_none_or(|q| mac_app_matches(&now.window, q));
+                #[cfg(not(target_os = "macos"))]
                 let app_ready = if let Some(ref q) = launched_app_q {
                     let q_key = match q.as_str() {
                         "calc" => "calculator",
@@ -2933,15 +2954,20 @@ impl ToolExecutor {
                 // automatically restore & focus its window instead of wasting 3 LLM turns!
                 if !app_ready && !tried_restore_existing && started.elapsed() >= Duration::from_millis(450) {
                     if let Some(ref q) = launched_app_q {
+                        #[cfg(not(target_os = "macos"))]
                         let q_key = match q.as_str() {
                             "calc" => "calculator",
                             other => other,
                         };
                         if let Ok(wins) = self.uia.list_windows().await {
-                            if let Some(found) = wins.into_iter().find(|w| {
+                            #[cfg(target_os = "macos")]
+                            let found = wins.into_iter().find(|w| mac_app_matches(w, q));
+                            #[cfg(not(target_os = "macos"))]
+                            let found = wins.into_iter().find(|w| {
                                 w.title.to_ascii_lowercase().contains(q_key)
                                     || w.process_name.to_ascii_lowercase().contains(q_key)
-                            }) {
+                            });
+                            if let Some(found) = found {
                                 tried_restore_existing = true;
                                 if found.is_minimized {
                                     let _ = manage_window_hwnd(found.hwnd, WindowAction::Restore);
@@ -3351,6 +3377,7 @@ const GENERIC_APP_WORDS: &[&str] = &[
 /// Keys identifying the windows of `app_query`: its significant words plus the
 /// desktop entry's executable stem (`Firefox ESR Web Browser` →
 /// `firefox-esr.desktop` → `firefox-esr`, `firefox`).
+#[cfg(not(target_os = "macos"))]
 fn app_window_keys(app_query: &str, apps: &AppCatalog) -> Vec<String> {
     let launch_target = apps
         .search(Some(app_query), 1)
@@ -3383,6 +3410,19 @@ fn push_app_window_key(keys: &mut Vec<String>, word: &str) {
     keys.push(key);
 }
 
+// Core Graphics reports the owner separately. A document title cannot identify an app.
+#[cfg(target_os = "macos")]
+fn mac_app_matches(w: &WindowInfo, &(name, full): &(&str, &str)) -> bool {
+    let owner = w.process_name.trim();
+    if owner.is_empty() || !u32::try_from(w.hwnd).is_ok_and(|id| id != 0) || buadive_uia::is_self_window(w) {
+        return false;
+    }
+    owner.eq_ignore_ascii_case(name) || owner.eq_ignore_ascii_case(full)
+        || (name.eq_ignore_ascii_case("Visual Studio Code") && owner.eq_ignore_ascii_case("Code"))
+        || (name.eq_ignore_ascii_case("OBS Studio") && owner.eq_ignore_ascii_case("OBS"))
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
 fn window_matches_app(window: &WindowInfo, keys: &[String]) -> bool {
     if keys.is_empty() || window.title.trim().is_empty() {
         return false;
@@ -5738,6 +5778,47 @@ fn independent_click_respects_hit_bounds_and_protection() {
     nodes[1].rect.right = 40;
     nodes[1].is_protected = true;
     assert!(independent_target(&nodes, 20, 30).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn open_app_mac_owner() {
+    for (query, owner, title, hwnd, expected) in [
+        ("Dia", "BUAMediaProbe", "Blender Manual", 1, false),
+        ("Blender", "BUAMediaProbe", "Blender Manual", 1, false),
+        ("Slack", "BUAMediaProbe", "Blender Manual", 1, false),
+        ("Dia", "Dia", "Schedule", 1, true),
+        ("Files.app", "Files", "", 1, true),
+        ("Files.app", "Finder", "", 1, false),
+        ("files", "Finder", "", 1, true),
+        ("Dia.app", "Dia", "", 1, true),
+        ("Dia", "Obsidian", "Dia", 1, false),
+        ("OBS Studio", "OBS", "", 1, true),
+        ("VS Code", "Visual Studio Code", "", 1, true),
+        ("Dia", "Dia Helper", "Schedule", 1, false),
+        ("Dia", "MyDia", "Schedule", 1, false),
+        ("Blender", "", "Blender", 1, false),
+        ("Slack", "Slack", "", 1, true),
+        ("Slack", "Slack", "Schedule", 0, false),
+        ("Slack", "Slack", "Schedule", -1, false),
+        ("Slack", "Slack", "Schedule", u32::MAX as isize + 1, false),
+        ("Slack", "Slack", "BUADive Cursor", 1, false),
+        ("Chrome", "Google Chrome", "Schedule", 1, true),
+        ("Google Chrome.app", " Google Chrome ", "", 1, true),
+        ("vs code", "Code", "Schedule", 1, true),
+        ("calc", "Calculator", "Schedule", 1, true),
+        ("wt", "Terminal", "Schedule", 1, true),
+        ("msedge", "Microsoft Edge", "Schedule", 1, true),
+        ("Teams", "Microsoft Teams", "Schedule", 1, true),
+        ("OBS", "OBS Studio", "Schedule", 1, true),
+        ("Brave", "Brave Browser", "Schedule", 1, true),
+    ] {
+        let w = WindowInfo {
+            hwnd, process_name: owner.into(), title: title.into(), ..Default::default()
+        };
+        let request = AppCatalog::default().macos_open_app(query).unwrap();
+        assert_eq!(mac_app_matches(&w, &request.names().unwrap()), expected, "{query}: {w:?}");
+    }
 }
 
 #[test]

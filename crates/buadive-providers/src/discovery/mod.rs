@@ -1,3 +1,8 @@
+//! Provider discovery and probing for every CLI / BYOK provider.
+
+pub mod cli_version;
+pub mod readiness;
+
 use crate::cli_version::{CliVersion, OutdatedCli, check_version};
 use crate::types::{ModelInfo, ProviderStatus};
 use buadive_core::ProviderKind;
@@ -213,7 +218,7 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
             ModelInfo { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: "".into(), supported_efforts: effort_none() },
         ],
-        ProviderKind::FreebuffByok => vec![ModelInfo { id: crate::freebuff::MODEL.into(), name: "Gemini 3.1 Flash Lite".into(), description: "Codebuff API credits".into(), supported_efforts: effort_none() }],
+        ProviderKind::FreebuffByok => vec![ModelInfo { id: crate::byok::freebuff::MODEL.into(), name: "Gemini 3.1 Flash Lite".into(), description: "Codebuff API credits".into(), supported_efforts: effort_none() }],
         ProviderKind::GeminiByok => vec![
             // First, because free keys allow far more requests a day to this one.
             ModelInfo { id: "gemini-3.5-flash-lite".into(), name: "Gemini 3.5 Flash-Lite".into(), description: "".into(), supported_efforts: effort_none() },
@@ -466,7 +471,7 @@ async fn account_status(
     if live_discover && kind == ProviderKind::OpenAiByok {
         let cfg = buadive_core::AppConfig::load();
         let api = cfg.account(&kind).filter(|a| a.kind.is_byok()).map_or(&cfg.byok, |a| &a.api);
-        let base = crate::byok::openai_base(&api.openai_base_url).to_string();
+        let base = crate::byok::client::openai_base(&api.openai_base_url).to_string();
         let key = api.openai_api_key.trim().to_string();
         // Local servers need no key; remote gateways need one before probing.
         if !key.is_empty() || is_loopback_base(&base) {
@@ -553,7 +558,7 @@ pub async fn probe_openai_compat_models(base: &str, key: &str) -> Option<Vec<Mod
         .ok()?;
     let mut probe = http
         .get(format!("{}/models", base.trim_end_matches('/')))
-        .header("User-Agent", crate::byok::buadive_user_agent());
+        .header("User-Agent", crate::byok::client::buadive_user_agent());
     let key = key.trim();
     if !key.is_empty() {
         probe = probe.bearer_auth(key);

@@ -1,5 +1,5 @@
 use crate::acp::WarmAcpClient;
-use crate::byok::WarmByokClient;
+use crate::byok::client::WarmByokClient;
 use crate::claude_stream::WarmClaudeClient;
 use crate::cli_runners::{run_cli_turn_with_opts, CliTurnOptions};
 use crate::codex_app::WarmCodexClient;
