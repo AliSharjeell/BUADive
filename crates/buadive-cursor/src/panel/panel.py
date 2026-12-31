@@ -2,6 +2,7 @@ import os
 import sys
 import cairo
 import gi
+# not Bend: upstream GTK panel worker embedded by the Linux cursor backend.
 
 gi.require_version("Gtk", "3.0")
 layer = None
@@ -15,7 +16,30 @@ if os.getenv("WAYLAND_DISPLAY"):
         os.environ["GDK_BACKEND"] = "x11"
 from gi.repository import Gtk, Gdk, GLib
 
+
+def notch_position():
+    side, _, distance = os.getenv("BUADIVE_NOTCH_POSITION", "").partition(":")
+    if side not in ("left", "right") or not distance.isdecimal():
+        return None
+    try:
+        return side, int(distance)
+    except ValueError:  # Python limits the length of integer strings.
+        return None
+
+
+def notch_left(width, w):
+    if position is None:
+        return (width - w) // 2
+    # Keep the inner edge fixed as the panel expands, until it hits the screen edge.
+    side, clearance = position
+    if side == "left":
+        return max(0, width // 2 - clearance - w)
+    return max(0, min(width - w, (width + 1) // 2 + clearance))
+
+
 notch = sys.argv[2] == "notch"
+position = notch_position() if notch else None
+over_bar = os.getenv("BUADIVE_NOTCH_OVER_BAR") == "1"
 win = Gtk.Window(
     type=Gtk.WindowType.TOPLEVEL if layer and layer.is_supported() else Gtk.WindowType.POPUP
 )
@@ -36,7 +60,7 @@ if layer and layer.is_supported():
     layer.set_anchor(win, layer.Edge.LEFT, not notch)
     if not notch:
         # Overlay coordinates are relative to the whole output, including
-        # space reserved by desktop bars. The notch still uses the work area.
+        # space reserved by desktop bars.
         layer.set_exclusive_zone(win, -1)
 else:
     layer = None
@@ -92,6 +116,12 @@ def frame(*_):
         if not notch:
             layer.set_margin(win, layer.Edge.LEFT, x - r.x)
         if notch:
+            if position is not None:
+                layer.set_anchor(win, layer.Edge.LEFT, not bottom)
+                layer.set_margin(win, layer.Edge.LEFT, 0 if bottom else notch_left(r.width, w))
+            if over_bar:
+                # Ignore existing reservations only at the top. Never reserve space.
+                layer.set_exclusive_zone(win, 0 if bottom else -1)
             layer.set_anchor(win, layer.Edge.TOP, not bottom)
             layer.set_anchor(win, layer.Edge.BOTTOM, bottom)
             layer.set_margin(win, layer.Edge.BOTTOM, y if bottom else 0)
@@ -100,7 +130,7 @@ def frame(*_):
         work = mon.get_workarea()
         win.move(r.x + (r.width - w) // 2, max(work.y, work.y + work.height - h - y))
     else:
-        win.move(r.x + (r.width - w) // 2 if notch else x, r.y + y if notch else y)
+        win.move(r.x + notch_left(r.width, w) if notch else x, r.y + y if notch else y)
     win.set_size_request(w, h)
     win.resize(w, h)
     win.set_opacity(float(opacity))
