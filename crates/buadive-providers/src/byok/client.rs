@@ -193,7 +193,7 @@ impl WarmByokClient {
                 self.send_openai(byok, &req, &empty, &session, None).await?
             }
             ProviderKind::AnthropicByok => self.send_anthropic(byok, &req, &empty, None).await?,
-            ProviderKind::FreebuffByok => crate::freebuff::send(byok, &req, &empty).await?,
+            ProviderKind::FreebuffByok => crate::byok::freebuff::send(byok, &req, &empty).await?,
             ProviderKind::GeminiByok => self.send_gemini(byok, &req, &empty, None).await?,
             _ => return Err(anyhow!("not a BYOK provider")),
         };
@@ -234,7 +234,7 @@ impl WarmByokClient {
                 ProviderKind::AnthropicByok => {
                     self.send_anthropic(byok, req, &history, delta_tx.as_ref()).await
                 }
-                ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &history).await,
+                ProviderKind::FreebuffByok => crate::byok::freebuff::send(byok, req, &history).await,
                 ProviderKind::GeminiByok => {
                     self.send_gemini(byok, req, &history, delta_tx.as_ref()).await
                 }
@@ -284,7 +284,7 @@ impl WarmByokClient {
         if key.is_empty() {
             return Err(anyhow!("OpenAI API key is empty — set it in Settings"));
         }
-        let base = crate::byok::openai_base(&byok.openai_base_url);
+        let base = crate::byok::client::openai_base(&byok.openai_base_url);
 
         let mut messages: Vec<Value> = Vec::with_capacity(history.len() * 2 + 2);
         if !req.system_prompt.is_empty() {
