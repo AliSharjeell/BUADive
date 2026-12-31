@@ -1239,9 +1239,7 @@ impl CompanionState {
         let store = buadive_core::MemoryStore::new_default();
         match store.clear_all() {
             Ok(_) => {
-                if let Some(ref deps) = self.deps {
-                    deps.new_session_signal.store(true, Ordering::SeqCst);
-                }
+                self.reset_session();
                 self.toast = Some("Cleared saved memory, scratchpad, session log, and recent tabs".into());
             }
             Err(e) => {

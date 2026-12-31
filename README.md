@@ -87,7 +87,7 @@ Open **Settings → Voice → Voice and pointer**. Point at a button, label or w
 
 - **Wake with “Hey Dive”** is off by default. Install speech recognition first. Say **“Hey Dive”** to start normal listening, or **“Hey Dive, what does this mean?”** in one breath. Wait for the first pause so the app can verify the wake phrase. Use the shortcut again or say **“stop listening”** to return to standby. Standby keeps the mic and local recognizer running. Turn wake off to end standby.
 - **Read replies aloud** is off by default. On Windows x64, choose **Install and enable** for the local English Piper Lessac voice and runtime (86 MB download). During playback, speech recognition uses the mic for local controls even when wake is off. Say **“quiet”** or **“shush”**, or click the stop button next to **Reading aloud**. This leaves the answer visible. If your speakers drown out your voice, try headphones.
-- **Read at your own pace.** The notch stays open for the reply. Use **Previous** and **Next** on long answers. Click **Hide**, type **“hide the output”**, or say **“done reading”** while listening or in wake standby. This dismisses only the current answer.
+- **Read at your own pace.** The notch keeps your latest prompt visible with its reply until you hide it or send another prompt. On Windows, click the notch text area and press **Up Arrow** to recall the prompt for editing. **Down Arrow** restores your draft. Use **Previous** and **Next** on long answers. Click **Hide**, type **“hide the output”**, or say **“done reading”** while listening or in wake standby. This dismisses the current prompt and answer.
 
 ### Interrupt a task and come back to it
 

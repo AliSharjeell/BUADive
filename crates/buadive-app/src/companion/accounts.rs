@@ -13,6 +13,7 @@ impl CompanionState {
     pub(super) fn reset_session(&self) {
         if let Some(deps) = &self.deps {
             deps.new_session_signal.store(true, Ordering::SeqCst);
+            crate::notch::clear_prompt_history();
         }
     }
 
