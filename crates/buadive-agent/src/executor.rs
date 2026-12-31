@@ -1259,20 +1259,21 @@ impl ToolExecutor {
                         // Safety guard (multi-monitor sign-drop protection): block raw `(x, y)`
                         // coordinate clicks that fall far outside the active window bounds (e.g.
                         // dropping a minus sign `y=+1085` when active window is on an upper monitor
-                        // at `y=-2171..-61`, which would otherwise click the desktop and select files!).
+                        // at `y=-2171..-61`, which would otherwise click the desktop and select files!),
+                        // while allowing verified macOS system HUD overlays (e.g. Cmd+Shift+5 bar,
+                        // Control Center, Menu Bar Extras, Notification Center, Spotlight).
                         if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
-                            let margin = 120;
-                            let dropped_y_sign = win.bottom < 0 && cy > 0;
-                            let dropped_x_sign = win.right < 0 && cx > 0;
-                            let way_outside = cx < win.left - margin
-                                || cx > win.right + margin
-                                || cy < win.top - margin
-                                || cy > win.bottom + margin;
-                            if dropped_y_sign || dropped_x_sign || way_outside {
-                                return Err(anyhow!(
-                                    "Blocked off-window click at ({cx},{cy}): active window is [{},{}..{},{}] — check coordinate signs (upper/left monitors use negative coords!) and stay inside WIN bounds!",
-                                    win.left, win.top, win.right, win.bottom
-                                ));
+                            if is_off_window_click(win, cx, cy) {
+                                #[cfg(target_os = "macos")]
+                                let hits_system_hud = buadive_uia::is_system_hud_at(cx, cy);
+                                #[cfg(not(target_os = "macos"))]
+                                let hits_system_hud = false;
+                                if should_block_off_window_click(win, cx, cy, hits_system_hud) {
+                                    return Err(anyhow!(
+                                        "Blocked off-window click at ({cx},{cy}): active window is [{},{}..{},{}] — check coordinate signs (upper/left monitors use negative coords!) and stay inside WIN bounds!",
+                                        win.left, win.top, win.right, win.bottom
+                                    ));
+                                }
                             }
                         }
                         ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "coordinate click")?;
@@ -5821,6 +5822,52 @@ fn append_type_text_preserves_focused_caret_and_moves_to_end_when_refocusing() {
     assert!(!should_move_caret_to_end(true, false, Some("Existing draft")));
     assert!(!should_move_caret_to_end(false, false, Some("   ")));
     assert!(!should_move_caret_to_end(false, false, None));
+}
+
+/// Returns `true` when raw coordinate `(cx, cy)` falls far outside `win` (or drops a negative
+/// multi-monitor coordinate sign), catching stray desktop clicks.
+fn is_off_window_click(win: buadive_uia::Rect, cx: i32, cy: i32) -> bool {
+    if win.is_empty() {
+        return false;
+    }
+    let margin = 120;
+    let dropped_y_sign = win.bottom < 0 && cy > 0;
+    let dropped_x_sign = win.right < 0 && cx > 0;
+    let way_outside = cx < win.left - margin
+        || cx > win.right + margin
+        || cy < win.top - margin
+        || cy > win.bottom + margin;
+    dropped_y_sign || dropped_x_sign || way_outside
+}
+
+/// Blocks off-window raw coordinate clicks unless the point hits a verified system HUD overlay
+/// (e.g. macOS `screencaptureui`, `ControlCenter`, `SystemUIServer`, `NotificationCenter`,
+/// `Spotlight`).
+fn should_block_off_window_click(
+    win: buadive_uia::Rect,
+    cx: i32,
+    cy: i32,
+    hits_system_hud: bool,
+) -> bool {
+    is_off_window_click(win, cx, cy) && !hits_system_hud
+}
+
+#[test]
+fn off_window_click_guard_allows_verified_system_hud_and_blocks_other_off_window_points() {
+    let win = buadive_uia::Rect { left: 186, top: 77, right: 1326, bottom: 797 };
+    // Inside window: never blocked.
+    assert!(!should_block_off_window_click(win, 910, 532, false));
+    // Far outside window (e.g. Cmd+Shift+5 bar at bottom or Control Center at top-right):
+    // blocked unless hitting a verified system HUD.
+    assert!(should_block_off_window_click(win, 755, 935, false));
+    assert!(!should_block_off_window_click(win, 755, 935, true));
+    assert!(should_block_off_window_click(win, 1490, 16, false));
+    assert!(!should_block_off_window_click(win, 1490, 16, true));
+
+    // Upper-monitor sign drop (active window y < 0, clicked y > 0): still blocked when non-HUD.
+    let upper = buadive_uia::Rect { left: 0, top: -1080, right: 1920, bottom: -40 };
+    assert!(should_block_off_window_click(upper, 500, 400, false));
+    assert!(!should_block_off_window_click(upper, 500, 400, true));
 }
 
 #[test]
