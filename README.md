@@ -40,6 +40,14 @@ buadive run --provider codex --fast "Open Calculator and compute 12 + 34"
 
 This requests priority processing for supported Codex models and can use more credits. It keeps the selected model and reasoning effort. With the switch off, BUA Dive inherits the Codex CLI's own speed setting. The flag also works with `test-suite`. Neither option edits your global Codex configuration. See [Codex speed and availability](https://developers.openai.com/codex/speed/).
 
+**Codex Ultrafast (optional)** can use more credits. To prefer it for Codex Fast turns, set `BUADIVE_CODEX_ULTRAFAST=1` when launching BUA Dive. For example, in a POSIX shell:
+
+```sh
+BUADIVE_CODEX_ULTRAFAST=1 buadive run --provider codex --fast "Open Calculator and compute 12 + 34"
+```
+
+This applies to all Codex Fast turns in that process, including readiness checks. BUA Dive requests `ultrafast` for one turn only if the current account's Codex app-server lists it for the selected model. Otherwise, including on older CLIs or the `codex exec` fallback, Fast still requests priority. CLI isolation still requires app-server. With Fast off, the variable has no effect. BUA Dive's **Ultra-fast mode** preset alone does not opt you into Codex Ultrafast.
+
 ### Add or switch accounts
 
 Open **Settings → Providers → + Add provider**. Choose Codex, Claude or Antigravity, name the account, then choose **Sign in**. The vendor CLI opens its own login window. Select **Default** to return to the login you already use on this PC. Each named account has a separate CLI directory, model and reasoning effort.
