@@ -434,6 +434,7 @@ fn has_actionable_starter(words: &[String]) -> bool {
     if meaningful.len() == 1
         && (buadive_core::russian::is_bare_verb(&meaningful[0])
             || buadive_core::arabic::is_bare_verb(&meaningful[0])
+            || buadive_core::bengali::is_bare_verb(&meaningful[0])
             || buadive_core::romanian::is_bare_verb(&meaningful[0])
             || buadive_core::french::is_bare_verb(&meaningful[0])
             || buadive_core::chinese::is_bare_verb(&meaningful[0]))
@@ -564,6 +565,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     if is_complete_two_word_local(text)
         && !buadive_core::russian::may_continue(raw)
         && !buadive_core::arabic::may_continue(raw)
+        && !buadive_core::bengali::may_continue(raw)
         && !buadive_core::romanian::may_continue(raw)
         && !buadive_core::french::may_continue(raw)
         && !buadive_core::chinese::may_continue(raw)
@@ -625,6 +627,7 @@ pub(crate) fn has_actionable_content(words: &[String]) -> bool {
 fn is_filler_word(clean: &str) -> bool {
     buadive_core::russian::is_filler(clean)
         || buadive_core::arabic::is_filler(clean)
+        || buadive_core::bengali::is_filler(clean)
         || buadive_core::romanian::is_filler(clean)
         || buadive_core::french::is_filler(clean)
         || buadive_core::chinese::is_filler(clean)
@@ -1086,6 +1089,29 @@ mod tests {
             ("打开设置。", SteerSignal::Speech),
             ("画一个红屋顶的房子", SteerSignal::Speech),
             ("停止播放音乐", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+    }
+
+    #[test]
+    fn bengali_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("থামো।", SteerSignal::Stop),
+            ("থামো, থামো!", SteerSignal::Stop),
+            ("সব থামাও", SteerSignal::Stop),
+            ("বাতিল করো", SteerSignal::Stop),
+            ("দাঁড়াও", SteerSignal::Hold),
+            ("দাঁড়াও, ওটা না", SteerSignal::Hold),
+            ("আর তারপর খোলো হোয়াটসঅ্যাপ", SteerSignal::AppendDependency),
+            ("ওটা লোড হওয়ার সময় খোলো স্পটিফাই", SteerSignal::ParallelPrep),
+            ("খোলো", SteerSignal::PrepareSession),
+            ("খোলো ক্যালকুলেটর।", SteerSignal::DirectLocal),
+            ("স্ক্রল করো নিচে।", SteerSignal::DirectLocal),
+            // "... ব্রাউজারের" may follow.
+            ("খোলো সেটিংস।", SteerSignal::Speech),
+            ("আমার জন্য একটা ঘর আঁকো", SteerSignal::Speech),
+            ("সংগীত থামাও", SteerSignal::Speech),
         ] {
             assert_eq!(classify_speech_signal(text), signal, "{text}");
         }

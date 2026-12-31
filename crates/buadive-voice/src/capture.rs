@@ -1626,6 +1626,7 @@ fn is_cancel_command(text: &str) -> bool {
     }
     let clean = buadive_core::russian::command(&clean)
         .or_else(|| buadive_core::arabic::command(&clean))
+        .or_else(|| buadive_core::bengali::command(text))
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
         .or_else(|| buadive_core::romanian::command(text))
         .or_else(|| buadive_core::french::command(text))
@@ -1681,6 +1682,17 @@ fn french_stop_words_cancel_but_requests_that_contain_them_do_not() {
         assert!(is_cancel_command(text), "{text}");
     }
     for text in ["Arrête la musique", "N'arrête pas", "Annule la commande", "D'accord", "Oui"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+}
+
+#[test]
+fn bengali_stop_words_cancel_but_requests_that_contain_them_do_not() {
+    for text in ["থামো।", "থামো, থামো!", "ঠিক আছে, থামো", "বাতিল করো"] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    assert_eq!(is_cancel_command("সব থামাও"), cfg!(target_os = "linux"));
+    for text in ["ট্যাব বন্ধ করো", "সংগীত থামাও", "থামো না", "ঠিক আছে", "খোলো ইউটিউব"] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }

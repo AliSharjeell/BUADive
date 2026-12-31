@@ -7,6 +7,7 @@
 //! | Module | Script | Entry points |
 //! |---|---|---|
 //! | [`arabic`] | Arabic | `command`, `lead`, `interpret`, `normalize`, fillers, `answer` |
+//! | [`bengali`] | Bengali | `command`, `lead`, `interpret`, `normalize`, fillers, `answer` |
 //! | [`chinese`] | CJK | `command`, `lead`, `interpret`, `normalize`, labels, `answer` |
 //! | [`french`] | Latin | `command`, `lead`, `interpret`, `fold`, `answer`, labels |
 //! | [`indonesian`] | Latin | `command`, `answer` |
@@ -19,6 +20,7 @@
 //! per-language lists in `buadive-voice`, `buadive-agent` and `buadive-app` that call the others.
 
 pub mod arabic;
+pub mod bengali;
 pub mod chinese;
 pub mod french;
 pub mod indonesian;

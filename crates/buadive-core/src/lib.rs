@@ -15,9 +15,7 @@ pub use config::{
     AppConfig, ByokConfig, Dive4ExperimentsConfig, HotkeyConfig, NotchMode, ProviderKind,
     ReasoningEffort, SpeechModel, VoiceConfig, VoiceFeedbackMode,
 };
-pub use languages::{
-    arabic, chinese, french, indonesian, romanian, russian, turkish,
-};
+pub use languages::{arabic, bengali, chinese, french, indonesian, romanian, russian, turkish};
 pub use memory::{MemoryHit, MemoryStore, RecentVisit};
 pub use network::{
     detect_quota_or_rate_limit, diagnose_provider_error, diagnose_slow_turn, FailureDiagnosis,
@@ -32,11 +30,12 @@ pub use trace::{
 
 pub use uuid::Uuid;
 
-/// The English phrase the local matchers know for a Russian, Arabic, Turkish, Chinese,
+/// The English phrase the local matchers know for a Russian, Arabic, Bengali, Turkish, Chinese,
 /// Indonesian, Romanian or French one.
 pub fn to_english(raw: &str) -> Option<String> {
     russian::interpret(raw)
         .or_else(|| arabic::interpret(raw))
+        .or_else(|| bengali::interpret(raw))
         .or_else(|| turkish::interpret(raw))
         .or_else(|| chinese::interpret(raw))
         .or_else(|| indonesian::command(raw).map(Into::into))

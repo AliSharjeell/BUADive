@@ -228,6 +228,7 @@ pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
     let raw = clean(raw_text);
     let english = buadive_core::russian::interpret(&raw)
         .or_else(|| buadive_core::arabic::interpret(&raw))
+        .or_else(|| buadive_core::bengali::interpret(&raw))
         .or_else(|| buadive_core::romanian::interpret(&raw))
         .or_else(|| buadive_core::french::interpret(&raw))
         .or_else(|| buadive_core::chinese::interpret(&raw));
@@ -296,6 +297,7 @@ fn clean(s: &str) -> String {
 pub(crate) fn unfinished_request(s: &str) -> bool {
     if buadive_core::russian::is_unfinished(s)
         || buadive_core::arabic::is_unfinished(s)
+        || buadive_core::bengali::is_unfinished(s)
         || buadive_core::romanian::is_unfinished(s)
         || buadive_core::french::is_unfinished(s)
         || buadive_core::chinese::is_unfinished(s)
@@ -342,6 +344,7 @@ pub(crate) enum SpeechRouteKind {
 pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
     if buadive_core::french::is_thanks(raw_text)
         || buadive_core::chinese::is_thanks(raw_text)
+        || buadive_core::bengali::is_thanks(raw_text)
     {
         return true;
     }
@@ -501,6 +504,7 @@ pub(crate) fn is_destructive_goal(goal: &str) -> bool {
     .any(|kw| low == *kw || low.starts_with(kw) || low.contains(&format!(" {kw}")))
         || buadive_core::french::is_destructive(goal)
         || buadive_core::chinese::is_destructive(goal)
+        || buadive_core::bengali::is_destructive(goal)
 }
 
 fn norm_words(s: &str) -> Vec<String> {
@@ -1364,6 +1368,42 @@ mod tests {
         assert_eq!(ev.text, "打开画图");
         assert!(route(&voice(1, "画一个"), &voice(2, "湖边的小木屋")).is_none());
         assert!(is_destructive_goal("删除下载文件夹") && !is_destructive_goal("打开下载文件夹"));
+    }
+
+    #[test]
+    fn bengali_follow_ups_reach_the_right_task() {
+        let first = voice(1, "একটা ঘর আঁকো");
+        for text in ["এবং একটা চিমনি যোগ করো", "ওটাকে লাল করো", "হ্যাঁ", "চালিয়ে যাও"] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["খোলো ক্যালকুলেটর"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        }
+        for text in ["থামো", "থামো!", "সব থামাও", "বাতিল করো"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+        }
+        for text in ["ওটা বাদ দাও", "কিছু না", "ওটা ভুলে যাও"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "আগের কাজ বাতিল করো")), Some(Change::DropPrevious)));
+        for text in ["ধন্যবাদ!", "অনেক ধন্যবাদ।", "চমৎকার"] {
+            assert!(is_standalone_acknowledgment(text) && route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["ট্যাব বন্ধ করো", "থামো না", "সংগীত থামাও"] {
+            assert!(
+                !matches!(
+                    route(&first, &voice(2, text)),
+                    Some(Change::Stop | Change::Discard | Change::DropPrevious | Change::DropOriginal)
+                ),
+                "{text}"
+            );
+        }
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "ওটা বাদ দাও, খোলো পেইন্ট")) else {
+            panic!()
+        };
+        assert_eq!(ev.text, "খোলো পেইন্ট");
+        assert!(unfinished_request("খোলো"));
+        assert!(is_destructive_goal("সব মুছে ফেলো") && !is_destructive_goal("খোলো ডাউনলোড ফোল্ডার"));
     }
 
     #[test]
