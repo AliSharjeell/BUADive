@@ -18,6 +18,7 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("OpenCode Go", "https://opencode.ai/inference/go/openai/v1"),
     ("AI/ML API", "https://api.aimlapi.com/v1"),
     ("MartLLM", "https://api.martllm.com/v1"),
+    ("AI API (aiapi.network)", "https://api.aiapi.network/v1"),
     ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
     ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
 ];
