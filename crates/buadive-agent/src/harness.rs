@@ -2661,7 +2661,7 @@ impl AgentHarness {
                 let expected_hwnd = last_snap.as_ref().map_or(0, |s| s.window.hwnd);
                 if let Some(eyes) = self
                     .observer
-                    .fresh_visual_eyes(expected_hwnd, Duration::from_secs(5))
+                    .fresh_visual_eyes(expected_hwnd, crate::observer::LIVE_EYES_MAX_AGE)
                 {
                     self.traces.push_event(&run_id, TraceEvent::new(
                         step, TraceEventKind::LocalDecision, "Live Eyes added to planner prompt",

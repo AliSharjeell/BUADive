@@ -266,19 +266,20 @@ pub fn capture_observed_window(
     resolution: ScreenResolution,
     expected_hwnd: Option<isize>,
 ) -> Result<ObservedScreenshot> {
-    capture_checked_window(
-        resolution,
-        expected_hwnd,
-        buadive_uia::foreground_window,
-        capture_scaled_bgra,
-    )
+    #[cfg(target_os = "linux")]
+    let capture = platform::capture_scaled_bgra_timed;
+    #[cfg(not(target_os = "linux"))]
+    let capture = |hwnd, x, y, w, h, ow, oh| {
+        capture_scaled_bgra(hwnd, x, y, w, h, ow, oh).map(|pixels| (pixels, None))
+    };
+    capture_checked_window(resolution, expected_hwnd, buadive_uia::foreground_window, capture)
 }
 
 fn capture_checked_window(
     resolution: ScreenResolution,
     expected_hwnd: Option<isize>,
     mut foreground: impl FnMut() -> Option<buadive_uia::WindowInfo>,
-    capture: impl FnOnce(Option<isize>, i32, i32, i32, i32, i32, i32) -> Result<Vec<u8>>,
+    capture: impl FnOnce(Option<isize>, i32, i32, i32, i32, i32, i32) -> Result<(Vec<u8>, Option<Instant>)>,
 ) -> Result<ObservedScreenshot> {
     let window = foreground()
         .filter(|w| w.hwnd != 0 && !w.rect.is_empty() && !buadive_uia::is_self_window(w))
@@ -290,7 +291,10 @@ fn capture_checked_window(
 
     // A conservative timestamp for backends that do not return the compositor's frame time.
     let captured_at = Instant::now();
-    let bgra = capture(Some(window.hwnd), r.left, r.top, r.width(), r.height(), out_w as i32, out_h as i32)?;
+    let (bgra, frame_time) = capture(
+        Some(window.hwnd), r.left, r.top, r.width(), r.height(), out_w as i32, out_h as i32,
+    )?;
+    let captured_at = frame_time.unwrap_or(captured_at);
     let still_current = foreground().is_some_and(|live| {
         live.hwnd == window.hwnd && live.rect == r && live.process_name == window.process_name
     });
@@ -657,8 +661,23 @@ mod observation_tests {
         }
     }
 
-    fn pixels(_: Option<isize>, _: i32, _: i32, _: i32, _: i32, w: i32, h: i32) -> Result<Vec<u8>> {
-        Ok(vec![0; (w * h * 4) as usize])
+    fn pixels(_: Option<isize>, _: i32, _: i32, _: i32, _: i32, w: i32, h: i32) -> Result<(Vec<u8>, Option<Instant>)> {
+        Ok((vec![0; (w * h * 4) as usize], None))
+    }
+
+    #[test]
+    fn reused_stream_frame_keeps_its_original_capture_time() {
+        let original = Instant::now() - std::time::Duration::from_secs(4);
+        let capture = || {
+            capture_checked_window(ScreenResolution::P480, Some(7), || Some(window(7)),
+                |hwnd, x, y, w, h, ow, oh| {
+                    let (bgra, _) = pixels(hwnd, x, y, w, h, ow, oh)?;
+                    Ok((bgra, Some(original)))
+                },
+            ).unwrap()
+        };
+        assert_eq!(capture().captured_at, original);
+        assert_eq!(capture().captured_at, original);
     }
 
     #[test]

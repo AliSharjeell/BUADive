@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub(crate) const LIVE_EYES_MAX_AGE: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub struct LiveVisualEyes {
     pub hwnd: isize,
@@ -270,6 +272,15 @@ impl ObservationRing {
         });
     }
 
+    fn should_describe(&self, ticket: ObservationTicket, captured_at: Instant) -> bool {
+        let cache = self.visual.read();
+        self.is_current(&cache, ticket)
+            && captured_at.elapsed() <= LIVE_EYES_MAX_AGE
+            && !cache.latest.as_ref().is_some_and(|(previous, eyes)| {
+                *previous == ticket && eyes.captured_at >= captured_at
+            })
+    }
+
     async fn capture_and_describe(
         &self,
         ticket: ObservationTicket,
@@ -287,7 +298,7 @@ impl ObservationRing {
         else {
             return false;
         };
-        if !self.accepts(ticket) {
+        if !self.should_describe(ticket, frame.captured_at) {
             return false;
         }
         let Ok(Ok(eye)) = tokio::time::timeout(
@@ -495,6 +506,27 @@ mod tests {
             ring.fresh_visual_eyes_for(42, Duration::from_secs(5), || Some(42))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn skips_inference_for_reused_frames_we_have_already_seen_or_that_are_too_old() {
+        let ring = ObservationRing::new(SteeringHub::new());
+        let ticket = ring.ticket();
+        let now = Instant::now();
+        let captured_at = now - Duration::from_secs(4);
+        let window = WindowInfo {
+            hwnd: 42,
+            title: "Captured window".into(),
+            ..Default::default()
+        };
+        assert!(ring.should_describe(ticket, captured_at));
+        assert!(ring.record_visual_eyes(
+            ticket,
+            visual_summary(window, captured_at, "Ready".into(), 20),
+        ));
+        assert!(!ring.should_describe(ticket, captured_at));
+        assert!(!ring.should_describe(ticket, now - Duration::from_secs(6)));
+        assert!(ring.should_describe(ticket, now));
     }
 
     #[test]
