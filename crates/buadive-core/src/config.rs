@@ -531,7 +531,7 @@ impl SpeechModel {
             Self::Cohere2Nano | Self::Cohere2Q6 | Self::Cohere2Q8 => "14 languages",
             Self::Moonshine => "English",
             Self::GigaAm => "Russian + English",
-            Self::Qwen3Asr => "Indonesian + English",
+            Self::Qwen3Asr => "Chinese, Indonesian + English",
             Self::WhisperUrdu => "Urdu",
             Self::WhisperBengali | Self::IndicFlexBengali => "Bengali",
             Self::WhisperTurkish => "Turkish",
@@ -546,7 +546,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano (14 languages)",
             Self::Moonshine => "Moonshine Medium (English)",
             Self::GigaAm => "GigaAM v4 (Russian + English)",
-            Self::Qwen3Asr => "Qwen3-ASR (Indonesian + English)",
+            Self::Qwen3Asr => "Qwen3-ASR (Chinese, Indonesian + English)",
             Self::WhisperUrdu => "Whisper Small (Urdu)",
             Self::IndicFlexBengali => "Indic-Transcribe-Flex Q8 (Bengali)",
             Self::WhisperBengali => "Whisper Medium (Bengali)",
@@ -562,7 +562,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere 2 (14 lang)",
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
-            Self::Qwen3Asr => "Qwen3 (ID+EN)",
+            Self::Qwen3Asr => "Qwen3 (ZH+ID+EN)",
             Self::WhisperUrdu => "Urdu (PK)",
             Self::IndicFlexBengali => "Bengali (Indic Q8)",
             Self::WhisperBengali => "Bengali (BD)",
@@ -1416,6 +1416,20 @@ mod tests {
             SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"),
             SpeechModel::Cohere2Nano
         );
+    }
+
+    #[test]
+    fn qwen3_asr_labels_include_chinese_indonesian_and_english() {
+        assert_eq!(SpeechModel::Qwen3Asr.label(), "Qwen3-ASR");
+        assert_eq!(
+            SpeechModel::Qwen3Asr.language_summary(),
+            "Chinese, Indonesian + English"
+        );
+        assert_eq!(
+            SpeechModel::Qwen3Asr.display_name(),
+            "Qwen3-ASR (Chinese, Indonesian + English)"
+        );
+        assert_eq!(SpeechModel::Qwen3Asr.languages(), "Qwen3 (ZH+ID+EN)");
     }
 
     #[test]

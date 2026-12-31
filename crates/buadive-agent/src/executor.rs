@@ -771,17 +771,10 @@ impl ToolExecutor {
 
             "list_apps" => {
                 let query = args.get("query").and_then(|v| v.as_str());
-                let list = self.apps.search(query, 24);
-                summary = format!("Listed {} installed apps", list.len());
-                if list.is_empty() {
-                    output = "No matching installed apps found.".into();
-                } else {
-                    output = list
-                        .into_iter()
-                        .map(|a| format!("- {} ({})", a.name, a.source))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                }
+                let (list, total) = self.apps.search_with_total(query, 24);
+                let (list_summary, list_output) = format_list_apps_result(&list, total);
+                summary = list_summary;
+                output = list_output;
             }
 
             "open_path" => {
@@ -5861,4 +5854,101 @@ fn window_matches_truncated_ellipsis_nested_parens_and_snippet_crop_object() {
             height: 800
         })
     ));
+}
+
+fn format_list_apps_result(
+    list: &[buadive_cursor::InstalledApp],
+    total: usize,
+) -> (String, String) {
+    let shown = list.len();
+    let summary = if total > shown {
+        format!("Listed {} of {} installed apps", shown, total)
+    } else {
+        format!("Listed {} installed apps", shown)
+    };
+    let output = if list.is_empty() {
+        "No matching installed apps found.".into()
+    } else {
+        let mut out = list
+            .iter()
+            .map(|a| format!("- {} ({})", a.name, a.source))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if total > shown {
+            out.push_str(&format!(
+                "\n(Showing {} of {} matching apps; pass {{\"query\": \"...\"}} to filter.)",
+                shown, total
+            ));
+        }
+        out
+    };
+    (summary, output)
+}
+
+#[test]
+fn list_apps_formatting_notes_truncation_only_when_total_exceeds_shown() {
+    let app = |name: &str| buadive_cursor::InstalledApp {
+        name: name.to_string(),
+        launch_target: format!("/Applications/{name}.app"),
+        source: "app".to_string(),
+    };
+
+    // Empty result
+    let (summary, output) = format_list_apps_result(&[], 0);
+    assert_eq!(summary, "Listed 0 installed apps");
+    assert_eq!(output, "No matching installed apps found.");
+
+    // Non-truncated result keeps exact existing output
+    let two = vec![app("Alpha"), app("Beta")];
+    let (summary, output) = format_list_apps_result(&two, 2);
+    assert_eq!(summary, "Listed 2 installed apps");
+    assert_eq!(output, "- Alpha (app)\n- Beta (app)");
+
+    // Exact boundary (24 of 24) is not truncated
+    let twenty_four: Vec<_> = (1..=24).map(|i| app(&format!("App {i:02}"))).collect();
+    let (summary, output) = format_list_apps_result(&twenty_four, 24);
+    assert_eq!(summary, "Listed 24 installed apps");
+    assert!(!output.contains("Showing"));
+
+    // Truncated result appends concise filter hint and reports totals
+    let (summary, output) = format_list_apps_result(&twenty_four, 94);
+    assert_eq!(summary, "Listed 24 of 94 installed apps");
+    assert!(output.starts_with("- App 01 (app)\n"));
+    assert!(output.ends_with(
+        "\n- App 24 (app)\n(Showing 24 of 94 matching apps; pass {\"query\": \"...\"} to filter.)"
+    ));
+}
+
+#[tokio::test]
+async fn list_apps_tool_reports_truncation_and_filters_with_query() {
+    let apps: Vec<_> = (1..=30)
+        .map(|i| buadive_cursor::InstalledApp {
+            name: format!("App {i:02}"),
+            launch_target: format!("/Applications/App{i:02}.app"),
+            source: "app".to_string(),
+        })
+        .chain([buadive_cursor::InstalledApp {
+            name: "Zed".to_string(),
+            launch_target: "/Applications/Zed.app".to_string(),
+            source: "app".to_string(),
+        }])
+        .collect();
+    let uia = UiaEngine::start().unwrap();
+    let executor = ToolExecutor::new(uia, None, AppCatalog::from_apps(apps));
+    let cfg = AppConfig::default();
+
+    let all = executor
+        .execute("list_apps", &serde_json::json!({}), None, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(all.summary, "Listed 24 of 31 installed apps");
+    assert!(all.output.contains("(Showing 24 of 31 matching apps; pass {\"query\": \"...\"} to filter.)"));
+    assert!(!all.output.contains("- Zed (app)"));
+
+    let filtered = executor
+        .execute("list_apps", &serde_json::json!({"query": "zed"}), None, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(filtered.summary, "Listed 1 installed apps");
+    assert_eq!(filtered.output, "- Zed (app)");
 }

@@ -41,6 +41,13 @@ pub struct AppCatalog {
 }
 
 impl AppCatalog {
+    pub fn from_apps(mut apps: Vec<InstalledApp>) -> Self {
+        apps.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        Self {
+            apps: Arc::new(RwLock::new(apps)),
+        }
+    }
+
     pub fn new_indexed() -> Self {
         let catalog = Self::default();
         catalog.refresh_fast();
@@ -73,9 +80,21 @@ impl AppCatalog {
     }
 
     pub fn search(&self, query: Option<&str>, limit: usize) -> Vec<InstalledApp> {
+        self.search_with_total(query, limit).0
+    }
+
+    pub fn search_with_total(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> (Vec<InstalledApp>, usize) {
         let guard = self.apps.read();
-        let Some(q) = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) else {
-            return guard.iter().take(limit).cloned().collect();
+        let Some(q) = query
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            let total = guard.len();
+            return (guard.iter().take(limit).cloned().collect(), total);
         };
         let mut scored: Vec<(i32, &InstalledApp)> = guard
             .iter()
@@ -96,8 +115,14 @@ impl AppCatalog {
                 Some((score, app))
             })
             .collect();
+        let total = scored.len();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        scored.into_iter().take(limit).map(|(_, a)| a.clone()).collect()
+        let shown = scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, a)| a.clone())
+            .collect();
+        (shown, total)
     }
 
     /// The alias and the best catalog match that `launch_app` would try, without starting anything.
@@ -810,5 +835,56 @@ mod tests {
                 "expected macOS open_private to reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn search_with_total_reports_truncation_and_full_counts() {
+        let apps: Vec<InstalledApp> = (1..=30)
+            .map(|i| InstalledApp {
+                name: format!("Tool {:02}", i),
+                launch_target: format!("/opt/tool-{:02}", i),
+                source: "app".to_string(),
+            })
+            .chain([InstalledApp {
+                name: "Zoom".to_string(),
+                launch_target: "/Applications/Zoom.app".to_string(),
+                source: "app".to_string(),
+            }])
+            .collect();
+        let cat = AppCatalog::from_apps(apps);
+
+        // Unfiltered truncation: 24 shown out of 31 total
+        let (shown, total) = cat.search_with_total(None, 24);
+        assert_eq!(shown.len(), 24);
+        assert_eq!(total, 31);
+        assert_eq!(shown[0].name, "Tool 01");
+        assert_eq!(shown[23].name, "Tool 24");
+        assert_eq!(cat.search(None, 24).len(), 24);
+
+        // Blank query behaves like unfiltered
+        let (blank_shown, blank_total) = cat.search_with_total(Some("   "), 24);
+        assert_eq!(blank_shown.len(), 24);
+        assert_eq!(blank_total, 31);
+
+        // Unfiltered without truncation
+        let (all_shown, all_total) = cat.search_with_total(None, 50);
+        assert_eq!(all_shown.len(), 31);
+        assert_eq!(all_total, 31);
+
+        // Filtered with truncation (matches only the 30 Tool entries, not Zoom)
+        let (filtered_trunc, filtered_total) = cat.search_with_total(Some("tool"), 10);
+        assert_eq!(filtered_trunc.len(), 10);
+        assert_eq!(filtered_total, 30);
+
+        // Filtered without truncation
+        let (zoom_shown, zoom_total) = cat.search_with_total(Some("zoom"), 24);
+        assert_eq!(zoom_shown.len(), 1);
+        assert_eq!(zoom_total, 1);
+        assert_eq!(zoom_shown[0].name, "Zoom");
+
+        // No matches
+        let (empty, empty_total) = cat.search_with_total(Some("nonexistent"), 24);
+        assert!(empty.is_empty());
+        assert_eq!(empty_total, 0);
     }
 }

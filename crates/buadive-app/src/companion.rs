@@ -2817,6 +2817,38 @@ mod tests {
     }
 
     #[test]
+    fn qwen3_asr_chip_advertises_chinese_and_fits_voice_settings() {
+        assert_eq!(
+            welcome::speech_label(UiLanguage::English, SpeechModel::Qwen3Asr),
+            "Qwen3-ASR (Chinese, Indonesian + English)"
+        );
+        assert_eq!(
+            welcome::speech_help(UiLanguage::English, SpeechModel::Qwen3Asr),
+            "Chinese, Indonesian + English, runs locally"
+        );
+        for size in [(1140., 720.), (390., 1000.)] {
+            let mut state = CompanionState::preview_demo();
+            state.tab = ActiveTab::Models;
+            state.settings_page = 1;
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            let qwen_key = format!("speech-{}", SpeechModel::Qwen3Asr.file_name());
+            let chip = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(qwen_key.as_str()))
+                .expect("missing Qwen3-ASR speech chip");
+            assert!(
+                chip.rect[2] > 0. && chip.rect[0] >= 0. && chip.rect[0] + chip.rect[2] <= size.0,
+                "Qwen3-ASR chip overflows window {size:?}: {:?}",
+                chip.rect
+            );
+            rt.click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)");
+            assert_eq!(rt.state.speech_model, SpeechModel::Qwen3Asr);
+        }
+    }
+
+    #[test]
     fn closing_only_hides_to_tray_when_enabled_and_recoverable() {
         assert!(runtime(true).state.hide_to_tray(true));
         assert!(!runtime(false).state.hide_to_tray(true), "off by default: close still quits");
