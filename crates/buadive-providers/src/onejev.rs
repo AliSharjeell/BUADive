@@ -464,6 +464,8 @@ impl OneJevClient {
         let child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {} for OneJev-0.8B", exe.display()))?;
+        // This client lives in a static, so only the job object ends the server with us.
+        buadive_core::process::kill_with_this_process(&child);
         *guard = Some(RunningOneJevServer {
             child,
             port,

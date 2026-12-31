@@ -5,6 +5,7 @@ pub mod languages;
 pub mod memory;
 pub mod network;
 pub mod paths;
+pub mod process;
 pub mod steer;
 pub mod trace;
 
