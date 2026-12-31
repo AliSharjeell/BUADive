@@ -39,6 +39,8 @@ pub struct ExecutedImageMeta {
 
 #[derive(Debug, Clone)]
 pub struct ExecutedAction {
+    /// None for ordinary actions. A missed condition must invalidate the batch suffix.
+    pub watch_matched: Option<bool>,
     #[cfg(target_os = "linux")]
     pub(crate) opened_fallback: bool,
     pub tool: String,
@@ -297,7 +299,6 @@ impl ToolExecutor {
     ) -> Result<ExecutedAction> {
         self.execute_batch_step(
             tool, args, last_snap, cfg, observe_after, cancel_hub,
-            #[cfg(target_os = "linux")]
             false,
         ).await
     }
@@ -305,10 +306,8 @@ impl ToolExecutor {
     pub(crate) async fn execute_batch_step(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
-        #[cfg(target_os = "linux")] frame_follows_keys: bool,
+        frame_follows_keys: bool,
     ) -> Result<ExecutedAction> {
-        #[cfg(not(target_os = "linux"))]
-        let frame_follows_keys = false;
         let independent = cfg.pointer_independent_mode;
         let check_cancel = || -> Result<()> {
             anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()), "Cancelled by user");
@@ -772,17 +771,10 @@ impl ToolExecutor {
 
             "list_apps" => {
                 let query = args.get("query").and_then(|v| v.as_str());
-                let list = self.apps.search(query, 24);
-                summary = format!("Listed {} installed apps", list.len());
-                if list.is_empty() {
-                    output = "No matching installed apps found.".into();
-                } else {
-                    output = list
-                        .into_iter()
-                        .map(|a| format!("- {} ({})", a.name, a.source))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                }
+                let (list, total) = self.apps.search_with_total(query, 24);
+                let (list_summary, list_output) = format_list_apps_result(&list, total);
+                summary = list_summary;
+                output = list_output;
             }
 
             "open_path" => {
@@ -1053,16 +1045,7 @@ impl ToolExecutor {
                         if let Some((pt, _ms, _zoomed)) = ground_visual_foveated(vis_desc, win_rect).await {
                             explicit_xy = Some(pt);
                             if let Some(snap) = last_snap {
-                                matched_node = snap
-                                    .nodes
-                                    .iter()
-                                    .filter(|n| {
-                                        n.is_enabled
-                                            && !n.is_protected
-                                            && n.is_interactive()
-                                            && n.rect.contains_point(pt.0, pt.1)
-                                    })
-                                    .min_by_key(|n| n.rect.area());
+                                matched_node = visual_control_at(&snap.nodes, pt)?;
                             }
                         }
                     }
@@ -1269,20 +1252,21 @@ impl ToolExecutor {
                         // Safety guard (multi-monitor sign-drop protection): block raw `(x, y)`
                         // coordinate clicks that fall far outside the active window bounds (e.g.
                         // dropping a minus sign `y=+1085` when active window is on an upper monitor
-                        // at `y=-2171..-61`, which would otherwise click the desktop and select files!).
+                        // at `y=-2171..-61`, which would otherwise click the desktop and select files!),
+                        // while allowing verified macOS system HUD overlays (e.g. Cmd+Shift+5 bar,
+                        // Control Center, Menu Bar Extras, Notification Center, Spotlight).
                         if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
-                            let margin = 120;
-                            let dropped_y_sign = win.bottom < 0 && cy > 0;
-                            let dropped_x_sign = win.right < 0 && cx > 0;
-                            let way_outside = cx < win.left - margin
-                                || cx > win.right + margin
-                                || cy < win.top - margin
-                                || cy > win.bottom + margin;
-                            if dropped_y_sign || dropped_x_sign || way_outside {
-                                return Err(anyhow!(
-                                    "Blocked off-window click at ({cx},{cy}): active window is [{},{}..{},{}] — check coordinate signs (upper/left monitors use negative coords!) and stay inside WIN bounds!",
-                                    win.left, win.top, win.right, win.bottom
-                                ));
+                            if is_off_window_click(win, cx, cy) {
+                                #[cfg(target_os = "macos")]
+                                let hits_system_hud = buadive_uia::is_system_hud_at(cx, cy);
+                                #[cfg(not(target_os = "macos"))]
+                                let hits_system_hud = false;
+                                if should_block_off_window_click(win, cx, cy, hits_system_hud) {
+                                    return Err(anyhow!(
+                                        "Blocked off-window click at ({cx},{cy}): active window is [{},{}..{},{}] — check coordinate signs (upper/left monitors use negative coords!) and stay inside WIN bounds!",
+                                        win.left, win.top, win.right, win.bottom
+                                    ));
+                                }
                             }
                         }
                         ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "coordinate click")?;
@@ -1509,7 +1493,6 @@ impl ToolExecutor {
                     last_snap.and_then(|snap| viewport_hover_point(snap))
                 });
                 summary = format!("Pressing {}", keys);
-                #[cfg(target_os = "linux")]
                 if frame_follows_keys {
                     // Never steal focus to continue a rapid sequence after a
                     // switch. Revalidate each key against the live foreground.
@@ -3071,6 +3054,7 @@ impl ToolExecutor {
                 || cv_saw_change);
 
         Ok(ExecutedAction {
+            watch_matched: had_dom_watch_spec.then_some(dom_watch_hit),
             #[cfg(target_os = "linux")]
             opened_fallback,
             tool: tool.to_string(),
@@ -4459,6 +4443,7 @@ fn parse_annotation_args(
 
 #[derive(Debug, Clone)]
 struct DomWatchSpec {
+    wait_for_exact: Option<String>,
     wait_for_button: Option<String>,
     wait_for: Option<String>,
     wait_gone: Option<String>,
@@ -4470,6 +4455,9 @@ struct DomWatchSpec {
 
 impl DomWatchSpec {
     fn describe(&self) -> String {
+        if let Some(ref s) = self.wait_for_exact {
+            return format!("exact status '{s}'");
+        }
         if let Some(ref s) = self.wait_for_button {
             return format!("enabled button '{s}'");
         }
@@ -4641,6 +4629,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
             None
         })
     };
+    let wait_for_exact = get_str(&["wait_for_exact"]);
     let wait_for_button = get_str_or_pipe(&["wait_for_button"]);
     let wait_for = get_str_or_pipe(&["wait_for", "until_appears", "appear"]);
     let wait_gone = get_str_or_pipe(&["wait_gone", "until_gone", "disappear"]);
@@ -4649,7 +4638,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
     let watch_text = get_str(&["watch_text", "last_message"]);
     let mut current_value = get_str(&["current_value", "current", "from_value"]);
 
-    if wait_for_button.is_none() && wait_for.is_none()
+    if wait_for_exact.is_none() && wait_for_button.is_none() && wait_for.is_none()
         && wait_gone.is_none()
         && watch_id.is_none()
         && watch_name.is_none()
@@ -4667,6 +4656,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
     }
 
     Some(DomWatchSpec {
+        wait_for_exact,
         wait_for_button,
         wait_for,
         wait_gone,
@@ -4694,6 +4684,18 @@ fn eval_dom_watch_predicate(
     snap: &UiSnapshot,
     baseline: Option<&UiSnapshot>,
 ) -> Option<String> {
+    if let Some(expected) = &spec.wait_for_exact {
+        if baseline.is_some_and(|b| b.window.hwnd != snap.window.hwnd) {
+            return None;
+        }
+        let mut hits = snap.nodes.iter().filter(|node| {
+            matches!(node.role.as_str(), "text" | "status" | "label")
+                && (node.name.trim().eq_ignore_ascii_case(expected)
+                    || node.value.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case(expected)))
+        });
+        let hit = hits.next()?;
+        return hits.next().is_none().then(|| format!("Exact status {expected} ({})", hit.id));
+    }
     if let Some(ref names) = spec.wait_for_button {
         return enabled_button(snap, names).map(|n| format!("Enabled {} ({})", n.name, n.id));
     }
@@ -5277,6 +5279,28 @@ mod tests {
             ..Default::default()
         };
 
+        // Vary the event order and delay. Neither instructions nor a matching
+        // control in another window may release the queued action.
+        for delay in 1..=24 {
+            let mut board = UiSnapshot::default();
+            board.nodes.push(mk_node("e1", "text", "Wait for Relay online", None));
+            board.nodes.push(mk_node("e2", "btn", "Relay online", None));
+            board.nodes.push(mk_node("e3", "text", "Relay online soon", None));
+            let initial = board.clone();
+            let gate = parse_dom_watch_spec(&serde_json::json!({"wait_for_exact":"Relay online"}), None).unwrap();
+            for tick in 0..=delay {
+                if tick == delay {
+                    board.nodes[2].name = " RELAY ONLINE ".into();
+                }
+                assert_eq!(eval_dom_watch_predicate(&gate, &board, Some(&initial)).is_some(), tick == delay);
+            }
+            board.window.hwnd += 1;
+            assert!(eval_dom_watch_predicate(&gate, &board, Some(&initial)).is_none());
+            board.window.hwnd = initial.window.hwnd;
+            board.nodes.push(mk_node("e4", "text", "Relay online", None));
+            assert!(eval_dom_watch_predicate(&gate, &board, Some(&initial)).is_none());
+        }
+
         let mut round = UiSnapshot::default();
         let alternatives = serde_json::json!({"wait_for_button":["DESCEND ▼","SURFACE ▲"]});
         let spec = parse_dom_watch_spec(&alternatives, None).unwrap();
@@ -5647,6 +5671,43 @@ fn foveated_crop_clamps_to_negative_multi_monitor_and_edge_bounds() {
     assert_eq!(mid, (2656, -764, 3104, -316));
 }
 
+// A scrollable document is interactive in UIA, but its center is unrelated
+// to the point located by vision. Preserve that point on custom surfaces.
+fn visual_control_at(nodes: &[UiNode], pt: (i32, i32)) -> Result<Option<&UiNode>> {
+    let mut hit = None;
+    for node in nodes.iter().filter(|n| n.rect.contains_point(pt.0, pt.1)) {
+        anyhow::ensure!(!node.is_protected, "Protected visual target");
+        if !node.is_interactive() || matches!(node.role.as_str(), "doc" | "pane" | "window" | "group") {
+            continue;
+        }
+        if hit.is_none_or(|prev: &UiNode| node.rect.area() < prev.rect.area()) {
+            hit = Some(node);
+        }
+    }
+    anyhow::ensure!(hit.is_none_or(|n| n.is_enabled), "Disabled visual target");
+    Ok(hit)
+}
+
+#[test]
+fn visual_points_do_not_snap_to_page_centers() {
+    let mut nodes = vec![UiNode {
+        role: "doc".into(), actions: vec![buadive_uia::UiAction::Scroll], is_enabled: true,
+        rect: buadive_uia::Rect { left: 0, top: 0, right: 800, bottom: 600 },
+        ..Default::default()
+    }];
+    assert!(visual_control_at(&nodes, (30, 40)).unwrap().is_none());
+    nodes.push(UiNode {
+        role: "btn".into(), is_enabled: true,
+        rect: buadive_uia::Rect { left: 20, top: 30, right: 60, bottom: 50 },
+        ..Default::default()
+    });
+    assert_eq!(visual_control_at(&nodes, (30, 40)).unwrap().unwrap().role, "btn");
+    nodes[1].is_enabled = false;
+    assert!(visual_control_at(&nodes, (30, 40)).is_err());
+    nodes[1].is_protected = true;
+    assert!(visual_control_at(&nodes, (30, 40)).is_err());
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 fn independent_target(nodes: &[UiNode], x: i32, y: i32) -> Result<Option<&UiNode>> {
     use buadive_uia::UiAction;
@@ -5756,6 +5817,52 @@ fn append_type_text_preserves_focused_caret_and_moves_to_end_when_refocusing() {
     assert!(!should_move_caret_to_end(false, false, None));
 }
 
+/// Returns `true` when raw coordinate `(cx, cy)` falls far outside `win` (or drops a negative
+/// multi-monitor coordinate sign), catching stray desktop clicks.
+fn is_off_window_click(win: buadive_uia::Rect, cx: i32, cy: i32) -> bool {
+    if win.is_empty() {
+        return false;
+    }
+    let margin = 120;
+    let dropped_y_sign = win.bottom < 0 && cy > 0;
+    let dropped_x_sign = win.right < 0 && cx > 0;
+    let way_outside = cx < win.left - margin
+        || cx > win.right + margin
+        || cy < win.top - margin
+        || cy > win.bottom + margin;
+    dropped_y_sign || dropped_x_sign || way_outside
+}
+
+/// Blocks off-window raw coordinate clicks unless the point hits a verified system HUD overlay
+/// (e.g. macOS `screencaptureui`, `ControlCenter`, `SystemUIServer`, `NotificationCenter`,
+/// `Spotlight`).
+fn should_block_off_window_click(
+    win: buadive_uia::Rect,
+    cx: i32,
+    cy: i32,
+    hits_system_hud: bool,
+) -> bool {
+    is_off_window_click(win, cx, cy) && !hits_system_hud
+}
+
+#[test]
+fn off_window_click_guard_allows_verified_system_hud_and_blocks_other_off_window_points() {
+    let win = buadive_uia::Rect { left: 186, top: 77, right: 1326, bottom: 797 };
+    // Inside window: never blocked.
+    assert!(!should_block_off_window_click(win, 910, 532, false));
+    // Far outside window (e.g. Cmd+Shift+5 bar at bottom or Control Center at top-right):
+    // blocked unless hitting a verified system HUD.
+    assert!(should_block_off_window_click(win, 755, 935, false));
+    assert!(!should_block_off_window_click(win, 755, 935, true));
+    assert!(should_block_off_window_click(win, 1490, 16, false));
+    assert!(!should_block_off_window_click(win, 1490, 16, true));
+
+    // Upper-monitor sign drop (active window y < 0, clicked y > 0): still blocked when non-HUD.
+    let upper = buadive_uia::Rect { left: 0, top: -1080, right: 1920, bottom: -40 };
+    assert!(should_block_off_window_click(upper, 500, 400, false));
+    assert!(!should_block_off_window_click(upper, 500, 400, true));
+}
+
 #[test]
 fn window_matches_truncated_ellipsis_nested_parens_and_snippet_crop_object() {
     let t3 = WindowInfo {
@@ -5794,4 +5901,101 @@ fn window_matches_truncated_ellipsis_nested_parens_and_snippet_crop_object() {
             height: 800
         })
     ));
+}
+
+fn format_list_apps_result(
+    list: &[buadive_cursor::InstalledApp],
+    total: usize,
+) -> (String, String) {
+    let shown = list.len();
+    let summary = if total > shown {
+        format!("Listed {} of {} installed apps", shown, total)
+    } else {
+        format!("Listed {} installed apps", shown)
+    };
+    let output = if list.is_empty() {
+        "No matching installed apps found.".into()
+    } else {
+        let mut out = list
+            .iter()
+            .map(|a| format!("- {} ({})", a.name, a.source))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if total > shown {
+            out.push_str(&format!(
+                "\n(Showing {} of {} matching apps; pass {{\"query\": \"...\"}} to filter.)",
+                shown, total
+            ));
+        }
+        out
+    };
+    (summary, output)
+}
+
+#[test]
+fn list_apps_formatting_notes_truncation_only_when_total_exceeds_shown() {
+    let app = |name: &str| buadive_cursor::InstalledApp {
+        name: name.to_string(),
+        launch_target: format!("/Applications/{name}.app"),
+        source: "app".to_string(),
+    };
+
+    // Empty result
+    let (summary, output) = format_list_apps_result(&[], 0);
+    assert_eq!(summary, "Listed 0 installed apps");
+    assert_eq!(output, "No matching installed apps found.");
+
+    // Non-truncated result keeps exact existing output
+    let two = vec![app("Alpha"), app("Beta")];
+    let (summary, output) = format_list_apps_result(&two, 2);
+    assert_eq!(summary, "Listed 2 installed apps");
+    assert_eq!(output, "- Alpha (app)\n- Beta (app)");
+
+    // Exact boundary (24 of 24) is not truncated
+    let twenty_four: Vec<_> = (1..=24).map(|i| app(&format!("App {i:02}"))).collect();
+    let (summary, output) = format_list_apps_result(&twenty_four, 24);
+    assert_eq!(summary, "Listed 24 installed apps");
+    assert!(!output.contains("Showing"));
+
+    // Truncated result appends concise filter hint and reports totals
+    let (summary, output) = format_list_apps_result(&twenty_four, 94);
+    assert_eq!(summary, "Listed 24 of 94 installed apps");
+    assert!(output.starts_with("- App 01 (app)\n"));
+    assert!(output.ends_with(
+        "\n- App 24 (app)\n(Showing 24 of 94 matching apps; pass {\"query\": \"...\"} to filter.)"
+    ));
+}
+
+#[tokio::test]
+async fn list_apps_tool_reports_truncation_and_filters_with_query() {
+    let apps: Vec<_> = (1..=30)
+        .map(|i| buadive_cursor::InstalledApp {
+            name: format!("App {i:02}"),
+            launch_target: format!("/Applications/App{i:02}.app"),
+            source: "app".to_string(),
+        })
+        .chain([buadive_cursor::InstalledApp {
+            name: "Zed".to_string(),
+            launch_target: "/Applications/Zed.app".to_string(),
+            source: "app".to_string(),
+        }])
+        .collect();
+    let uia = UiaEngine::start().unwrap();
+    let executor = ToolExecutor::new(uia, None, AppCatalog::from_apps(apps));
+    let cfg = AppConfig::default();
+
+    let all = executor
+        .execute("list_apps", &serde_json::json!({}), None, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(all.summary, "Listed 24 of 31 installed apps");
+    assert!(all.output.contains("(Showing 24 of 31 matching apps; pass {\"query\": \"...\"} to filter.)"));
+    assert!(!all.output.contains("- Zed (app)"));
+
+    let filtered = executor
+        .execute("list_apps", &serde_json::json!({"query": "zed"}), None, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(filtered.summary, "Listed 1 installed apps");
+    assert_eq!(filtered.output, "- Zed (app)");
 }

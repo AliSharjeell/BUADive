@@ -6,6 +6,8 @@
 use super::super::*;
 use super::ByokUi;
 
+pub(super) const AIAPI_NETWORK_URL: &str = "https://api.aiapi.network/v1";
+
 /// 1-click base URLs for the OpenAI-compatible BYOK provider. An empty URL means api.openai.com.
 pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("OpenAI", ""),
@@ -18,6 +20,7 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("OpenCode Go", "https://opencode.ai/inference/go/openai/v1"),
     ("AI/ML API", "https://api.aimlapi.com/v1"),
     ("MartLLM", "https://api.martllm.com/v1"),
+    ("AI API (aiapi.network)", AIAPI_NETWORK_URL),
     ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
     ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
 ];

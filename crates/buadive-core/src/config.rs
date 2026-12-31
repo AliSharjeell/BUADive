@@ -1,6 +1,8 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+mod credentials;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -127,7 +129,7 @@ impl ProviderKind {
     }
 
     pub fn supports_cli_isolation(&self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Antigravity | Self::Codex | Self::Claude)
     }
 }
 
@@ -236,6 +238,46 @@ pub enum VoiceFeedbackMode {
     Silent,
     Brief,
     Conversational,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum UiLanguage {
+    #[default]
+    #[serde(rename = "en")]
+    English,
+    #[serde(rename = "zh-CN")]
+    ChineseSimplified,
+    #[serde(rename = "bn")]
+    Bengali,
+}
+
+impl UiLanguage {
+    pub const ALL: [Self; 3] = [Self::English, Self::ChineseSimplified, Self::Bengali];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::ChineseSimplified => "zh-CN",
+            Self::Bengali => "bn",
+        }
+    }
+
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::ChineseSimplified => "简体中文",
+            Self::Bengali => "বাংলা",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "en" | "en-us" | "en-gb" | "english" => Some(Self::English),
+            "zh" | "zh-cn" | "zh-hans" | "zh-sg" | "chinese" => Some(Self::ChineseSimplified),
+            "bn" | "bn-bd" | "bn-in" | "bangla" | "bengali" => Some(Self::Bengali),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -494,7 +536,7 @@ impl SpeechModel {
             Self::Cohere2Nano | Self::Cohere2Q6 | Self::Cohere2Q8 => "14 languages",
             Self::Moonshine => "English",
             Self::GigaAm => "Russian + English",
-            Self::Qwen3Asr => "Indonesian + English",
+            Self::Qwen3Asr => "Chinese, Indonesian + English",
             Self::WhisperUrdu => "Urdu",
             Self::WhisperBengali | Self::IndicFlexBengali => "Bengali",
             Self::WhisperTurkish => "Turkish",
@@ -509,7 +551,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano (14 languages)",
             Self::Moonshine => "Moonshine Medium (English)",
             Self::GigaAm => "GigaAM v4 (Russian + English)",
-            Self::Qwen3Asr => "Qwen3-ASR (Indonesian + English)",
+            Self::Qwen3Asr => "Qwen3-ASR (Chinese, Indonesian + English)",
             Self::WhisperUrdu => "Whisper Small (Urdu)",
             Self::IndicFlexBengali => "Indic-Transcribe-Flex Q8 (Bengali)",
             Self::WhisperBengali => "Whisper Medium (Bengali)",
@@ -525,7 +567,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere 2 (14 lang)",
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
-            Self::Qwen3Asr => "Qwen3 (ID+EN)",
+            Self::Qwen3Asr => "Qwen3 (ZH+ID+EN)",
             Self::WhisperUrdu => "Urdu (PK)",
             Self::IndicFlexBengali => "Bengali (Indic Q8)",
             Self::WhisperBengali => "Bengali (BD)",
@@ -657,17 +699,17 @@ fn find_handy_q8_nemotron() -> Option<String> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ByokConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub openai_api_key: String,
     #[serde(default)]
     pub openai_base_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub anthropic_api_key: String,
     #[serde(default)]
     pub anthropic_base_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub gemini_api_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub freebuff_api_key: String,
     #[serde(default)]
     pub gemini_base_url: String,
@@ -744,7 +786,7 @@ pub struct AppConfig {
     /// Request priority processing for Codex tasks. Otherwise inherit the CLI setting.
     #[serde(default)]
     pub codex_fast: bool,
-    /// Disable skills and MCP only for Codex CLI and Claude Code sessions launched by BUA Dive.
+    /// Skip personal extensions in supported CLI sessions launched by BUA Dive.
     #[serde(default)]
     pub cli_isolation: bool,
     /// Master one-click Ultra-Fast preset enabling zero-think Off effort, 0 ms glide, CLI isolation,
@@ -790,6 +832,9 @@ pub struct AppConfig {
     pub notch_mode: NotchMode,
     #[serde(default)]
     pub overlay_scale: OverlayScale,
+    /// Interface display language (`"en"` default, `"zh-CN"` for Simplified Chinese).
+    #[serde(default)]
+    pub ui_language: UiLanguage,
     /// Show a rounded panel with a gap below the top of the usable display.
     #[serde(default)]
     pub floating_notch: bool,
@@ -851,6 +896,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub jev_navigation: bool,
     pub byok: ByokConfig,
+    /// Never overwrite stored keys when the OS denied access during startup.
+    #[serde(skip)]
+    pub credentials_unavailable: bool,
 }
 
 impl Default for AppConfig {
@@ -881,6 +929,7 @@ impl Default for AppConfig {
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
             overlay_scale: OverlayScale::default(),
+            ui_language: UiLanguage::English,
             floating_notch: false,
             bottom_notch: false,
             notch_anchor: None,
@@ -905,6 +954,7 @@ impl Default for AppConfig {
             #[cfg(target_os = "linux")]
             jev_navigation: false,
             byok: ByokConfig::default(),
+            credentials_unavailable: false,
         }
     }
 }
@@ -1026,7 +1076,7 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut cfg) = credentials::decode(&raw, &credentials::SystemStore) {
                 cfg.normalize_model_variant();
                 // Retire the original 24-round default for existing installations.
                 if cfg.max_steps == 24 { cfg.max_steps = 0; }
@@ -1136,27 +1186,7 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
-        }
-        let body = serde_json::to_string_pretty(self)?;
-        #[cfg(target_os = "linux")]
-        {
-            use std::{io::Write, os::unix::fs::OpenOptionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?;
-            file.write_all(body.as_bytes())?;
-        }
-        #[cfg(not(target_os = "linux"))]
-        std::fs::write(&path, body)
-            .with_context(|| format!("failed to write config {}", path.display()))?;
-        Ok(())
+        credentials::save(self, &Self::config_path(), &credentials::SystemStore)
     }
 
     pub fn model_display_name(&self) -> String {
@@ -1307,7 +1337,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_isolation_survives_reload_and_only_applies_to_codex_and_claude() {
+    fn cli_isolation_survives_reload_and_only_applies_to_supported_providers() {
         let cfg = AppConfig { cli_isolation: true, ..AppConfig::default() };
         let saved = serde_json::to_value(cfg).unwrap();
         assert_eq!(saved["cli_isolation"], true);
@@ -1316,7 +1346,7 @@ mod tests {
             cfg.provider = provider.clone();
             assert_eq!(
                 cfg.cli_isolation_enabled(),
-                matches!(provider, ProviderKind::Codex | ProviderKind::Claude)
+                matches!(provider, ProviderKind::Antigravity | ProviderKind::Codex | ProviderKind::Claude)
             );
         }
     }
@@ -1446,10 +1476,65 @@ mod tests {
     }
 
     #[test]
+    fn qwen3_asr_labels_include_chinese_indonesian_and_english() {
+        assert_eq!(SpeechModel::Qwen3Asr.label(), "Qwen3-ASR");
+        assert_eq!(
+            SpeechModel::Qwen3Asr.language_summary(),
+            "Chinese, Indonesian + English"
+        );
+        assert_eq!(
+            SpeechModel::Qwen3Asr.display_name(),
+            "Qwen3-ASR (Chinese, Indonesian + English)"
+        );
+        assert_eq!(SpeechModel::Qwen3Asr.languages(), "Qwen3 (ZH+ID+EN)");
+    }
+
+    #[test]
     fn provider_roundtrip() {
         for p in ProviderKind::all() {
             assert_eq!(ProviderKind::from_id(p.id()), Some(p.clone()));
         }
+    }
+
+    #[test]
+    fn ui_language_defaults_to_english_and_roundtrips_zh_cn() {
+        assert_eq!(UiLanguage::default(), UiLanguage::English);
+        assert_eq!(AppConfig::default().ui_language, UiLanguage::English);
+        assert_eq!(serde_json::to_string(&UiLanguage::English).unwrap(), "\"en\"");
+        assert_eq!(
+            serde_json::to_string(&UiLanguage::ChineseSimplified).unwrap(),
+            "\"zh-CN\""
+        );
+        assert_eq!(UiLanguage::from_code("en"), Some(UiLanguage::English));
+        assert_eq!(
+            UiLanguage::from_code("zh-CN"),
+            Some(UiLanguage::ChineseSimplified)
+        );
+        assert_eq!(
+            UiLanguage::from_code("zh_Hans"),
+            Some(UiLanguage::ChineseSimplified)
+        );
+        assert_eq!(serde_json::to_string(&UiLanguage::Bengali).unwrap(), "\"bn\"");
+        assert_eq!(UiLanguage::from_code("bn-BD"), Some(UiLanguage::Bengali));
+        assert_eq!(UiLanguage::from_code("Bangla"), Some(UiLanguage::Bengali));
+        assert_eq!(UiLanguage::from_code("xx"), None);
+        assert_eq!(
+            UiLanguage::ALL.map(UiLanguage::code),
+            ["en", "zh-CN", "bn"]
+        );
+        assert!(UiLanguage::ALL.iter().all(|l| !l.native_name().is_empty()));
+
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(old["ui_language"], "en");
+        old.as_object_mut().unwrap().remove("ui_language");
+        let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(cfg.ui_language, UiLanguage::English);
+
+        cfg.ui_language = UiLanguage::ChineseSimplified;
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(saved.contains("\"ui_language\":\"zh-CN\"") || saved.contains("\"ui_language\": \"zh-CN\""));
+        let reloaded: AppConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded.ui_language, UiLanguage::ChineseSimplified);
     }
 
     #[test]

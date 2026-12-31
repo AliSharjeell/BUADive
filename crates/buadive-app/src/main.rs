@@ -1,5 +1,7 @@
 mod app_control;
 mod dependencies;
+mod i18n;
+mod locales;
 mod updates;
 mod package;
 mod art;
@@ -204,6 +206,9 @@ enum Commands {
         out: String,
         #[arg(long, default_value = "timeline")]
         tab: String,
+        /// Render the UI in this language (`en`, `zh-CN`, `bn`)
+        #[arg(long)]
+        lang: Option<String>,
     },
 }
 
@@ -373,15 +378,20 @@ fn main() -> Result<()> {
             println!("Signed {} (sha256: {}) -> {}", file, sha, sig_path.display());
             Ok(())
         }
-        Commands::Snap { out, tab } => {
+        Commands::Snap { out, tab, lang } => {
             if tab == "notch" { return notch::preview(&out); }
             if tab == "annotations" { return buadive_cursor::annotate::preview(&out); }
+            let lang = match lang {
+                Some(code) => Some(buadive_core::UiLanguage::from_code(&code)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown UI language `{code}`"))?),
+                None => None,
+            };
             let t = match tab.to_ascii_lowercase().as_str() {
                 "models" => companion::ActiveTab::Models,
                 "tests" => companion::ActiveTab::Tests,
                 _ => companion::ActiveTab::Timeline,
             };
-            companion::render_headless_snap(&out, t, &tab)?;
+            companion::render_headless_snap(&out, t, &tab, lang)?;
             println!("Rendered Rune UI snapshot to {}", out);
             Ok(())
         }
@@ -438,7 +448,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         }
         buadive_cursor::lens::user_pointer()
     });
-    let traces = TraceStore::new();
+    let traces = TraceStore::new_persistent();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
@@ -474,10 +484,14 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
         .with_confirm_handler(move |action, target, detail| {
             // Respect live config toggle even if flipped mid-run via "Bypass all"
-            if !confirm_cfg.read().confirm_dialog_enabled {
+            let (confirm_enabled, ui_lang) = {
+                let c = confirm_cfg.read();
+                (c.confirm_dialog_enabled, c.ui_language)
+            };
+            if !confirm_enabled {
                 return true;
             }
-            match confirm::request_human_confirmation_live(
+            match confirm::request_human_confirmation_live_with_lang(
                 &confirm::ConfirmRequest {
                     action: action.to_string(),
                     target: target.to_string(),
@@ -485,6 +499,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 },
                 Some(confirm_voice.clone()),
                 Some(confirm_hub.clone()),
+                ui_lang,
             ) {
                 confirm::ConfirmOutcome::Approved => true,
                 confirm::ConfirmOutcome::BypassAll => {
@@ -834,7 +849,7 @@ async fn run_cli_task(
     if let Some(m) = model {
         cfg.model = m;
     }
-    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+    if let Some(e) = effort.as_deref().and_then(ReasoningEffort::from_str_loose) {
         cfg.reasoning_effort = e;
     }
     if no_cursor {
@@ -863,7 +878,8 @@ async fn run_cli_task(
         executor = executor.with_uia_signal(w.change_signal());
         w.set_task_active(true);
     }
-    let harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+    let mut harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+    harness.fixed_effort = effort.as_deref().and_then(ReasoningEffort::from_str_loose).is_some();
 
     let mut events = hub.subscribe();
     let initial_event = if let Some(extra_steer) = steer_after {

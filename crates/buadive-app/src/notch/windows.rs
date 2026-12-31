@@ -279,8 +279,13 @@ fn add_tray_icon(hwnd: HWND) {
             .unwrap_or_default(),
             ..Default::default()
         };
-        let tip = "BUA Dive · Click to toggle the mic · Right-click to open or quit";
-        for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+        let lang = state_slot()
+            .lock()
+            .as_ref()
+            .map_or(UiLanguage::English, |st| st.shared.config.read().ui_language);
+        let tip = tr(lang, "BUA Dive · Click to toggle the mic · Right-click to open or quit");
+        let max_chars = nid.szTip.len().saturating_sub(1);
+        for (dst, src) in nid.szTip.iter_mut().take(max_chars).zip(tip.encode_utf16()) {
             *dst = src;
         }
         TRAY_READY.store(Shell_NotifyIconW(NIM_ADD, &nid).as_bool(), Ordering::Release);
@@ -304,14 +309,23 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayPick> {
         let Ok(menu) = CreatePopupMenu() else {
             return Some(TrayPick::Command(TrayCommand::Open));
         };
-        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), w!("Open BUA Dive"));
+        let lang = state_slot()
+            .lock()
+            .as_ref()
+            .map_or(UiLanguage::English, |st| st.shared.config.read().ui_language);
+        let wide = |label| tr(lang, label).encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
+        let open_w = wide("Open BUA Dive");
+        let quit_w = wide("Quit BUA Dive");
+        let lock_w = wide("Lock notch position");
+        let reset_w = wide("Reset notch position");
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), PCWSTR(open_w.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let lock = if locked { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(menu, lock, TRAY_LOCK_ID, w!("Lock notch position"));
+        let _ = AppendMenuW(menu, lock, TRAY_LOCK_ID, PCWSTR(lock_w.as_ptr()));
         let reset = if moved { MF_STRING } else { MF_STRING | MF_GRAYED };
-        let _ = AppendMenuW(menu, reset, TRAY_RESET_ID, w!("Reset notch position"));
+        let _ = AppendMenuW(menu, reset, TRAY_RESET_ID, PCWSTR(reset_w.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), w!("Quit BUA Dive"));
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), PCWSTR(quit_w.as_ptr()));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         // Windows only dismisses a tray menu on an outside click if its owner is in the foreground.
