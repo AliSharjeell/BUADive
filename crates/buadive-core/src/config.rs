@@ -796,6 +796,13 @@ pub struct AppConfig {
     /// Keep the rounded panel above the bottom of the usable display.
     #[serde(default)]
     pub bottom_notch: bool,
+    /// Centre of the idle notch after the user dragged it, in physical desktop pixels.
+    /// None keeps the notch on the edge chosen by `bottom_notch` and `floating_notch`.
+    #[serde(default)]
+    pub notch_anchor: Option<(i32, i32)>,
+    /// Stop the notch from being dragged.
+    #[serde(default)]
+    pub notch_locked: bool,
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
@@ -876,6 +883,8 @@ impl Default for AppConfig {
             overlay_scale: OverlayScale::default(),
             floating_notch: false,
             bottom_notch: false,
+            notch_anchor: None,
+            notch_locked: false,
             hide_notch: false,
             speech_only_notch: false,
             live_word_steer: false,
@@ -1388,6 +1397,8 @@ mod tests {
         assert!(fields.remove("overlay_scale").is_some());
         assert!(fields.remove("bottom_notch").is_some());
         assert!(fields.remove("floating_notch").is_some());
+        assert!(fields.remove("notch_anchor").is_some());
+        assert!(fields.remove("notch_locked").is_some());
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("answers_on_screen").is_some());
         assert!(fields.remove("close_to_tray").is_some());
@@ -1395,6 +1406,8 @@ mod tests {
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.floating_notch);
         assert!(!cfg.bottom_notch);
+        assert_eq!(cfg.notch_anchor, None);
+        assert!(!cfg.notch_locked);
         assert!(!cfg.hide_notch);
         assert!(!cfg.answers_on_screen);
         assert!(cfg.close_to_tray);
@@ -1406,6 +1419,8 @@ mod tests {
         cfg.overlay_scale.text_percent = 120;
         cfg.bottom_notch = true;
         cfg.floating_notch = true;
+        cfg.notch_anchor = Some((-1200, 840));
+        cfg.notch_locked = true;
         cfg.hide_notch = true;
         cfg.close_to_tray = false;
         let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
@@ -1413,6 +1428,8 @@ mod tests {
         assert_eq!(cfg.overlay_scale.text(), 1.2);
         assert!(cfg.floating_notch);
         assert!(cfg.bottom_notch);
+        assert_eq!(cfg.notch_anchor, Some((-1200, 840)));
+        assert!(cfg.notch_locked);
         assert!(cfg.hide_notch);
         assert!(!cfg.close_to_tray, "the two settings are independent");
     }

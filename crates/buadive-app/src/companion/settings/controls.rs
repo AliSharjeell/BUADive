@@ -85,9 +85,10 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 s.cfg_snapshot.bottom_notch,
                 "sw-bottom-notch",
                 |s: &mut CompanionState| {
-                    s.cfg_snapshot.bottom_notch = !s.cfg_snapshot.bottom_notch;
-                    s.commit_config(true);
-                    crate::notch::wake();
+                    s.change_notch_placement(|cfg| {
+                        cfg.bottom_notch = !cfg.bottom_notch;
+                        cfg.notch_anchor = None;
+                    });
                 },
                 k,
             ))
@@ -97,12 +98,38 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 s.cfg_snapshot.floating_notch,
                 "sw-floating-notch",
                 |s: &mut CompanionState| {
-                    s.cfg_snapshot.floating_notch = !s.cfg_snapshot.floating_notch;
-                    s.commit_config(true);
-                    crate::notch::wake();
+                    s.change_notch_placement(|cfg| {
+                        cfg.floating_notch = !cfg.floating_notch;
+                        cfg.notch_anchor = None;
+                    });
                 },
                 k,
             )))
+            .children(cfg!(windows).then(|| toggle_row(
+                "Lock notch position",
+                "Turn off to drag the notch anywhere on screen. It stays where you leave it.",
+                s.cfg_snapshot.notch_locked,
+                "sw-lock-notch",
+                |s: &mut CompanionState| {
+                    s.change_notch_placement(|cfg| cfg.notch_locked = !cfg.notch_locked);
+                },
+                k,
+            )))
+            .children((cfg!(windows) && s.cfg_snapshot.notch_anchor.is_some()).then(|| line()
+                .child(label_column().gap(2.0)
+                    .child(text("Moved notch").font(inter_style(13.0, 500.0).lh(16.0)).color(text_primary()))
+                    .child(text("Put the notch back on the screen edge chosen above.")
+                        .font(inter_style(11.5, 400.0).lh(15.0))
+                        .color(text_dim())
+                        .wrap()))
+                .child(Button::new("Reset position")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut CompanionState| {
+                        s.change_notch_placement(|cfg| cfg.notch_anchor = None);
+                    })
+                    .build(k)
+                    .key("btn-reset-notch"))))
             .child(toggle_row(
                 "Hide notch",
                 &format!("Keep the notch off screen. Shortcuts, the {TRAY} icon and Esc to stop still work."),

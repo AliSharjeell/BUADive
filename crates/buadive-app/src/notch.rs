@@ -254,6 +254,8 @@ struct NotchWindowState {
     hovered_stop: bool,
     hovered_hide: bool,
     tracking_mouse: bool,
+    #[cfg(windows)]
+    drag: Option<NotchDrag>,
     output_page: usize,
     page_timestamp: Option<Instant>,
     page_scale: (f32, f32),
@@ -281,6 +283,93 @@ struct NotchWindowState {
     /// How much of an unfinished answer has been sent to the screen.
     #[cfg(unix)]
     drafted: usize,
+}
+
+/// A press on the notch body. It moves the notch once the pointer travels past a small threshold.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+struct NotchDrag {
+    /// Physical desktop point at button down and the point grabbed inside the panel.
+    pointer: (i32, i32),
+    grab: (f32, f32),
+    /// Idle centre that reproduces the dragged window. Valid once `moving` is set.
+    anchor: (i32, i32),
+    moving: bool,
+}
+
+#[cfg(windows)]
+impl NotchDrag {
+    fn past_threshold(self, pointer: (i32, i32), dpi: f32) -> bool {
+        let dx = pointer.0.abs_diff(self.pointer.0);
+        let dy = pointer.1.abs_diff(self.pointer.1);
+        self.moving || dx.max(dy) >= (6. * dpi).round() as u32
+    }
+
+    fn place(self, pointer: (i32, i32), work: (i32, i32, i32, i32), size: (i32, i32), idle_h: i32) -> (i32, i32) {
+        let (w, h) = size;
+        let x = (pointer.0 - (self.grab.0 * w as f32).round() as i32)
+            .clamp(work.0, (work.2 - w).max(work.0));
+        let y = (pointer.1 - (self.grab.1 * h as f32).round() as i32)
+            .clamp(work.1, (work.3 - h).max(work.1));
+        rect_anchor(work, (x, y, x + w, y + h), idle_h)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn notch_drag_tolerates_click_jitter_and_tracks_the_grab_across_dpi_changes() {
+    let drag = NotchDrag { pointer: (300, 15), grab: (0.25, 0.5), moving: false, anchor: (0, 0) };
+    assert!(!drag.past_threshold((311, 17), 2.));
+    assert!(drag.past_threshold((312, 17), 2.));
+    let work = (-1920, 0, 0, 1080);
+    let anchor = drag.place((-320, 700), work, (120, 60), 60);
+    assert_eq!(anchored_origin(work, anchor, (120, 60), 60), (-350, 670));
+    let edge = drag.place((-1, 0), work, (120, 60), 60);
+    assert_eq!(anchored_origin(work, edge, (120, 60), 60), (-120, 0));
+}
+
+/// Where the user left the idle notch, or None for the edge chosen in settings.
+fn notch_anchor(st: &NotchWindowState) -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        if let Some(drag) = st.drag.filter(|d| d.moving) {
+            return Some(drag.anchor);
+        }
+        st.shared.config.read().notch_anchor
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = st;
+        None
+    }
+}
+
+/// Whether a press here may move the notch instead of operating one of its buttons.
+#[cfg(windows)]
+fn draggable(st: &NotchWindowState, x: i32, y: i32) -> bool {
+    !st.shared.config.read().notch_locked
+        && inside_notch(st, x, y)
+        && (!st.expanded
+            || matches!(
+                hit_test_expanded(st, x, y),
+                NotchHit::ToggleMode | NotchHit::TypeBox | NotchHit::None
+            ))
+}
+
+/// Changes a notch placement preference from the notch itself and saves it.
+#[cfg(windows)]
+fn update_notch_config(hwnd: Window, change: impl FnOnce(&mut AppConfig)) {
+    if let Some(st) = state_slot().lock().as_mut() {
+        {
+            let mut cfg = st.shared.config.write();
+            change(&mut cfg);
+            if let Err(e) = cfg.save() {
+                tracing::warn!("Could not save the notch position: {e:#}");
+            }
+        }
+        start_animation(hwnd, st);
+    }
+    render_and_present(hwnd);
 }
 
 static NOTCH_STATE: OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> = OnceLock::new();
@@ -322,6 +411,8 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         hovered_stop: false,
         hovered_hide: false,
         tracking_mouse: false,
+        #[cfg(windows)]
+        drag: None,
         output_page: 0,
         page_timestamp: None,
         page_scale: (0., 0.),
@@ -662,7 +753,9 @@ enum ButtonPhase { Down, Up, Cancel }
 fn press_action(origin: &mut Option<NotchHit>, phase: ButtonPhase, hit: NotchHit) -> NotchHit {
     match phase {
         ButtonPhase::Down => {
-            *origin = matches!(hit, NotchHit::Idle | NotchHit::ToggleMode).then_some(hit);
+            // The type box waits for release too, so the notch can be dragged by its header.
+            *origin = matches!(hit, NotchHit::Idle | NotchHit::ToggleMode | NotchHit::TypeBox)
+                .then_some(hit);
             if origin.is_some() { NotchHit::None } else { hit }
         }
         ButtonPhase::Up => origin.take().filter(|old| *old == hit).unwrap_or(NotchHit::None),
@@ -859,9 +952,9 @@ pub(super) fn handle_notch_kill_focus(hwnd: Window) {
 #[test]
 fn release_requires_a_matching_press_and_controls_fire_once() {
     use ButtonPhase::*;
-    use NotchHit::{Idle, ToggleMode, Stop, HideOutput};
+    use NotchHit::{Idle, ToggleMode, TypeBox, Stop, HideOutput};
     let mut origin = None;
-    for target in [Idle, ToggleMode] {
+    for target in [Idle, ToggleMode, TypeBox] {
         assert_eq!(press_action(&mut origin, Down, target), NotchHit::None);
         assert_eq!(origin, Some(target));
         assert_eq!(press_action(&mut origin, Up, target), target);
@@ -1052,9 +1145,10 @@ fn tick_notch_animation(hwnd: Window) {
         let reduced = platform::REDUCE_MOTION.load(Ordering::Relaxed);
         #[cfg(not(target_os = "macos"))]
         let reduced = false;
+        let anchored = notch_anchor(st).is_some();
         let lift_target = {
             let cfg = st.shared.config.read();
-            if cfg.floating_notch || cfg.bottom_notch { 1. } else { 0. }
+            if cfg.floating_notch || cfg.bottom_notch || anchored { 1. } else { 0. }
         };
         let lift_settled = st.motion.lift.advance(lift_target, dt, reduced);
         let settled = st.motion.advance(st.expanded, compact, target_extra, dt, reduced);
@@ -1118,9 +1212,11 @@ fn render_and_present(hwnd: Window) {
     // Presenting would show the window again. The animation tick still runs while hidden,
     // because it is also what watches for Esc during a task.
     let hidden = notch_hidden(st);
+    let anchor = notch_anchor(st);
     let (floating, bottom) = {
         let cfg = st.shared.config.read();
-        (cfg.floating_notch || cfg.bottom_notch, cfg.bottom_notch)
+        // A dragged notch is no longer attached to an edge, so it is rounded on every side.
+        (cfg.floating_notch || cfg.bottom_notch || anchor.is_some(), cfg.bottom_notch)
     };
     if hidden {
         st.press_origin = None;
@@ -1211,6 +1307,12 @@ fn render_and_present(hwnd: Window) {
         st.font_reg,
         st.font_bold,
     ) {
+        #[cfg(windows)]
+        if let Some(anchor) = anchor {
+            let idle_h = (IDLE_H as f32 * st.scale).round() as i32;
+            platform::present_anchored(hwnd, &frame, anchor, idle_h);
+            return;
+        }
         present(hwnd, &frame, st.backing_scale, st.motion.lift.value, bottom);
     }
 }
@@ -2829,6 +2931,53 @@ pub fn preview(path: &str) -> Result<()> {
 fn panel_origin(bounds: (i32, i32, i32, i32), width: i32, inset: i32) -> (i32, i32) {
     let (left, top, right, _) = bounds;
     (left + (right - left - width) / 2, top + inset)
+}
+
+/// Idle centre that reproduces `rect`. The notch grows away from the nearer horizontal edge
+/// of `work`, so one left near the bottom of the screen expands upward.
+#[cfg(any(windows, test))]
+fn rect_anchor(work: (i32, i32, i32, i32), rect: (i32, i32, i32, i32), idle_h: i32) -> (i32, i32) {
+    let (left, top, right, bottom) = rect;
+    let half = idle_h.div_euclid(2);
+    let upward = (top + bottom).div_euclid(2) > (work.1 + work.3).div_euclid(2);
+    ((left + right).div_euclid(2), if upward { bottom - half } else { top + half })
+}
+
+/// Top-left corner of a notch of `size` whose idle centre is `anchor`, kept inside `work`.
+#[cfg(any(windows, test))]
+fn anchored_origin(
+    work: (i32, i32, i32, i32),
+    anchor: (i32, i32),
+    size: (i32, i32),
+    idle_h: i32,
+) -> (i32, i32) {
+    let (left, top, right, bottom) = work;
+    let (w, h) = size;
+    let half = idle_h.div_euclid(2);
+    let upward = anchor.1 > (top + bottom).div_euclid(2);
+    let x = anchor.0 - w.div_euclid(2);
+    let y = if upward { anchor.1 + half - h } else { anchor.1 - half };
+    (x.clamp(left, (right - w).max(left)), y.clamp(top, (bottom - h).max(top)))
+}
+
+#[test]
+fn dragged_notch_returns_to_the_same_place_and_grows_away_from_the_nearer_edge() {
+    let work = (-1920, 0, 0, 1040);
+    // Dragged rectangles, including odd sizes and negative coordinates, place back exactly.
+    for rect in [(-1500, 40, -1440, 70), (-801, 900, -458, 937), (-300, 500, -191, 531)] {
+        let anchor = rect_anchor(work, rect, 31);
+        let size = (rect.2 - rect.0, rect.3 - rect.1);
+        assert_eq!(anchored_origin(work, anchor, size, 31), (rect.0, rect.1));
+    }
+    // Near the top the idle notch keeps its top edge while expanding downward.
+    let top = rect_anchor(work, (-1000, 100, -940, 130), 30);
+    assert_eq!(anchored_origin(work, top, (492, 300), 30), (-1216, 100));
+    // Near the bottom it keeps its bottom edge and expands upward.
+    let low = rect_anchor(work, (-1000, 900, -940, 930), 30);
+    assert_eq!(anchored_origin(work, low, (492, 300), 30), (-1216, 630));
+    // Expansion never leaves the usable area, even from a corner or an unplugged display.
+    assert_eq!(anchored_origin(work, (-10, 1030), (492, 300), 30), (-492, 740));
+    assert_eq!(anchored_origin(work, (4000, -50), (60, 30), 30), (-60, 0));
 }
 
 #[test]

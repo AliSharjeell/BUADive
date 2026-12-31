@@ -16,11 +16,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, IsWindowVisible, KillTimer,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, IsWindowVisible, KillTimer,
     LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
     TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDI_APPLICATION, GetForegroundWindow, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDI_APPLICATION, GetForegroundWindow, MA_NOACTIVATE,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
     WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KILLFOCUS, WM_LBUTTONDOWN,
@@ -56,6 +57,15 @@ fn releasing_any_required_key_finishes_a_hold() {
     assert!(chord_down(chord, |vk| vk != 0x11));
 }
 const TRAY_ICON_ID: u32 = 0xBD02;
+// Notch placement items in the tray menu. 1 and 2 belong to `TrayCommand`.
+const TRAY_LOCK_ID: usize = 3;
+const TRAY_RESET_ID: usize = 4;
+
+enum TrayPick {
+    Command(TrayCommand),
+    ToggleLock,
+    ResetPosition,
+}
 const WM_TRAY_ICON: u32 = WM_APP + 17;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
@@ -109,6 +119,14 @@ fn pointer_display() -> buadive_cursor::MonitorBinding {
     buadive_cursor::MonitorBinding::from_physical_point(x, y)
 }
 
+/// The display that holds the notch: where the user left it, otherwise under the pointer.
+fn notch_display() -> buadive_cursor::MonitorBinding {
+    let anchor = state_slot().lock().as_ref().and_then(notch_anchor);
+    anchor.map_or_else(pointer_display, |(x, y)| {
+        buadive_cursor::MonitorBinding::from_physical_point(x, y)
+    })
+}
+
 fn update_display(st: &mut NotchWindowState, display: &buadive_cursor::MonitorBinding) -> bool {
     let bounds = display.monitor_rect;
     let width = (bounds.2 - bounds.0 - 32).max(1);
@@ -136,6 +154,10 @@ fn check_pointer(hwnd: HWND) {
     if buadive_cursor::input::is_synthetic_pointer_active() {
         return;
     }
+    // A notch the user placed stays on its display.
+    if state_slot().lock().as_ref().is_some_and(|st| notch_anchor(st).is_some()) {
+        return;
+    }
     let Some((x, y)) = buadive_cursor::cursor_pos() else { return };
     if DISPLAY.get().is_some_and(|(l, t, r, b)| x >= l && x < r && y >= t && y < b) {
         return;
@@ -148,7 +170,7 @@ fn check_pointer(hwnd: HWND) {
 }
 
 pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
-    let display = pointer_display();
+    let display = notch_display();
     let (init_x, top) = panel_origin(display.monitor_rect, IDLE_W, 0);
 
     let hwnd = unsafe {
@@ -273,12 +295,21 @@ fn taskbar_created() -> u32 {
 
 /// Shows the tray menu at the pointer and waits for a choice. Do not hold the state lock here:
 /// the menu runs its own message loop, which keeps delivering timers to the notch.
-fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
+fn pick_tray_command(hwnd: HWND) -> Option<TrayPick> {
+    let (locked, moved) = state_slot().lock().as_ref().map_or((false, false), |st| {
+        let cfg = st.shared.config.read();
+        (cfg.notch_locked, cfg.notch_anchor.is_some())
+    });
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
-            return Some(TrayCommand::Open);
+            return Some(TrayPick::Command(TrayCommand::Open));
         };
         let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), w!("Open BUA Dive"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let lock = if locked { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, lock, TRAY_LOCK_ID, w!("Lock notch position"));
+        let reset = if moved { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let _ = AppendMenuW(menu, reset, TRAY_RESET_ID, w!("Reset notch position"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), w!("Quit BUA Dive"));
         let mut pt = POINT::default();
@@ -296,7 +327,11 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
         );
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
-        TrayCommand::from_id(picked.0 as usize)
+        match picked.0 as usize {
+            TRAY_LOCK_ID => Some(TrayPick::ToggleLock),
+            TRAY_RESET_ID => Some(TrayPick::ResetPosition),
+            id => TrayCommand::from_id(id).map(TrayPick::Command),
+        }
     }
 }
 
@@ -384,15 +419,27 @@ unsafe extern "system" fn notch_wnd_proc(
             if ev == WM_LBUTTONUP {
                 toggle_mic(hwnd);
             } else if ev == WM_RBUTTONUP {
-                if let Some(command) = pick_tray_command(hwnd) {
-                    if let Some(st) = state_slot().lock().as_ref() {
-                        command.signal(&st.shared.open_companion, &st.shared.quit);
+                match pick_tray_command(hwnd) {
+                    Some(TrayPick::Command(command)) => {
+                        if let Some(st) = state_slot().lock().as_ref() {
+                            command.signal(&st.shared.open_companion, &st.shared.quit);
+                        }
                     }
+                    Some(TrayPick::ToggleLock) => {
+                        update_notch_config(hwnd, |cfg| cfg.notch_locked = !cfg.notch_locked);
+                    }
+                    Some(TrayPick::ResetPosition) => {
+                        update_notch_config(hwnd, |cfg| cfg.notch_anchor = None);
+                    }
+                    None => {}
                 }
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if drag_to_pointer(hwnd) {
+                return LRESULT(0);
+            }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let changed = {
@@ -451,19 +498,24 @@ unsafe extern "system" fn notch_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             unsafe { let _ = SetCapture(hwnd); }
+            begin_drag(hwnd, x, y);
             notch_button(hwnd, ButtonPhase::Down, x, y);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            notch_button(hwnd, ButtonPhase::Up, x, y);
+            // Releasing a drag only drops the notch. It never also counts as a click.
+            drag_to_pointer(hwnd);
+            let phase = if finish_drag() { ButtonPhase::Cancel } else { ButtonPhase::Up };
+            notch_button(hwnd, phase, x, y);
             unsafe {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
+            finish_drag();
             notch_button(hwnd, ButtonPhase::Cancel, 0, 0);
             unsafe {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
@@ -476,8 +528,14 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_SETCURSOR => {
-            let hand = is_cursor_over_interactive(hwnd);
-            if let Ok(cur) = unsafe { LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) } {
+            let cursor = if is_dragging() {
+                IDC_SIZEALL
+            } else if is_cursor_over_interactive(hwnd) {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            if let Ok(cur) = unsafe { LoadCursorW(None, cursor) } {
                 unsafe { SetCursor(cur) };
                 return LRESULT(1);
             }
@@ -560,7 +618,7 @@ fn sync_visibility(hwnd: HWND, hide: bool) -> bool {
 }
 
 fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
-    let display = pointer_display();
+    let display = notch_display();
     let mut needs_redraw = force_redraw;
     let mut hide = false;
     if let Some(st) = state_slot().lock().as_mut() {
@@ -652,6 +710,107 @@ fn bottom_y(top: i32, bottom: i32, height: i32, gap: i32) -> i32 {
     (bottom - height - gap).max(top)
 }
 
+fn cursor_point() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok().map(|_| (pt.x, pt.y))
+}
+
+/// Bounds and usable area of the display nearest to a physical desktop point.
+fn monitor_areas(x: i32, y: i32) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let rect = |r: windows::Win32::Foundation::RECT| (r.left, r.top, r.right, r.bottom);
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info).as_bool().then(|| (rect(info.rcMonitor), rect(info.rcWork)))
+    }
+}
+
+/// Remembers where a press on the notch body started, in case it turns into a drag.
+fn begin_drag(hwnd: HWND, x: i32, y: i32) {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return };
+    st.drag = None;
+    if !draggable(st, x, y) {
+        return;
+    }
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return;
+    }
+    let w = (rect.right - rect.left).max(1) as f32;
+    let h = (rect.bottom - rect.top).max(1) as f32;
+    st.drag = Some(NotchDrag {
+        pointer: (rect.left + x, rect.top + y),
+        grab: (x as f32 / w, y as f32 / h),
+        anchor: (0, 0),
+        moving: false,
+    });
+}
+
+/// Moves the notch with the pointer during a drag. Returns false when there is no drag yet,
+/// so a small wobble during a click still previews the press as usual.
+fn drag_to_pointer(hwnd: HWND) -> bool {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return false };
+    let Some(mut drag) = st.drag else { return false };
+    let Some(pointer) = cursor_point() else { return false };
+    if !drag.past_threshold(pointer, st.backing_scale) {
+        return false;
+    }
+    let Some((_, work)) = monitor_areas(pointer.0, pointer.1) else { return drag.moving };
+    if !drag.moving {
+        // From here on the press is a move. Releasing it must not open the type box.
+        drag.moving = true;
+        st.press_origin = None;
+        st.motion.pressed = false;
+        st.hovered_row = None;
+        st.hovered_stop = false;
+        st.hovered_hide = false;
+        start_animation(hwnd, st);
+    }
+    // Use the destination DPI before positioning, even when crossing monitors.
+    let display = buadive_cursor::MonitorBinding::from_physical_point(pointer.0, pointer.1);
+    update_display(st, &display);
+    let px = |n: f32| (n * st.scale).round() as i32;
+    let size = (px(st.motion.width()), px(st.motion.height()));
+    drag.anchor = drag.place(pointer, work, size, px(IDLE_H as f32));
+    st.drag = Some(drag);
+    drop(guard);
+    render_and_present(hwnd);
+    true
+}
+
+/// Ends a press. Returns true and saves the new position if the notch was dragged.
+fn finish_drag() -> bool {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return false };
+    let Some(drag) = st.drag.take().filter(|d| d.moving) else { return false };
+    let mut cfg = st.shared.config.write();
+    cfg.notch_anchor = Some(drag.anchor);
+    if let Err(e) = cfg.save() {
+        tracing::warn!("Could not save the notch position: {e:#}");
+    }
+    true
+}
+
+fn is_dragging() -> bool {
+    state_slot().lock().as_ref().is_some_and(|st| st.drag.is_some_and(|d| d.moving))
+}
+
+/// Places the notch where the user dragged it. It grows away from the nearer edge of the display.
+pub(super) fn present_anchored(hwnd: Window, frame: &Pixmap, anchor: (i32, i32), idle_h: i32) {
+    let size = (frame.width() as i32, frame.height() as i32);
+    let Some((_, work)) = monitor_areas(anchor.0, anchor.1) else { return };
+    let (x, y) = anchored_origin(work, anchor, size, idle_h);
+    blit_layered(hwnd, x, y, frame);
+}
+
 #[test]
 fn bottom_panel_expands_upward_on_offset_displays() {
     assert_eq!(bottom_y(0, 1040, 32, 10), 998);
@@ -664,6 +823,23 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, li
     let h = pixmap.height() as i32;
     let (screen_x, screen_y) = DISPLAY.get()
         .map_or((screen_x, screen_y), |bounds| panel_origin(bounds, w, screen_y));
+    let mut dst_y = screen_y;
+    // Use the chosen display's work area, including taskbars and negative origins.
+    if bottom || lift > 0. {
+        if let Some((monitor, work)) = monitor_areas(screen_x + w / 2, screen_y) {
+            if bottom {
+                dst_y = bottom_y(work.1, work.3, h, screen_y - monitor.1);
+            } else {
+                dst_y += ((work.1 - monitor.1) as f32 * lift).round() as i32;
+            }
+        }
+    }
+    blit_layered(hwnd, screen_x, dst_y, pixmap);
+}
+
+fn blit_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {
+    let w = pixmap.width() as i32;
+    let h = pixmap.height() as i32;
     unsafe {
         let mem_dc = CreateCompatibleDC(None);
         if mem_dc.is_invalid() {
@@ -696,25 +872,7 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, li
             d[3] = s[3];
         }
         let old = SelectObject(mem_dc, hbmp);
-        let mut dst_pt = POINT { x: screen_x, y: screen_y };
-        // Use the chosen display's work area, including taskbars and negative origins.
-        if bottom || lift > 0. {
-            use windows::Win32::Graphics::Gdi::{
-                GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-            };
-            let monitor = MonitorFromPoint(POINT { x: screen_x + w / 2, y: screen_y }, MONITOR_DEFAULTTONEAREST);
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                if bottom {
-                    dst_pt.y = bottom_y(info.rcWork.top, info.rcWork.bottom, h, screen_y - info.rcMonitor.top);
-                } else {
-                    dst_pt.y += ((info.rcWork.top - info.rcMonitor.top) as f32 * lift).round() as i32;
-                }
-            }
-        }
+        let dst_pt = POINT { x: screen_x, y: screen_y };
         let size = SIZE { cx: w, cy: h };
         let src_pt = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
