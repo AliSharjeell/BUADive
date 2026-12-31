@@ -757,7 +757,7 @@ pub struct OverlayScale {
 
 impl Default for OverlayScale {
     fn default() -> Self {
-        Self { size_percent: 125, text_percent: 110 }
+        Self { size_percent: 100, text_percent: 100 }
     }
 }
 
@@ -1445,6 +1445,8 @@ mod tests {
         assert_eq!(cfg.voice.idle_unload_secs, 300);
 
         assert_eq!(cfg.overlay_scale, OverlayScale::default());
+        assert_eq!(cfg.overlay_scale.size_percent, 100);
+        assert_eq!(cfg.overlay_scale.text_percent, 100);
         cfg.overlay_scale.size_percent = 140;
         cfg.overlay_scale.text_percent = 120;
         cfg.bottom_notch = true;

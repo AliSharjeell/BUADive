@@ -1842,7 +1842,7 @@ fn paint_compact_notch(
             let (shown, col) = if rows.draft.is_empty() {
                 let hint = if rows.previous_reply {
                     "Previous reply  \u{2193} Latest"
-                } else if rows.has_reply {
+                } else if cfg!(windows) && rows.has_reply {
                     "Type or \u{2191} for previous reply"
                 } else {
                     "Control computer"
