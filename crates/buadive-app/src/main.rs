@@ -1,6 +1,7 @@
 mod app_control;
 mod dependencies;
 mod i18n;
+mod locales;
 mod updates;
 mod package;
 mod art;
@@ -382,7 +383,7 @@ fn main() -> Result<()> {
                 "tests" => companion::ActiveTab::Tests,
                 _ => companion::ActiveTab::Timeline,
             };
-            companion::render_headless_snap(&out, t, &tab)?;
+            companion::render_headless_snap(&out, t, &tab, None)?;
             println!("Rendered Rune UI snapshot to {}", out);
             Ok(())
         }

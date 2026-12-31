@@ -74,7 +74,7 @@ fn wallpaper() -> Pixmap {
 
 fn screen(dir: &Path, background: &Pixmap, tab: ActiveTab, name: &str) -> Result<Pixmap> {
     let file = dir.join(format!("rune-{name}.png"));
-    render_headless_snap(file.to_str().unwrap(), tab, name)?;
+    render_headless_snap(file.to_str().unwrap(), tab, name, None)?;
     let image = Pixmap::load_png(file)?;
     assert_eq!(
         (image.width(), image.height()),

@@ -1557,9 +1557,9 @@ fn inter_style(size: f32, weight: f32) -> TextStyle {
 }
 
 fn ui_style(lang: UiLanguage, size: f32, weight: f32) -> TextStyle {
-    match lang {
-        UiLanguage::English => inter_style(size, weight),
-        UiLanguage::ChineseSimplified => TextStyle::new(size, (weight - 100.).max(350.)),
+    match i18n::typography(lang) {
+        crate::locales::Typography::Latin => inter_style(size, weight),
+        crate::locales::Typography::Script => TextStyle::new(size, (weight - 100.).max(350.)),
     }
 }
 
@@ -2118,11 +2118,14 @@ fn preview_runtime(state: CompanionState, size: (f32, f32), scale: f32) -> rune:
 }
 
 /// Paint a sample companion window without starting the agent, voice or tray.
-pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> anyhow::Result<()> {
+pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: Option<UiLanguage>) -> anyhow::Result<()> {
     use rune::render::cpu_boot::{CpuPainter, Scene, Target};
 
     let mut state = CompanionState::preview_demo();
     state.tab = tab;
+    if let Some(lang) = lang {
+        state.cfg_snapshot.ui_language = lang;
+    }
     match screen {
         "paused-tasks" => {
             let run = state.runs.last_mut().expect("preview run");

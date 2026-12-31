@@ -166,7 +166,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                             .iter()
                             .position(|&v| v == s.cfg_snapshot.voice.idle_unload_secs)
                             .unwrap_or(2);
-                        SegmentedControl::new(i18n::idle_unload_labels(lang), Some(idle_idx))
+                        SegmentedControl::new(&i18n::idle_unload_labels(lang), Some(idle_idx))
                             .key("seg-voice-idle-unload")
                             .fit()
                             .on_pick(|s: &mut CompanionState, idx: usize, _| {

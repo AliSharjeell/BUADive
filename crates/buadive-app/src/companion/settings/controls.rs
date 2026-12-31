@@ -50,7 +50,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                             ),
                     )
                     .child(
-                        SegmentedControl::new(i18n::notch_mode_labels(lang), Some(notch_mode_idx))
+                        SegmentedControl::new(&i18n::notch_mode_labels(lang), Some(notch_mode_idx))
                             .key("seg-notch-mode")
                             .fit()
                             .on_pick(|s: &mut CompanionState, idx: usize, _| {
