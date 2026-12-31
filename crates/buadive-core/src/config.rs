@@ -247,15 +247,18 @@ pub enum UiLanguage {
     English,
     #[serde(rename = "zh-CN")]
     ChineseSimplified,
+    #[serde(rename = "bn")]
+    Bengali,
 }
 
 impl UiLanguage {
-    pub const ALL: [Self; 2] = [Self::English, Self::ChineseSimplified];
+    pub const ALL: [Self; 3] = [Self::English, Self::ChineseSimplified, Self::Bengali];
 
     pub fn code(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::ChineseSimplified => "zh-CN",
+            Self::Bengali => "bn",
         }
     }
 
@@ -263,6 +266,7 @@ impl UiLanguage {
         match self {
             Self::English => "English",
             Self::ChineseSimplified => "简体中文",
+            Self::Bengali => "বাংলা",
         }
     }
 
@@ -270,6 +274,7 @@ impl UiLanguage {
         match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "en" | "en-us" | "en-gb" | "english" => Some(Self::English),
             "zh" | "zh-cn" | "zh-hans" | "zh-sg" | "chinese" => Some(Self::ChineseSimplified),
+            "bn" | "bn-bd" | "bn-in" | "bangla" | "bengali" => Some(Self::Bengali),
             _ => None,
         }
     }
@@ -1457,7 +1462,15 @@ mod tests {
             UiLanguage::from_code("zh_Hans"),
             Some(UiLanguage::ChineseSimplified)
         );
+        assert_eq!(serde_json::to_string(&UiLanguage::Bengali).unwrap(), "\"bn\"");
+        assert_eq!(UiLanguage::from_code("bn-BD"), Some(UiLanguage::Bengali));
+        assert_eq!(UiLanguage::from_code("Bangla"), Some(UiLanguage::Bengali));
         assert_eq!(UiLanguage::from_code("xx"), None);
+        assert_eq!(
+            UiLanguage::ALL.map(UiLanguage::code),
+            ["en", "zh-CN", "bn"]
+        );
+        assert!(UiLanguage::ALL.iter().all(|l| !l.native_name().is_empty()));
 
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         assert_eq!(old["ui_language"], "en");

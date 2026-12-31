@@ -12,6 +12,7 @@
 //!
 //! That's it — no lookup arm, message builder or formatter needs to learn the language.
 
+pub mod bn;
 pub mod zh_cn;
 
 use buadive_core::UiLanguage;
@@ -50,6 +51,10 @@ static CHINESE_SIMPLIFIED: Locale = Locale {
     entries: zh_cn::ENTRIES,
     typography: Typography::Script,
 };
+static BENGALI: Locale = Locale {
+    entries: bn::ENTRIES,
+    typography: Typography::Script,
+};
 
 /// The catalog for a selected UI language. English has no table: its source strings are already
 /// the copy.
@@ -57,6 +62,7 @@ pub fn of(lang: UiLanguage) -> &'static Locale {
     match lang {
         UiLanguage::English => &ENGLISH,
         UiLanguage::ChineseSimplified => &CHINESE_SIMPLIFIED,
+        UiLanguage::Bengali => &BENGALI,
     }
 }
 
@@ -104,7 +110,10 @@ mod tests {
 
     #[test]
     fn catalogs_are_sorted_and_unique() {
-        for (name, entries) in [("zh_cn", zh_cn::ENTRIES)] {
+        for (name, entries) in [
+            ("zh_cn", zh_cn::ENTRIES),
+            ("bn", bn::ENTRIES),
+        ] {
             for pair in entries.windows(2) {
                 assert!(
                     pair[0].0 < pair[1].0,
@@ -128,8 +137,21 @@ mod tests {
     }
 
     #[test]
+    fn catalogs_cover_the_same_english_keys() {
+        let zh: Vec<&str> = zh_cn::ENTRIES.iter().map(|(source, _)| *source).collect();
+        let bn: Vec<&str> = bn::ENTRIES.iter().map(|(source, _)| *source).collect();
+        let missing_from_bn: Vec<_> = zh.iter().filter(|key| !bn.contains(key)).collect();
+        let missing_from_zh: Vec<_> = bn.iter().filter(|key| !zh.contains(key)).collect();
+        assert!(missing_from_bn.is_empty(), "bn is missing zh keys: {missing_from_bn:?}");
+        assert!(missing_from_zh.is_empty(), "zh is missing bn keys: {missing_from_zh:?}");
+    }
+
+    #[test]
     fn translations_only_use_placeholders_from_the_english_source() {
-        for (name, entries) in [("zh_cn", zh_cn::ENTRIES)] {
+        for (name, entries) in [
+            ("zh_cn", zh_cn::ENTRIES),
+            ("bn", bn::ENTRIES),
+        ] {
             for (source, translation) in entries {
                 let source = placeholders(source);
                 for name_in_translation in placeholders(translation) {

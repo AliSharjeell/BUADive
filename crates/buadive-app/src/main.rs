@@ -206,6 +206,9 @@ enum Commands {
         out: String,
         #[arg(long, default_value = "timeline")]
         tab: String,
+        /// Render the UI in this language (`en`, `zh-CN`, `bn`)
+        #[arg(long)]
+        lang: Option<String>,
     },
 }
 
@@ -375,15 +378,20 @@ fn main() -> Result<()> {
             println!("Signed {} (sha256: {}) -> {}", file, sha, sig_path.display());
             Ok(())
         }
-        Commands::Snap { out, tab } => {
+        Commands::Snap { out, tab, lang } => {
             if tab == "notch" { return notch::preview(&out); }
             if tab == "annotations" { return buadive_cursor::annotate::preview(&out); }
+            let lang = match lang {
+                Some(code) => Some(buadive_core::UiLanguage::from_code(&code)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown UI language `{code}`"))?),
+                None => None,
+            };
             let t = match tab.to_ascii_lowercase().as_str() {
                 "models" => companion::ActiveTab::Models,
                 "tests" => companion::ActiveTab::Tests,
                 _ => companion::ActiveTab::Timeline,
             };
-            companion::render_headless_snap(&out, t, &tab, None)?;
+            companion::render_headless_snap(&out, t, &tab, lang)?;
             println!("Rendered Rune UI snapshot to {}", out);
             Ok(())
         }

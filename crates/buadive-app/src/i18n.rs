@@ -686,11 +686,15 @@ pub fn localize_cli_startup(lang: UiLanguage, raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::locales::zh_cn;
+    use crate::locales::{bn, zh_cn};
 
     fn has_han(s: &str) -> bool {
         s.chars()
             .any(|c| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF))
+    }
+
+    fn has_bengali(s: &str) -> bool {
+        s.chars().any(|c| matches!(c as u32, 0x0980..=0x09FF))
     }
 
     #[test]
@@ -721,7 +725,7 @@ mod tests {
 
     #[test]
     fn english_returns_every_catalog_key_verbatim() {
-        for (key, _) in zh_cn::ENTRIES {
+        for (key, _) in zh_cn::ENTRIES.iter().chain(bn::ENTRIES.iter()) {
             assert_eq!(tr(UiLanguage::English, key), *key);
         }
     }
@@ -773,9 +777,69 @@ mod tests {
     }
 
     #[test]
+    fn bengali_translates_core_ui_strings_with_bangla_characters() {
+        let keys = [
+            "New session",
+            "Timeline",
+            "Settings",
+            "Recent activity",
+            "Ultra-fast",
+            "Voice",
+            "Feedback / Complaints",
+            "Get started",
+            "Set up voice input",
+            "Skip setup",
+            "Open BUA Dive",
+            "Language",
+            "Model",
+            "Controls",
+            "Providers",
+            "Updates",
+            "Permissions",
+            "Window and startup",
+            "Notch style",
+            "Task execution",
+            "Permissions and network",
+            "Voice and memory",
+            "Confirm action",
+            "Bypass all",
+            "Allow",
+            "Deny",
+            "Hide",
+            "Stop",
+            "Planning the next step",
+            "What can I do for you?",
+            "Describe a task…",
+        ];
+        for key in keys {
+            let translated = tr(UiLanguage::Bengali, key);
+            assert!(!translated.is_empty(), "empty translation for {key:?}");
+            assert_ne!(translated, key, "missing Bengali translation for {key:?}");
+            assert!(
+                has_bengali(translated),
+                "expected Bengali script in translation for {key:?}: {translated:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_bengali_entry_is_translated() {
+        let untranslated: Vec<&str> = bn::ENTRIES
+            .iter()
+            .filter(|(_, translation)| !has_bengali(translation))
+            .map(|(key, _)| *key)
+            .collect();
+        assert!(
+            untranslated.is_empty(),
+            "Bengali catalog entries without Bengali script: {untranslated:?}"
+        );
+    }
+
+    #[test]
     fn formatting_helpers_work_in_every_language() {
         assert_eq!(commands_count(UiLanguage::English, 3), "3 commands");
         assert_eq!(commands_count(UiLanguage::ChineseSimplified, 3), "3 条指令");
+        assert_eq!(commands_count(UiLanguage::Bengali, 3), "3 টি কমান্ড");
 
         assert_eq!(
             restored_run_note(UiLanguage::English, 1),
@@ -787,9 +851,11 @@ mod tests {
         );
         assert!(has_han(&restored_run_note(UiLanguage::ChineseSimplified, 1)));
         assert!(restored_run_note(UiLanguage::ChineseSimplified, 2).contains("2 条指令"));
+        assert!(restored_run_note(UiLanguage::Bengali, 2).contains("2 টি কমান্ড"));
 
         assert_eq!(duration_secs_1(UiLanguage::English, 1500), "1.5 s");
         assert_eq!(duration_secs_1(UiLanguage::ChineseSimplified, 1500), "1.5 秒");
+        assert_eq!(duration_secs_1(UiLanguage::Bengali, 1500), "1.5 সেকেন্ড");
 
         assert_eq!(
             copied_to_clipboard(UiLanguage::English, "Markdown"),
@@ -798,6 +864,10 @@ mod tests {
         assert!(has_han(&copied_to_clipboard(
             UiLanguage::ChineseSimplified,
             "Markdown 记录"
+        )));
+        assert!(has_bengali(&copied_to_clipboard(
+            UiLanguage::Bengali,
+            "Markdown"
         )));
 
         assert_eq!(
@@ -815,10 +885,18 @@ mod tests {
             ),
             "版本 6.0.1 已就绪（已验签）"
         );
+        assert_eq!(
+            localize_update_status(UiLanguage::Bengali, "Version 6.0.1 ready"),
+            "সংস্করণ 6.0.1 প্রস্তুত"
+        );
 
         assert_eq!(
             localize_cli_startup(UiLanguage::ChineseSimplified, "Starting Claude CLI…"),
             "正在启动 Claude CLI…"
+        );
+        assert_eq!(
+            localize_cli_startup(UiLanguage::Bengali, "Starting Claude CLI…"),
+            "চালু হচ্ছে Claude CLI…"
         );
 
         assert_eq!(
@@ -829,6 +907,10 @@ mod tests {
         assert!(zh_body.contains("操作：Click Delete"));
         assert!(zh_body.contains("目标：当前活动窗口"));
         assert!(zh_body.contains("详情：Permanent"));
+        let bn_body = confirm_body(UiLanguage::Bengali, "Click Delete", "", "Permanent");
+        assert!(bn_body.contains("কাজ: Click Delete"));
+        assert!(bn_body.contains("লক্ষ্য: সক্রিয় উইন্ডো"));
+        assert!(bn_body.contains("\nবিবরণ: Permanent"));
 
         assert_eq!(
             effort_label(UiLanguage::English, ReasoningEffort::None),
@@ -839,6 +921,10 @@ mod tests {
             "关闭"
         );
         assert_eq!(
+            effort_label(UiLanguage::Bengali, ReasoningEffort::None),
+            "বন্ধ"
+        );
+        assert_eq!(
             notch_mode_labels(UiLanguage::English),
             ["Compact", "Detailed"]
         );
@@ -847,11 +933,20 @@ mod tests {
             ["精简", "详细"]
         );
         assert_eq!(
+            notch_mode_labels(UiLanguage::Bengali),
+            ["সংক্ষিপ্ত", "বিস্তারিত"]
+        );
+        assert_eq!(
             welcome_hotkey_note(UiLanguage::English, "Alt+Shift+Space", false),
             "Alt+Shift+Space toggles the microphone. Stop on the notch ends the task."
         );
         assert!(has_han(&welcome_hotkey_note(
             UiLanguage::ChineseSimplified,
+            "Alt+Shift+Space",
+            false
+        )));
+        assert!(has_bengali(&welcome_hotkey_note(
+            UiLanguage::Bengali,
             "Alt+Shift+Space",
             false
         )));
