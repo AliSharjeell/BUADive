@@ -1,3 +1,4 @@
+# not Bend: upstream GTK/Cairo surface and scale notifications.
 import os
 import sys
 import cairo
@@ -74,7 +75,7 @@ def frame(*_):
     if line == b"hide\n":
         win.hide()
         return True
-    x, y, w, h, opacity = line.split()
+    x, y, w, h, opacity, *backing = line.split()
     x, y, w, h = map(int, (x, y, w, h))
     data = read_pixels(w * h * 4)
     if data is None:
@@ -82,6 +83,10 @@ def frame(*_):
         return False
     data[::4], data[2::4] = data[2::4], data[::4]
     surface = cairo.ImageSurface.create_for_data(data, cairo.FORMAT_ARGB32, w, h)
+    # Frames queued before a monitor change still have their original scale.
+    scale = int(backing[0]) if backing else 1
+    surface.set_device_scale(scale, scale)
+    w, h = (w + scale - 1) // scale, (h + scale - 1) // scale
     display = win.get_display()
     mon = display.get_primary_monitor() if notch else display.get_monitor_at_point(x, y)
     mon = mon or display.get_monitor(0)
@@ -113,6 +118,8 @@ def frame(*_):
 
 win.connect("draw", draw)
 if notch:
+    win.connect("notify::scale-factor", lambda widget, _: print("scale", widget.get_scale_factor()))
+    print("scale", win.get_scale_factor())
     win.add_events(
         Gdk.EventMask.POINTER_MOTION_MASK
         | Gdk.EventMask.BUTTON_PRESS_MASK
