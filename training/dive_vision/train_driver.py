@@ -200,6 +200,7 @@ def main() -> None:
     ap.add_argument("--max-len", type=int, default=1536)
     ap.add_argument("--chunk", type=int, default=16, help="delta rule chunk size; 0 keeps the model's 64")
     ap.add_argument("--minutes", type=float, default=0, help="trim training to fit this many minutes")
+    ap.add_argument("--val-rows", type=int, default=400, help="examples scored from each held-out set")
     ap.add_argument("--limit", type=int, default=0, help="train on only this many examples, to try the script out")
     ap.add_argument("--gguf-commit", default="", help="llama.cpp commit to convert the adapter with")
     ap.add_argument("--seed", type=int, default=7)
@@ -223,10 +224,9 @@ def main() -> None:
     if args.limit:
         train_rows = random.Random(args.seed).sample(train_rows, min(args.limit, len(train_rows)))
     train = encode(tokenizer, train_rows, args.max_len)
-    vals = {name: encode(tokenizer, load_rows(args.data / f"{name}.jsonl"), args.max_len)
+    val_rows = 64 if args.limit else args.val_rows
+    vals = {name: encode(tokenizer, load_rows(args.data / f"{name}.jsonl")[:val_rows], args.max_len)
             for name in ("val_seen", "val_unseen")}
-    if args.limit:
-        vals = {name: rows[:64] for name, rows in vals.items()}
     lengths = sorted(len(e["prompt"]) for e in train)
     print(f"[driver] train={len(train)} val_seen={len(vals['val_seen'])} val_unseen={len(vals['val_unseen'])} "
           f"prompt tokens p50={lengths[len(lengths) // 2]} max={lengths[-1]}", flush=True)
