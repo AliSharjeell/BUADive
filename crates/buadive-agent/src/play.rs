@@ -22,10 +22,12 @@ use std::time::{Duration, Instant};
 
 const MIN_FRAME: Duration = Duration::from_millis(12);
 const TAP_MS: i64 = 35;
-/// A click shows on screen about 115 ms later. The look after one returns no sooner than the
-/// first of these, and waits no longer than the second for the clicked spot to change.
-const CLICK_SHOWS: Duration = Duration::from_millis(110);
-const CLICK_WAIT: Duration = Duration::from_millis(180);
+/// A click shows on this screen about this much later, until play sees how long it takes here:
+/// an emulator or a streamed screen is several times slower.
+const CLICK_SHOWS: Duration = Duration::from_millis(115);
+/// The longest wait for a clicked spot to change before play has seen any change, and after.
+const CLICK_UNKNOWN: Duration = Duration::from_millis(450);
+const CLICK_LONGEST: Duration = Duration::from_millis(700);
 const MAX_INPUTS: u64 = 5_000;
 const LOG_LINES: usize = 30;
 
@@ -72,6 +74,8 @@ pub struct PlayReport {
     pub clicks: u64,
     /// Clicks and drags not sent because something else covers the game there.
     pub covered: u64,
+    /// How long a click took to show, if it was seen.
+    pub delay: Option<Duration>,
     pub log: VecDeque<String>,
     pub ended: String,
 }
@@ -94,6 +98,9 @@ impl std::fmt::Display for PlayReport {
         }
         if self.covered > 0 {
             write!(f, "\n{} clicks or drags were not sent: something covers the game there (the taskbar or another window), so search only the game itself.", self.covered)?;
+        }
+        if let Some(delay) = self.delay.filter(|d| d.as_millis() > 200) {
+            write!(f, "\nA click takes about {} ms to show here: aim that far ahead of what moves.", delay.as_millis())?;
         }
         for line in &self.log {
             write!(f, "\nprint: {line}")?;
@@ -132,6 +139,8 @@ struct Session {
     /// Where the script has clicked since it last looked, and when.
     clicked: Vec<(i64, i64)>,
     clicked_at: Instant,
+    /// How long a click takes to show here, by what has been seen so far.
+    latency: Duration,
     report: PlayReport,
 }
 
@@ -211,10 +220,24 @@ impl Session {
         let mut frame = self.capture()?;
         // A look taken sooner than a click shows sees what was just hit still there, and the
         // script clicks it again. A moving target changes its spot at once, so time counts too.
+        let mut unchanged = false;
         while !self.clicked.is_empty() {
             let waited = self.clicked_at.elapsed();
             let shown = self.clicked.iter().all(|&spot| self.differs_at(&frame, spot));
-            if waited >= CLICK_WAIT || (waited >= CLICK_SHOWS && shown) {
+            // A spot seen unchanged after the click and changed now tells how long a click takes.
+            // Something moving across it looks the same, so a sample only counts for half and
+            // never makes the screen out to be faster than a desktop.
+            if shown && unchanged {
+                let seen = waited.clamp(CLICK_SHOWS, CLICK_LONGEST);
+                self.latency = (self.latency + seen) / 2;
+                self.report.delay = Some(seen);
+            }
+            unchanged = !shown;
+            let longest = match self.report.delay {
+                Some(_) => (self.latency * 2).min(CLICK_LONGEST),
+                None => CLICK_UNKNOWN,
+            };
+            if waited >= longest || (waited >= self.latency * 9 / 10 && shown) {
                 break;
             }
             self.check()?;
@@ -569,6 +592,7 @@ pub fn run(script: &str, io: Box<dyn PlayIo>, (width, height): (i32, i32), limit
         inputs: 0,
         clicked: Vec::new(),
         clicked_at: now,
+        latency: CLICK_SHOWS,
         report: PlayReport::default(),
     }));
     let mut engine = Engine::new();
@@ -845,7 +869,7 @@ mod tests {
         let (report, events) = play(
             r#"click(65, 25); click(5, 5); look(); print(color(65, 25)); click(5, 5); look(); print("on");"#,
             |tick| if tick < 5 { vec![(60, 20, 11, 11, 0x00ff00), (0, 0, 11, 11, 0x00ff00)] } else { vec![] },
-            short(),
+            Limits { still: Duration::from_secs(2), ..short() },
         );
         assert_eq!(report.ended, "the script ended", "{report}");
         assert_eq!(report.log, [BACK.to_string(), "on".to_string()], "{report}");
@@ -859,6 +883,18 @@ mod tests {
             short(),
         );
         assert_eq!(report.log, ["true"], "{report}");
+    }
+
+    #[test]
+    fn a_slow_screen_is_learnt_and_waited_out() {
+        // The target goes 20 frames after it was hit, as on an emulator.
+        let (report, _) = play(
+            r#"click(65, 25); look(); print(color(65, 25)); click(65, 25); let t = now(); look(); print(now() - t >= 200);"#,
+            |tick| if tick < 20 { vec![(60, 20, 11, 11, 0x00ff00)] } else { vec![] },
+            Limits { still: Duration::from_secs(2), ..short() },
+        );
+        assert_eq!(report.log, [BACK.to_string(), "true".to_string()], "{report}");
+        assert!(report.to_string().contains("ms to show here"), "{report}");
     }
 
     #[test]
