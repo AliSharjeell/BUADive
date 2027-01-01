@@ -183,6 +183,29 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
 
     #[cfg(target_os = "linux")]
     let voice_card = voice_card.child(toggle_row(
+        tr(lang, "Read replies aloud"),
+        tr(lang, "Kokoro speaks a short result on this device. Stop interrupts playback."),
+        s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent,
+        "sw-read-replies",
+        |s| s.read_replies(s.cfg_snapshot.voice.feedback_mode == buadive_core::VoiceFeedbackMode::Silent),
+        k,
+    ));
+    #[cfg(target_os = "linux")]
+    let voice_card = if s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent {
+        voice_card.child(toggle_row(
+            tr(lang, "Answer during tasks with Codex"),
+            tr(lang, "Extra Codex requests use tokens and send recent activity and, for questions, a task screenshot. Takes effect on the next task."),
+            s.cfg_snapshot.voice.codex_task_replies,
+            "sw-codex-task-replies",
+            |s: &mut CompanionState| {
+                s.cfg_snapshot.voice.codex_task_replies = !s.cfg_snapshot.voice.codex_task_replies;
+                s.commit_config(true);
+            },
+            k,
+        ).key("codex-task-replies-row"))
+    } else { voice_card };
+    #[cfg(target_os = "linux")]
+    let voice_card = voice_card.child(toggle_row(
         tr(lang, "Filter side conversations with Jev"),
         tr(
             lang,

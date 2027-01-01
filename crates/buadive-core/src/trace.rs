@@ -342,6 +342,8 @@ pub enum TraceEventKind {
     ReadinessCheck,
     LocalDecision,
     UserUtterance,
+    ChatQuestion,
+    AssistantReply,
     WordSteer,
     DomChangeSteer,
     DomSnapshot,
@@ -443,6 +445,12 @@ impl TraceEvent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatLine {
+    pub from_user: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunTrace {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -468,6 +476,9 @@ pub struct RunTrace {
     pub dropped_events: usize,
     #[serde(default)]
     pub events: Vec<TraceEvent>,
+    /// Only intentional chat messages, never tool output or partial speech.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialogue: Vec<ChatLine>,
 }
 
 /// A follow-up reuses the run ID, but it must not inherit a pending removal.
@@ -505,6 +516,7 @@ impl RunTrace {
             metrics: RunMetrics::default(),
             dropped_events: 0,
             events: Vec::new(),
+            dialogue: Vec::new(),
         }
     }
 
@@ -550,6 +562,7 @@ impl RunTrace {
             metrics,
             dropped_events: 0,
             events: Vec::new(),
+            dialogue: self.dialogue[self.dialogue.len().saturating_sub(40)..].to_vec(),
         }
     }
 
@@ -645,6 +658,8 @@ struct PersistedRun {
     summary: Option<String>,
     #[serde(skip_serializing_if = "is_zero")]
     command_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dialogue: Vec<ChatLine>,
     metrics: RunMetrics,
 }
 
@@ -664,6 +679,7 @@ impl PersistedRun {
             success: sanitized.success,
             summary: sanitized.summary,
             command_count: sanitized.command_count,
+            dialogue: sanitized.dialogue,
             metrics: sanitized.metrics,
         }
     }
@@ -976,6 +992,13 @@ impl TraceStore {
                 let is_first = run.events.is_empty() && run.dropped_events == 0;
                 if event.kind == TraceEventKind::RunStarted {
                     run.command_count = run.command_count.saturating_add(1);
+                }
+                if matches!(event.kind, TraceEventKind::ChatQuestion | TraceEventKind::AssistantReply) {
+                    if run.dialogue.len() >= 40 { run.dialogue.remove(0); }
+                    run.dialogue.push(ChatLine {
+                        from_user: event.kind == TraceEventKind::ChatQuestion,
+                        text: event.content.chars().take(1000).collect(),
+                    });
                 }
                 run.events.push(event.clone());
                 if run.events.len() > MAX_EVENTS_PER_RUN {
@@ -1778,4 +1801,31 @@ fn older_finish_snapshot_cannot_overwrite_newer_finish_on_disk() {
     assert_eq!(reloaded[1].goal, "Newer run");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chat_reloads_on_the_original_run_without_raw_voice_or_tool_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recent-runs.json");
+    let store = TraceStore::with_history_path(&path);
+    let id = store.start_run(RunTrace::new("Make a poster", "codex", "test", "low"));
+    for (kind, text) in [
+        (TraceEventKind::UserUtterance, "private partial"),
+        (TraceEventKind::ChatQuestion, "What colour is it?"),
+        (TraceEventKind::ToolResult, "private tool data"),
+        (TraceEventKind::AssistantReply, "Blue on white."),
+    ] {
+        store.push_event(&id, TraceEvent::new(2, kind, "Test", text));
+    }
+    store.finish_run(&id, true, "Saved");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("private"));
+    let restored = TraceStore::with_history_path(&path).get_run(&id).unwrap();
+    assert_eq!(restored.goal, "Make a poster");
+    assert!(restored.events.is_empty());
+    assert_eq!(restored.dialogue.len(), 2);
+    assert!(restored.dialogue[0].from_user);
+    assert_eq!(restored.dialogue[0].text, "What colour is it?");
+    assert!(!restored.dialogue[1].from_user);
+    assert_eq!(restored.dialogue[1].text, "Blue on white.");
 }

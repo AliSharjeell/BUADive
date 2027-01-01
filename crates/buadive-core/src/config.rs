@@ -360,6 +360,9 @@ pub struct VoiceConfig {
     /// Optional spoken feedback mode (defaults to Silent)
     #[serde(default)]
     pub feedback_mode: VoiceFeedbackMode,
+    /// Separate permission for extra Codex requests using task context and screenshots.
+    #[serde(default)]
+    pub codex_task_replies: bool,
     /// Speech synthesis provider. The ElevenLabs API is only called when replies are enabled.
     #[serde(default)]
     pub speech_output: SpeechOutput,
@@ -451,6 +454,7 @@ impl Default for VoiceConfig {
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
+            codex_task_replies: false,
             speech_output: SpeechOutput::Piper,
             elevenlabs_api_key: String::new(),
             elevenlabs_voice_id: String::new(),

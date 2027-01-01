@@ -861,10 +861,10 @@ impl CompanionState {
             self.goal_edit = TextEdit::new("");
             return;
         }
-        if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
-            if let Some(deps) = &self.deps {
-                deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
-            }
+        if let Some(fin) = self.text_steerer.finalize_utterance(raw)
+            && let Some(deps) = &self.deps
+        {
+            submit_typed_final(&deps.hub, fin, self.text_session);
         }
         self.tab = ActiveTab::Timeline;
         self.text_session = buadive_voice::next_session();
@@ -1205,11 +1205,20 @@ impl CompanionState {
         });
     }
 
-    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
     fn read_replies(&mut self, enabled: bool) {
+        #[cfg(target_os = "linux")]
+        if enabled && !crate::tts::installed() {
+            self.toast = Some(tr(self.lang(), "Install the Kokoro voice pack to enable spoken replies.").into());
+            return;
+        }
         use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
         let mode = if enabled { Conversational } else { Silent };
         self.cfg_snapshot.voice.feedback_mode = mode;
+        #[cfg(target_os = "linux")]
+        if !enabled {
+            self.cfg_snapshot.voice.codex_task_replies = false;
+        }
         if let Some(deps) = &self.deps {
             deps.voice.speech_guard().set_mode(mode);
             #[cfg(target_os = "macos")]
@@ -2673,6 +2682,15 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
     Ok(())
 }
 
+fn submit_typed_final(hub: &SteeringHub, fin: buadive_voice::steerer::FinalizedSpeech, session: u64) {
+    let event = SteerEvent::text_final(fin.full, fin.word_count).in_session(session);
+    if fin.text_changed {
+        hub.send(event);
+    } else {
+        hub.try_question(&event);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3353,6 +3371,31 @@ mod tests {
     }
 
     #[test]
+    fn enter_after_live_typing_answers_once_and_does_not_repeat_commands() {
+        let hub = SteeringHub::new();
+        let mut rx = hub.subscribe();
+        let (tx, replies) = std::sync::mpsc::channel();
+        hub.set_question_handler(Some(std::sync::Arc::new(move |ev| {
+            if !buadive_core::steer::task_question(&ev.text) { return false; }
+            if ev.is_final { tx.send(ev.text.clone()).unwrap(); }
+            true
+        })));
+        let mut steerer = IncrementalWordSteerer::new(3);
+        for text in ["What changed here?", "Open the document."] {
+            let SteerDecision::EmitPartial { full, delta, word_count, .. } = steerer.on_partial(text, true)
+                else { panic!("expected a completed partial for {text}") };
+            hub.send(SteerEvent::text_partial(full, delta, word_count));
+            let fin = steerer.finalize_utterance(text).unwrap();
+            assert!(!fin.text_changed);
+            submit_typed_final(&hub, fin, 1);
+        }
+        assert_eq!(replies.try_recv().unwrap(), "What changed here?");
+        assert!(replies.try_recv().is_err());
+        assert_eq!(rx.try_recv().unwrap().text, "Open the document.");
+        assert!(rx.is_empty());
+    }
+
+    #[test]
     fn notch_sliders_adjust_size_and_text_independently() {
         let mut state = CompanionState::preview_demo();
         state.tab = ActiveTab::Models;
@@ -3410,7 +3453,7 @@ mod tests {
         state.tab = ActiveTab::Models;
         state.settings_page = 1;
         state.cfg_snapshot.voice.always_listening = true;
-        let mut rt = preview_runtime(state, (1140., 1000.), 1.);
+        let mut rt = preview_runtime(state, (1140., 1180.), 1.);
         rt.frame(0.);
         rt.click("sw-wake");
         assert!(rt.state.cfg_snapshot.voice.wake_on_hey_dive);
@@ -3442,15 +3485,30 @@ mod tests {
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
             rt.frame(0.3);
             rt.click("sw-read-replies");
+            #[cfg(target_os = "linux")]
+            if !crate::tts::installed() {
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+                assert!(rt.state.toast.as_deref().unwrap().contains("Kokoro"));
+                // Simulate loading a saved speech setting without installing model files.
+                rt.state.cfg_snapshot.voice.feedback_mode = Conversational;
+            }
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+            #[cfg(target_os = "linux")]
+            {
+                assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
+                rt.frame(0.3);
+                rt.click("sw-codex-task-replies");
+                assert!(rt.state.cfg_snapshot.voice.codex_task_replies);
+            }
             rt.frame(0.3);
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+            assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
         }
     }
 

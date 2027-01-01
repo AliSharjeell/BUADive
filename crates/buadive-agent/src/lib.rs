@@ -48,6 +48,7 @@ pub use games::tictactoe;
 pub use plans::plan_guard;
 pub(crate) use plans::shapes;
 
+pub(crate) use runtime::dialogue;
 pub use runtime::{draft_stream, prepare, settle, stream_shadow, thought_spec};
 
 pub(crate) use safety::{consent, route_watch};
