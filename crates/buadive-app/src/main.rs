@@ -468,6 +468,25 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         }
         buadive_cursor::lens::user_pointer()
     });
+    #[cfg(target_os = "macos")]
+    {
+        if cfg.read().human_takeover_enabled {
+            buadive_cursor::input::request_takeover_access();
+        }
+        let takeover_cfg = Arc::clone(&cfg);
+        let shortcut_cfg = Arc::clone(&cfg);
+        if let Err(error) = buadive_cursor::input::start_takeover_listener(
+            hub.clone(),
+            move || takeover_cfg.try_read().is_some_and(|cfg| cfg.human_takeover_enabled),
+            move |code, modifiers| {
+                shortcut_cfg.try_read().is_some_and(|cfg| {
+                    notch::matches_mic_shortcut(&cfg.hotkeys.toggle_notch, code, modifiers)
+                })
+            },
+        ) {
+            tracing::warn!(%error, "Could not start human takeover listener");
+        }
+    }
     let traces = TraceStore::new_persistent();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
@@ -492,7 +511,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .with_early_navigation(buadive_agent::controller::early_navigation_request);
     let voice = VoiceEngine::start(cfg.read().voice.clone(), voice_hub);
     #[cfg(target_os = "macos")]
-    let speaker = tts::Speaker::start(&rt, voice.clone(), cfg.read().voice.always_listening);
+    let speaker = tts::Speaker::start(&rt, voice.clone(), Arc::clone(&cfg));
     #[cfg(target_os = "macos")]
     {
         let speaker = speaker.clone();

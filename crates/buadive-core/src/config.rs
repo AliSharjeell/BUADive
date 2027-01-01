@@ -361,6 +361,9 @@ pub struct VoiceConfig {
     /// Optional spoken feedback mode (defaults to Silent)
     #[serde(default)]
     pub feedback_mode: VoiceFeedbackMode,
+    /// macOS action announcements. Older profiles inherit their combined speech switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrate_task_execution: Option<bool>,
     /// Separate permission for extra Codex requests using task context and screenshots.
     #[serde(default)]
     pub codex_task_replies: bool,
@@ -455,11 +458,31 @@ impl Default for VoiceConfig {
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
+            narrate_task_execution: None,
             codex_task_replies: false,
             speech_output: SpeechOutput::Piper,
             elevenlabs_api_key: String::new(),
             elevenlabs_voice_id: String::new(),
             idle_unload_secs: default_voice_idle_unload_secs(),
+        }
+    }
+}
+
+impl VoiceConfig {
+    pub fn narrates_task_execution(&self) -> bool {
+        self.narrate_task_execution
+            .unwrap_or(self.feedback_mode != VoiceFeedbackMode::Silent)
+    }
+
+    /// Both types of playback share the same feedback and interruption guard.
+    pub fn speech_guard_mode(&self) -> VoiceFeedbackMode {
+        if cfg!(target_os = "macos")
+            && self.feedback_mode == VoiceFeedbackMode::Silent
+            && self.narrates_task_execution()
+        {
+            VoiceFeedbackMode::Conversational
+        } else {
+            self.feedback_mode
         }
     }
 }
@@ -937,6 +960,8 @@ pub struct AppConfig {
     pub dom_event_steering: bool,
     pub dom_debounce_ms: u64,
     pub human_override_enabled: bool,
+    #[serde(default)]
+    pub human_takeover_enabled: bool,
     /// Execute validated streamed actions incrementally as tokens arrive (can be toggled off per-user)
     #[serde(default = "default_true")]
     pub streaming_execution: bool,
@@ -1050,6 +1075,7 @@ impl Default for AppConfig {
             dom_event_steering: true,
             dom_debounce_ms: 85,
             human_override_enabled: false,
+            human_takeover_enabled: false,
             streaming_execution: true,
             pointer_independent_mode: default_pointer_protection(),
             controller_observation_mode: false,
@@ -1379,6 +1405,23 @@ mod tests {
     }
 
     #[test]
+    fn legacy_mouse_override_does_not_enable_human_takeover() {
+        let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
+        saved["human_override_enabled"] = true.into();
+        saved.as_object_mut().unwrap().remove("human_takeover_enabled");
+
+        let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
+        assert!(cfg.human_override_enabled);
+        assert!(!cfg.human_takeover_enabled);
+        cfg.human_takeover_enabled = true;
+        cfg.human_override_enabled = false;
+
+        let restored: AppConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert!(restored.human_takeover_enabled);
+        assert!(!restored.human_override_enabled);
+        
+    }
+    #[test]
     fn automatic_updates_default_on_and_can_be_disabled() {
         let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
         assert_eq!(saved["automatic_updates"], true);
@@ -1524,6 +1567,23 @@ mod tests {
                 cfg.cli_isolation_enabled(),
                 matches!(provider, ProviderKind::Antigravity | ProviderKind::Codex | ProviderKind::Claude)
             );
+        }
+    }
+
+    #[test]
+    fn action_narration_preserves_legacy_configs_and_round_trips_independently() {
+        let mut legacy = serde_json::to_value(VoiceConfig::default()).unwrap();
+        assert!(legacy.get("narrate_task_execution").is_none());
+        for (mode, legacy_narration) in [("silent", false), ("brief", true), ("conversational", true)] {
+            legacy["feedback_mode"] = mode.into();
+            let mut voice: VoiceConfig = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(voice.narrates_task_execution(), legacy_narration);
+
+            voice.narrate_task_execution = Some(!legacy_narration);
+            let saved = serde_json::to_value(&voice).unwrap();
+            let reloaded: VoiceConfig = serde_json::from_value(saved).unwrap();
+            assert_eq!(reloaded.feedback_mode, voice.feedback_mode);
+            assert_eq!(reloaded.narrates_task_execution(), !legacy_narration);
         }
     }
 

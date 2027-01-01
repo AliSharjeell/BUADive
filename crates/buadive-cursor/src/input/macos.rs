@@ -51,8 +51,15 @@ fn post(event: Option<CFRetained<CGEvent>>, flags: CGEventFlags) -> Result<()> {
     let event = event.ok_or_else(|| anyhow!("macOS could not create an input event"))?;
     // Keep built-in flags such as the function flag on arrow keys.
     CGEvent::set_flags(Some(&event), CGEvent::flags(Some(&event)) | flags);
-    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    post_dive_event(&event);
     Ok(())
+}
+
+pub(super) const DIVE_EVENT_TAG: i64 = 0x4255_4144_4956_4501;
+
+fn post_dive_event(event: &CGEvent) {
+    CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, DIVE_EVENT_TAG);
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
 }
 
 impl MouseButton {
@@ -190,12 +197,20 @@ impl<F: Fn() -> bool> Watch<F> {
 }
 
 /// Puts the pointer back unless a surrounding batch will do it.
-struct RestorePointer(Option<(i32, i32)>, #[allow(dead_code)] SyntheticPointerGuard);
+struct RestorePointer(
+    Option<(i32, i32)>,
+    #[allow(dead_code)] SyntheticPointerGuard,
+    u64,
+);
 
 impl RestorePointer {
     fn new() -> Self {
         let in_batch = BATCH_CURSOR_STATE.lock().is_some();
-        Self(if in_batch { None } else { cursor_pos() }, SyntheticPointerGuard::enter())
+        Self(
+            if in_batch { None } else { cursor_pos() },
+            SyntheticPointerGuard::enter(),
+            POINTER_TAKEOVER.load(Ordering::Acquire),
+        )
     }
 }
 
@@ -203,7 +218,9 @@ impl Drop for RestorePointer {
     fn drop(&mut self) {
         if let Some((x, y)) = self.0 {
             std::thread::sleep(SETTLE);
-            set_cursor_pos(x, y);
+            if self.2 == POINTER_TAKEOVER.load(Ordering::Acquire) {
+                set_cursor_pos(x, y);
+            }
         }
     }
 }
@@ -595,28 +612,59 @@ fn key_event(key: u16, down: bool, flags: CGEventFlags) -> Result<()> {
 
 /// Types any Unicode text, whatever the keyboard layout.
 pub fn type_unicode_text(text: &str) -> Result<()> {
+    type_unicode_text_interruptible(text, || false)
+}
+
+pub fn type_unicode_text_interruptible(text: &str, interrupted: impl Fn() -> bool) -> Result<()> {
     require_access()?;
-    for ch in text.chars() {
+    type_key_pairs(text, interrupted, |ch, down| {
         let key = match ch {
-            '\r' => continue,
             '\n' => RETURN,
             '\t' => TAB,
             _ => 0,
         };
-        let mut buffer = [0u16; 2];
-        let units = ch.encode_utf16(&mut buffer);
-        for down in [true, false] {
-            let event = CGEvent::new_keyboard_event(source().as_deref(), key, down);
-            if key == 0 {
-                unsafe {
-                    CGEvent::keyboard_set_unicode_string(event.as_deref(), units.len() as _, units.as_ptr());
-                }
+        let event = CGEvent::new_keyboard_event(source().as_deref(), key, down);
+        if key == 0 {
+            let mut buffer = [0u16; 2];
+            let units = ch.encode_utf16(&mut buffer);
+            unsafe {
+                CGEvent::keyboard_set_unicode_string(event.as_deref(), units.len() as _, units.as_ptr());
             }
-            post(event, CGEventFlags(0))?;
         }
-        pause(3);
+        post(event, CGEventFlags(0))?;
+        if !down {
+            pause(3);
+        }
+        Ok(())
+    })
+}
+
+fn type_key_pairs(
+    text: &str,
+    interrupted: impl Fn() -> bool,
+    mut send: impl FnMut(char, bool) -> Result<()>,
+) -> Result<()> {
+    for ch in text.chars().filter(|&ch| ch != '\r') {
+        anyhow::ensure!(!interrupted(), "Typing interrupted");
+        send(ch, true)?;
+        send(ch, false)?;
     }
     Ok(())
+}
+
+#[test]
+fn takeover_finishes_the_key_pair_but_does_not_emit_another_character() {
+    let interrupted = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let result = type_key_pairs("ab\n", || interrupted.load(Ordering::Acquire), |ch, down| {
+        events.push((ch, down));
+        if ch == 'a' && down {
+            interrupted.store(true, Ordering::Release);
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert_eq!(events, [('a', true), ('a', false)]);
 }
 
 /// Volume and playback keys are system events with no virtual key code.
@@ -648,7 +696,7 @@ fn press_media_key(key: isize) -> Result<()> {
             -1,
         );
         let event = event.and_then(|e| e.CGEvent()).ok_or_else(|| anyhow!("macOS could not create a media key event"))?;
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        post_dive_event(&event);
     }
     Ok(())
 }

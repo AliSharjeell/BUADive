@@ -46,6 +46,7 @@ pub struct LiveStatus {
     pub tool_caption: Option<(Activity, Instant, String)>,
     pub action_flash: Option<(Instant, Instant, String)>,
     pub running: bool,
+    pub human_suspended: bool,
     pub offline_retry: Option<String>,
     pub step: usize,
     pub goal: String,
@@ -567,6 +568,7 @@ impl AgentHarness {
                 self.hub.set_task_active(true);
             }
             status.running = true;
+            status.human_suspended = false;
             status.paused_tasks.clear();
             status.activity = Activity::Reading;
             status.output_text.clear();
@@ -580,7 +582,6 @@ impl AgentHarness {
         // D4.0 attempt span is closed explicitly as `Incomplete` on ANY early return, error,
         // cancel, or unwind — the Notch Stop button and trace span can NEVER get stuck!
         struct RunActiveGuard {
-            #[cfg(target_os = "linux")]
             hub: SteeringHub,
             live_status: Arc<RwLock<LiveStatus>>,
             dom_watch_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -592,8 +593,10 @@ impl AgentHarness {
             fn drop(&mut self) {
                 #[cfg(target_os = "linux")]
                 self.hub.set_task_active(false);
+                self.hub.disarm_takeover();
                 let mut st = self.live_status.write();
                 st.running = false;
+                st.human_suspended = false;
                 st.paused_tasks.clear();
                 st.draft_text.clear();
                 st.offline_retry = None;
@@ -613,7 +616,6 @@ impl AgentHarness {
         }
         let guard_run_id: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
         let _run_guard = RunActiveGuard {
-            #[cfg(target_os = "linux")]
             hub: self.hub.clone(),
             live_status: Arc::clone(&self.live_status),
             dom_watch_flag: self.dom_watch_flag.clone(),
@@ -1031,6 +1033,8 @@ impl AgentHarness {
         let mut drawing_turns = 0;
         let mut strong_plan = String::new();
         let app_notes = buadive_core::AppNotesStore::load();
+        #[cfg(target_os = "macos")]
+        self.hub.arm_takeover();
         'planning: loop {
             if cfg.model.trim().is_empty() {
                 final_summary = "No model selected. Choose a model in Settings.".into();
@@ -1046,6 +1050,48 @@ impl AgentHarness {
                 final_success = false;
                 final_summary = "Cancelled by user.".into();
                 break;
+            }
+            if self.hub.is_suspended() {
+                let _ = emergency_release_all_inputs();
+                if let Some(cursor) = &self.executor.cursor {
+                    cursor.hide();
+                }
+                exec_gate.on_cancel();
+                self.live_status.write().draft_text.clear();
+                final_success = false;
+                final_summary.clear();
+                self.preparer.invalidate_snapshot();
+                pending_images.clear();
+                *self.executor.last_shot.lock() = None;
+                let _ = buadive_cursor::clear_screen_annotations();
+                self.executor.numbers.clear();
+                transition = None;
+                let target = last_snap.as_ref().map(|snap| snap.window.clone());
+                let Some((snapshot, image)) = self.wait_for_human_resume(&cfg, &input, target.as_ref(), steer_rx).await else {
+                    if !self.hub.is_cancelled() {
+                        final_summary = "Stopped while the task was paused.".into();
+                        break 'planning;
+                    }
+                    continue 'planning;
+                };
+                self.record_snapshot_visit(&snapshot);
+                exec_gate.note_dom_refreshed();
+                last_snap = Some(snapshot);
+                pending_images.push(image);
+                observation.latest = None;
+                view_baseline.clear();
+                progress = Progress::default();
+                strong_plan.clear();
+                planned_ahead = false;
+                round = round.saturating_sub(1);
+                needs_session = true;
+                recovery_note = "The user took over and may have edited the task's target. Replan using the new screenshot and accessibility tree. Keep the user's edits and do not replay partially completed work or use old coordinates. Ask if the target or remaining work is unclear.".into();
+                last_action_report = if last_action_report.is_empty() {
+                    "Human takeover interrupted execution. An action may have completed partially.".into()
+                } else {
+                    format!("{last_action_report}\nHuman takeover interrupted execution. Verify any partial effects against the new screen.")
+                };
+                self.live_status.write().activity = Activity::Reading;
             }
             pending.retain(|old| {
                 let keep = old.status.is_pending();
@@ -1348,6 +1394,7 @@ impl AgentHarness {
                 last_snap = match pinned_hwnd {
                     Some(hwnd) => tokio::select! {
                         biased;
+                        _ = self.hub.suspended() => continue 'planning,
                         _ = self.hub.cancelled() => None,
                         snap = self.executor.uia.snapshot_window(hwnd, 90) => snap.ok(),
                     },
@@ -1357,6 +1404,7 @@ impl AgentHarness {
                     None if last_action_report.is_empty() && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => None,
                     None => tokio::select! {
                         biased;
+                        _ = self.hub.suspended() => continue 'planning,
                         _ = self.hub.cancelled() => None,
                         snap = self.executor.uia.snapshot_foreground(VIEW_NODES) => snap.ok(),
                     },
@@ -1603,6 +1651,7 @@ impl AgentHarness {
                 self.live_status.write().activity = Activity::Watching;
                 tokio::select! {
                     biased;
+                    _ = self.hub.suspended() => continue 'planning,
                     _ = self.hub.cancelled() => continue 'planning,
                     Some(ev) = next_user_intent(steer_rx, &input) => {
                         if let Some(change) = agenda::route(&input, &ev) {
@@ -1934,6 +1983,7 @@ impl AgentHarness {
                     }
                     let result = tokio::select! {
                         biased;
+                        _ = self.hub.suspended() => continue 'planning,
                         _ = self.hub.cancelled() => {
                             let cancel_t0 = Instant::now();
                             let _ = emergency_release_all_inputs();
@@ -2087,6 +2137,7 @@ impl AgentHarness {
                         full_uia_count += 1;
                         last_snap = tokio::select! {
                             biased;
+                            _ = self.hub.suspended() => continue 'planning,
                             _ = self.hub.cancelled() => continue 'planning,
                             res = tokio::time::timeout(Duration::from_millis(800),
                                 self.executor.uia.snapshot_foreground(VIEW_NODES)) => res.ok().and_then(Result::ok),
@@ -2108,6 +2159,7 @@ impl AgentHarness {
                         let current = if let Some(bound) = &hint.window {
                             let live = tokio::select! {
                                 biased;
+                                _ = self.hub.suspended() => continue 'planning,
                                 _ = self.hub.cancelled() => continue 'planning,
                                 res = tokio::time::timeout(Duration::from_millis(150),
                                     self.executor.uia.foreground_window_info()) => res.ok().and_then(Result::ok),
@@ -2210,6 +2262,7 @@ impl AgentHarness {
                         loop {
                             tokio::select! {
                                 biased;
+                                _ = self.hub.suspended() => continue 'planning,
                                 _ = self.hub.cancelled() => {
                                     let cancel_t0 = Instant::now();
                                     let _ = emergency_release_all_inputs();
@@ -2248,6 +2301,9 @@ impl AgentHarness {
                             }
                         }
                     };
+                    if self.hub.is_suspended() {
+                        continue 'planning;
+                    }
                     let Some(local_res) = local_res else {
                         break;
                     };
@@ -2337,6 +2393,7 @@ impl AgentHarness {
                                 // Re-read once without replaying the stale button.
                                 full_uia_count += 1;
                                 last_snap = tokio::select! {
+                                    _ = self.hub.suspended() => continue 'planning,
                                     _ = self.hub.cancelled() => continue 'planning,
                                     snap = self.executor.uia.snapshot_foreground(VIEW_NODES) => snap.ok(),
                                 };
@@ -2462,6 +2519,7 @@ impl AgentHarness {
             {
                 let moves = tokio::select! {
                     biased;
+                    _ = self.hub.suspended() => continue 'planning,
                     _ = self.hub.cancelled() => {
                         exec_gate.on_cancel();
                         final_summary = "Cancelled by user.".into();
@@ -2590,6 +2648,7 @@ impl AgentHarness {
                         format!("Local · {label}"), "").with_tool("computer_chess", args));
                     let result = tokio::select! {
                         biased;
+                        _ = self.hub.suspended() => continue 'planning,
                         _ = self.hub.cancelled() => {
                             final_summary = "Cancelled by user.".into();
                             break;
@@ -2683,6 +2742,7 @@ impl AgentHarness {
                 full_uia_count += 1;
                 last_snap = tokio::select! {
                     biased;
+                    _ = self.hub.suspended() => continue 'planning,
                     _ = self.hub.cancelled() => continue 'planning,
                     snap = fresh => snap.ok(),
                 };
@@ -3899,6 +3959,14 @@ impl AgentHarness {
                 }
                 tokio::select! {
                     biased;
+                    _ = self.hub.suspended() => {
+                        stream_watcher.abort();
+                        let _ = stream_watcher.await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(250), providers.cancel_inflight(&cfg.provider),
+                        ).await;
+                        continue 'planning;
+                    }
                     _ = self.hub.cancelled() => {
                         let cancel_t0 = Instant::now();
                         let _ = emergency_release_all_inputs();
@@ -4346,6 +4414,15 @@ impl AgentHarness {
                 break;
             }
 
+            if turn_res.is_some() && (self.hub.is_suspended()
+                || turn_intent_gen != self.hub.intent_generation())
+            {
+                if !streamed_batch_reports.is_empty() {
+                    last_action_report = streamed_batch_reports.join("\n");
+                }
+                continue 'planning;
+            }
+
             let resp = match turn_res {
                 Some(Ok(mut r)) => {
                     image_dedup = next_images;
@@ -4766,12 +4843,18 @@ impl AgentHarness {
                             }
                         }
                     }
+                    if self.hub.is_suspended() || turn_intent_gen != self.hub.intent_generation() {
+                        continue 'planning;
+                    }
                     // In continuous "until I say stop" mode, keep monitoring passively instead of
                     // ending early (unless the model genuinely needs clarification from the user!).
                     if continuous_mode
                         && !self.hub.is_cancelled()
                         && !is_clarification_or_incomplete(&summary)
                     {
+                        if !self.hub.try_accept_planner_completion(turn_intent_gen, false) {
+                            continue 'planning;
+                        }
                         self.traces.push_event(
                             &run_id,
                             TraceEvent::new(
@@ -4789,6 +4872,7 @@ impl AgentHarness {
                         let args = serde_json::json!({"ms": 15000, "until_change": true});
                         let watched = tokio::select! {
                             biased;
+                            _ = self.hub.suspended() => continue 'planning,
                             _ = self.hub.cancelled() => continue,
                             Some(ev) = next_user_intent(steer_rx, &input) => {
                                 transition = agenda::route(&input, &ev);
@@ -5030,10 +5114,15 @@ impl AgentHarness {
                             continue;
                         }
                     }
-                    final_success = completion_supported(&input.text, &summary);
+                    let success = completion_supported(&input.text, &summary);
+                    let has_next_task = success && !pending.is_empty();
+                    if !self.hub.try_accept_planner_completion(turn_intent_gen, !has_next_task) {
+                        continue 'planning;
+                    }
+                    final_success = success;
                     final_quiet = quiet;
                     final_summary = summary;
-                    if final_success && !pending.is_empty() {
+                    if has_next_task {
                         transition = Some(Change::Finished);
                         continue;
                     }
@@ -5288,6 +5377,9 @@ impl AgentHarness {
                     // scroll (<0.1ms), and Blender hotkey (~25ms) saves & restores the user's
                     // physical cursor immediately so the user keeps full independent cursor control!
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
+                        if self.hub.is_suspended() {
+                            continue 'planning;
+                        }
                         // Never replay an action that already executed incrementally during streaming!
                         let step_seq = (idx + 1) as u64;
                         let step_key = ActionKey {
@@ -5602,14 +5694,14 @@ impl AgentHarness {
                                     break;
                                 }
                             }
-                            final_summary = planned
+                            let summary = planned
                                 .args
                                 .get("summary")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("Completed.")
                                 .to_string();
                             #[cfg(target_os = "linux")]
-                            if silent_voice_reply(&final_summary, spoken) {
+                            if silent_voice_reply(&summary, spoken) {
                                 silent = true;
                                 final_summary.clear();
                                 final_success = true;
@@ -5626,14 +5718,14 @@ impl AgentHarness {
                             if model_executed_actions == 0
                                 && unexecuted_done_rejects == 0
                                 && !self.hub.is_cancelled()
-                                && should_reject_unexecuted_done(&input.text, &final_summary)
+                                && should_reject_unexecuted_done(&input.text, &summary)
                             {
                                 unexecuted_done_rejects += 1;
                                 recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
                                 break;
                             }
                             if empty_canvas_rejects < 2 && !self.hub.is_cancelled()
-                                && nothing_drawn(&input.text, &final_summary, task_drew)
+                                && nothing_drawn(&input.text, &summary, task_drew)
                             {
                                 empty_canvas_rejects += 1;
                                 recovery_note = nothing_drawn_note(&input.text).into();
@@ -5642,7 +5734,7 @@ impl AgentHarness {
                             // If a canvas visual review admits an uncolored/unfinished part while we still
                             // have polish budget left, reject premature `done` and finish it cleanly!
                             let admits_unfinished = {
-                                let low = final_summary.to_ascii_lowercase();
+                                let low = summary.to_ascii_lowercase();
                                 ["remains uncolored", "still uncolored", "uncolored", "not yet colored", "still unfilled", "half finished", "still missing"]
                                     .iter()
                                     .any(|p| low.contains(p))
@@ -5654,27 +5746,33 @@ impl AgentHarness {
                             {
                                 recovery_note = format!(
                                     "You reported an unfinished part ('{}'). Finish coloring/fixing that remaining part in ONE clean batch now before calling done!",
-                                    final_summary
+                                    summary
                                 );
                                 break;
                             }
-                            if !requested_readback && needs_setting_readback(&input.text, &final_summary) {
+                            if !requested_readback && needs_setting_readback(&input.text, &summary) {
                                 requested_readback = true;
                                 recovery_note = READBACK_NOTE.into();
                                 self.traces.push_event(&run_id, TraceEvent::new(step,
                                     TraceEventKind::LocalDecision, "Check existing settings", READBACK_NOTE));
                                 break;
                             }
-                            if premature_done_rejects < 2 && !is_clarification_or_incomplete(&final_summary)
-                                && !completion_supported(&input.text, &final_summary)
+                            if premature_done_rejects < 2 && !is_clarification_or_incomplete(&summary)
+                                && !completion_supported(&input.text, &summary)
                             {
                                 premature_done_rejects += 1;
                                 recovery_note = "[VERIFY END STATE] This batch reports an intermediate result. Recheck the relevant state against the requested outcome. Do not repeat completed actions.".into();
                                 break;
                             }
-                            final_success = completion_supported(&input.text, &final_summary);
+                            let success = completion_supported(&input.text, &summary);
+                            let has_next_task = success && !pending.is_empty() && !is_placeholder_done(&summary);
+                            if !self.hub.try_accept_planner_completion(turn_intent_gen, !has_next_task) {
+                                continue 'planning;
+                            }
+                            final_success = success;
+                            final_summary = summary;
                             final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true);
-                            if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
+                            if has_next_task {
                                 transition = Some(Change::Finished);
                                 continue 'planning;
                             }
@@ -5954,6 +6052,7 @@ impl AgentHarness {
                             self.set_status_text("Tapping the cookie · Stop to interrupt");
                             let repeated = tokio::select! {
                                 biased;
+                                _ = self.hub.suspended() => continue 'planning,
                                 _ = self.hub.cancelled() => {
                                     exec_gate.on_cancel();
                                     final_summary = "Cancelled by user.".into();
@@ -5985,6 +6084,9 @@ impl AgentHarness {
                         let observe_after = step_needs_observe[idx];
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom");
                         let action_started = Instant::now();
+                        if self.hub.is_suspended() {
+                            continue 'planning;
+                        }
                         let exec_res = {
                             let exec_fut = self.executor.execute_batch_step(
                                 &planned.tool,
@@ -6000,6 +6102,7 @@ impl AgentHarness {
                             loop {
                                 tokio::select! {
                                     biased;
+                                    _ = self.hub.suspended() => continue 'planning,
                                     _ = self.hub.cancelled() => {
                                         let cancel_t0 = Instant::now();
                                         let _ = emergency_release_all_inputs();
@@ -6050,6 +6153,9 @@ impl AgentHarness {
                                 }
                             }
                         };
+                        if self.hub.is_suspended() {
+                            continue 'planning;
+                        }
                         let Some(exec_res) = exec_res else {
                             break;
                         };
@@ -6229,6 +6335,7 @@ impl AgentHarness {
                                 if !observe_after && !key_frame_batch && needs_input_settle(in_static_canvas, &exec.tool) {
                                     // Retain focus/shortcut barriers, skip them after completed pointer strokes.
                                     tokio::select! {
+                                        _ = self.hub.suspended() => continue 'planning,
                                         _ = self.hub.cancelled() => { let _ = emergency_release_all_inputs(); }
                                         _ = tokio::time::sleep(Duration::from_millis(30)) => {}
                                     }
@@ -6704,6 +6811,106 @@ impl AgentHarness {
             transcript,
             restored_at: None,
         })
+    }
+
+    async fn wait_for_human_resume(
+        &self,
+        cfg: &AppConfig,
+        active: &SteerEvent,
+        target: Option<&buadive_uia::WindowInfo>,
+        steer_rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+    ) -> Option<(UiSnapshot, ChatImage)> {
+        let mut message = "Paused for human takeover. Say Continue or choose Resume.";
+        loop {
+            {
+                let mut status = self.live_status.write();
+                status.human_suspended = true;
+                status.activity = Activity::Watching;
+                status.status_text = message.into();
+                status.tool_caption = None;
+                status.action_flash = None;
+            }
+            let event = tokio::select! {
+                biased;
+                _ = self.hub.cancelled() => return None,
+                event = steer_rx.recv() => match event {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        self.hub.request_cancel();
+                        return None;
+                    }
+                },
+            };
+            if event.is_user_intent() && matches!(agenda::route(active, &event), Some(Change::Stop)) {
+                self.hub.request_cancel();
+                return None;
+            }
+            if !event.is_user_intent() || !event.is_final
+                || !matches!(event.text.trim().trim_end_matches(['.', '!', '?']).to_ascii_lowercase().as_str(), "continue" | "resume")
+                || !self.hub.resume_takeover()
+            {
+                continue;
+            }
+            let capture = async {
+                let target = target?;
+                let matches_target = |window: &buadive_uia::WindowInfo| {
+                    window.hwnd != 0 && window.hwnd == target.hwnd
+                        && window.process_name == target.process_name && window.title == target.title
+                        && !cfg.is_app_excluded(&window.process_name, &window.title)
+                        && !buadive_uia::is_self_window(window)
+                };
+                let mut snapshot = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok()?;
+                // Clicking Resume can foreground Dive itself. Restore only the verified original window.
+                if event.source == SteerSource::TextFinal && buadive_uia::is_self_window(&snapshot.window) {
+                    let windows = self.executor.uia.list_windows().await.ok()?;
+                    if !windows.iter().any(matches_target) || self.hub.is_suspended() || self.hub.is_cancelled() {
+                        return None;
+                    }
+                    self.executor.focus_hwnd(target.hwnd).ok()?;
+                    snapshot = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok()?;
+                }
+                if !matches_target(&snapshot.window) {
+                    return None;
+                }
+                let hwnd = snapshot.window.hwnd;
+                let shot = tokio::task::spawn_blocking(move || {
+                    let before = buadive_cursor::foreground_window_rect().filter(|rect| rect.0 == hwnd)?;
+                    let shot = buadive_cursor::capture_screenshot(
+                        buadive_cursor::ScreenResolution::P480,
+                        buadive_cursor::ScreenshotScope::Window,
+                        &[],
+                    ).ok()?;
+                    (buadive_cursor::foreground_window_rect() == Some(before)).then_some(shot)
+                }).await.ok()??;
+                let transform = crate::executor::ShotTransform {
+                    orig_left: shot.orig_left,
+                    orig_top: shot.orig_top,
+                    orig_width: shot.orig_width,
+                    orig_height: shot.orig_height,
+                    img_width: shot.img_width as i32,
+                    img_height: shot.img_height as i32,
+                };
+                let image = ChatImage { mime_type: shot.mime_type, base64_data: shot.base64_data };
+                Some((snapshot, image, transform))
+            };
+            let observed = tokio::select! {
+                biased;
+                _ = self.hub.cancelled() => return None,
+                _ = self.hub.suspended() => {
+                    message = "Paused for human takeover. Say Continue or choose Resume.";
+                    continue;
+                }
+                observed = capture => observed,
+            };
+            if let Some((snapshot, image, transform)) = observed.filter(|_| !self.hub.is_suspended()) {
+                *self.executor.last_shot.lock() = Some(transform);
+                self.live_status.write().human_suspended = false;
+                return Some((snapshot, image));
+            }
+            self.hub.request_takeover();
+            message = "Return to the task's window, then choose Resume. Stop to discard the task.";
+        }
     }
 
     fn record_snapshot_visit(&self, snap: &UiSnapshot) {

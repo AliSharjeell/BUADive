@@ -1,7 +1,7 @@
 use crate::AppCommand;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Notify};
 
@@ -531,6 +531,10 @@ pub fn pointing_question(request: &str) -> bool {
     .any(|phrase| words.strip_prefix(phrase).is_some_and(|tail| tail.is_empty() || tail.starts_with(' ')))
 }
 
+const TAKEOVER_IDLE: u8 = 0;
+const TAKEOVER_ARMED: u8 = 1;
+const TAKEOVER_SUSPENDED: u8 = 2;
+
 type PointReader = dyn Fn(&str) -> Option<(i32, i32, isize)> + Send + Sync;
 
 type QuestionHandler = Arc<dyn Fn(&SteerEvent) -> bool + Send + Sync>;
@@ -547,6 +551,8 @@ pub struct SteeringHub {
     intent_generation: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
+    takeover: Arc<AtomicU8>,
+    takeover_notify: Arc<Notify>,
     #[cfg(target_os = "linux")]
     task_active: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
@@ -575,6 +581,8 @@ impl SteeringHub {
             intent_generation: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
+            takeover: Arc::new(AtomicU8::new(TAKEOVER_IDLE)),
+            takeover_notify: Arc::new(Notify::new()),
             #[cfg(target_os = "linux")]
             task_active: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
@@ -715,6 +723,65 @@ impl SteeringHub {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn arm_takeover(&self) {
+        self.takeover.store(TAKEOVER_ARMED, Ordering::Release);
+    }
+
+    pub fn disarm_takeover(&self) {
+        self.takeover.store(TAKEOVER_IDLE, Ordering::Release);
+    }
+
+    pub fn request_takeover(&self) -> bool {
+        if self.is_cancelled()
+            || self.takeover.compare_exchange(
+                TAKEOVER_ARMED, TAKEOVER_SUSPENDED, Ordering::AcqRel, Ordering::Acquire,
+            ).is_err()
+        {
+            return false;
+        }
+        self.bump_intent_generation();
+        self.takeover_notify.notify_waiters();
+        true
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.takeover.load(Ordering::Acquire) == TAKEOVER_SUSPENDED
+    }
+
+    /// Accept a planner completion only if its intent still owns execution. The
+    /// atomic update orders completion against a simultaneous human takeover.
+    /// A terminal reply disarms takeover before the harness publishes it.
+    pub fn try_accept_planner_completion(&self, generation: u64, ends_run: bool) -> bool {
+        self.takeover
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                if state == TAKEOVER_SUSPENDED
+                    || self.is_cancelled()
+                    || self.intent_generation() != generation
+                {
+                    return None;
+                }
+                Some(if ends_run { TAKEOVER_IDLE } else { state })
+            })
+            .is_ok()
+    }
+
+    pub fn resume_takeover(&self) -> bool {
+        !self.is_cancelled()
+            && self.takeover.compare_exchange(
+                TAKEOVER_SUSPENDED, TAKEOVER_ARMED, Ordering::AcqRel, Ordering::Acquire,
+            ).is_ok()
+    }
+
+    pub async fn suspended(&self) {
+        loop {
+            let notified = self.takeover_notify.notified();
+            if self.is_suspended() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -858,6 +925,60 @@ fn casual_pointing_and_unrelated_requests() {
     ] {
         assert!(!pointing_question(text), "{text}");
     }
+}
+
+#[tokio::test]
+async fn takeover_wakes_execution_without_cancelling_the_task() {
+    let hub = SteeringHub::new();
+    assert!(!hub.request_takeover());
+    hub.arm_takeover();
+    let epoch = hub.cancel_epoch();
+    let generation = hub.intent_generation();
+    let waiter = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.suspended().await }
+    });
+    assert!(hub.request_takeover());
+    waiter.await.unwrap();
+    assert!(hub.is_suspended());
+    assert_eq!(hub.cancel_epoch(), epoch);
+    assert_eq!(hub.intent_generation(), generation + 1);
+    assert!(!hub.request_takeover());
+    assert!(hub.resume_takeover());
+    assert!(!hub.is_suspended());
+    assert_ne!(hub.intent_generation(), generation);
+
+    assert!(hub.request_takeover());
+    hub.request_cancel();
+    assert!(!hub.resume_takeover());
+    hub.disarm_takeover();
+    assert!(!hub.is_suspended());
+}
+
+#[tokio::test]
+async fn late_planner_completion_cannot_finish_a_suspended_or_resumed_task() {
+    let hub = SteeringHub::new();
+    hub.arm_takeover();
+    let stale_generation = hub.intent_generation();
+    let (reply, received) = tokio::sync::oneshot::channel();
+    let planner = tokio::spawn({
+        let hub = hub.clone();
+        async move {
+            received.await.unwrap();
+            hub.try_accept_planner_completion(stale_generation, true)
+        }
+    });
+    assert!(hub.request_takeover());
+    reply.send(()).unwrap();
+    assert!(!planner.await.unwrap());
+    assert!(hub.is_suspended());
+    assert!(hub.resume_takeover());
+    assert!(!hub.try_accept_planner_completion(stale_generation, true));
+
+    let current_generation = hub.intent_generation();
+    assert!(hub.try_accept_planner_completion(current_generation, false));
+    assert!(hub.try_accept_planner_completion(current_generation, true));
+    assert!(!hub.request_takeover());
 }
 
 #[test]

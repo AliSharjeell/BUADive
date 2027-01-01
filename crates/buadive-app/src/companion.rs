@@ -1213,6 +1213,13 @@ impl CompanionState {
             return;
         }
         use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
+        #[cfg(target_os = "macos")]
+        {
+            let voice = &mut self.cfg_snapshot.voice;
+            if voice.narrate_task_execution.is_none() {
+                voice.narrate_task_execution = Some(voice.narrates_task_execution());
+            }
+        }
         let mode = if enabled { Conversational } else { Silent };
         self.cfg_snapshot.voice.feedback_mode = mode;
         #[cfg(target_os = "linux")]
@@ -1220,17 +1227,21 @@ impl CompanionState {
             self.cfg_snapshot.voice.codex_task_replies = false;
         }
         if let Some(deps) = &self.deps {
-            deps.voice.speech_guard().set_mode(mode);
-            #[cfg(target_os = "macos")]
-            if enabled {
-                crate::tts::warm_action_voice(
-                    &deps.runtime,
-                    &deps.voice,
-                    self.cfg_snapshot.voice.always_listening,
-                );
-            }
+            deps.voice.speech_guard().set_mode(self.cfg_snapshot.voice.speech_guard_mode());
         }
         self.commit_config(true);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn narrate_task_execution(&mut self, enabled: bool) {
+        self.cfg_snapshot.voice.narrate_task_execution = Some(enabled);
+        self.commit_config(true);
+        if let Some(deps) = &self.deps {
+            deps.voice.speech_guard().set_mode(self.cfg_snapshot.voice.speech_guard_mode());
+            if enabled {
+                crate::tts::warm_action_voice(&deps.runtime, &deps.voice, &deps.config);
+            }
+        }
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -3291,6 +3302,19 @@ mod tests {
         }
     }
 
+    fn scroll_voice_control_into_view(rt: &mut rune::Runtime<CompanionState>, role: &str, name: &str) {
+        let [_, y, _, height] = rt.find_by_role(role, name).unwrap().rect;
+        let viewport = rt.elements().into_iter()
+            .find(|element| element.key.as_deref() == Some("settings-content-1"))
+            .expect("missing Voice settings scroll viewport");
+        let [left, top, width, viewport_height] = viewport.rect;
+        if y + height > top + viewport_height {
+            let center = top + viewport_height / 2.;
+            rt.wheel(left + width / 2., center, center - (y + height / 2.));
+            rt.frame(0.25);
+        }
+    }
+
     #[test]
     fn welcome_switches_to_an_already_signed_in_provider() {
         let mut state = CompanionState::preview_demo();
@@ -3335,6 +3359,9 @@ mod tests {
             state.settings_page = page;
             let mut rt = preview_runtime(state, (1140., 720.), 1.);
             rt.frame(0.);
+            if page == 1 {
+                scroll_voice_control_into_view(&mut rt, "combobox", label);
+            }
             rt.click_by_role("combobox", label);
             rt.frame(0.25);
             assert!(rt.elements().iter().any(|e| e.role == "listbox"), "{label}");
@@ -3499,17 +3526,33 @@ mod tests {
                 rt.state.cfg_snapshot.voice.feedback_mode = Conversational;
             }
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+            #[cfg(target_os = "macos")]
+            {
+                assert!(!rt.state.cfg_snapshot.voice.narrates_task_execution());
+                rt.frame(0.3);
+                rt.click("sw-narrate-tasks");
+                assert!(rt.state.cfg_snapshot.voice.narrates_task_execution());
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+                rt.frame(0.3);
+                rt.click("sw-read-replies");
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+                assert!(rt.state.cfg_snapshot.voice.narrates_task_execution());
+                assert_eq!(rt.state.cfg_snapshot.voice.speech_guard_mode(), Conversational);
+                rt.frame(0.3);
+                rt.click("sw-narrate-tasks");
+                assert_eq!(rt.state.cfg_snapshot.voice.speech_guard_mode(), Silent);
+            }
             #[cfg(target_os = "linux")]
             {
                 assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
                 rt.frame(0.3);
                 rt.click("sw-codex-task-replies");
                 assert!(rt.state.cfg_snapshot.voice.codex_task_replies);
+                rt.frame(0.3);
+                rt.click("sw-read-replies");
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+                assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
             }
-            rt.frame(0.3);
-            rt.click("sw-read-replies");
-            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
-            assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
         }
     }
 
@@ -3534,23 +3577,16 @@ mod tests {
             "Moonshine must be retired out of primary chips into Legacy models dropdown"
         );
         // Selecting Moonshine via the Legacy models dropdown still works cleanly.
+        scroll_voice_control_into_view(&mut rt, "combobox", "Legacy models");
         rt.click_by_role("combobox", "Legacy models");
         rt.frame(0.25);
         rt.click_by_role("option", "Moonshine Medium (English) · Retired");
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
-        // Clicking Cohere switches right back to main.
-        let cohere_key = format!("speech-{}", SpeechModel::Cohere2Nano.file_name());
-        let mut clicked = false;
-        for _ in 0..12 {
-            if rt.try_click(&cohere_key).is_ok() {
-                clicked = true;
-                break;
-            }
-            rt.wheel(800., 550., -180.);
-            rt.frame(0.016);
-        }
-        assert!(clicked, "Cohere chip must be reachable by scrolling the Voice settings");
+        // Selecting a model changes the speech banner and can move the controls below the viewport.
+        let name = welcome::speech_label(UiLanguage::English, SpeechModel::Cohere2Nano);
+        scroll_voice_control_into_view(&mut rt, "button", name);
+        rt.click_by_role("button", name);
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
@@ -3581,16 +3617,9 @@ mod tests {
                 "Qwen3-ASR chip overflows window {size:?}: {:?}",
                 chip.rect
             );
-            let mut clicked = false;
-            for _ in 0..16 {
-                if rt.try_click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)").is_ok() {
-                    clicked = true;
-                    break;
-                }
-                rt.wheel(size.0 * 0.7, size.1 * 0.6, -180.);
-                rt.frame(0.016);
-            }
-            assert!(clicked, "Qwen3-ASR chip must be reachable by scrolling at {size:?}");
+            let name = "Qwen3-ASR (Chinese, Indonesian + English)";
+            scroll_voice_control_into_view(&mut rt, "button", name);
+            rt.click_by_role("button", name);
             assert_eq!(rt.state.speech_model, SpeechModel::Qwen3Asr);
         }
     }

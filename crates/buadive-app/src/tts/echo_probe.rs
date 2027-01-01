@@ -94,7 +94,7 @@ async fn macos_echo_probe() -> Result<()> {
             tracing::info!(target: "buadive_echo_probe", %trial, text = REPLY, "starting system playback");
             let result = if trial == "guarded" {
                 ensure!(guard.begin_utterance(REPLY, 0).is_some(), "Speech guard is disabled");
-                let result = speak_on_mac(REPLY, interrupted(guard)).await;
+                let result = speak_on_mac(REPLY, interrupted(guard, || true)).await;
                 tracing::info!(target: "buadive_echo_probe", cancelled = !guard.is_speaking(), "existing guard ended playback");
                 guard.finish_utterance();
                 result

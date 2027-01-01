@@ -427,6 +427,7 @@ dependencies = [
  "ring",
  "rune",
  "rune-kit",
+ "rune-shell",
  "rune-theme-opencode",
  "semver",
  "serde",
