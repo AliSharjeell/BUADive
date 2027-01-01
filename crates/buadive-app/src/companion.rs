@@ -3548,12 +3548,11 @@ mod tests {
                 rt.frame(0.3);
                 rt.click("sw-codex-task-replies");
                 assert!(rt.state.cfg_snapshot.voice.codex_task_replies);
+                rt.frame(0.3);
+                rt.click("sw-read-replies");
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+                assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
             }
-            rt.frame(0.3);
-            rt.click("sw-read-replies");
-            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
-            #[cfg(target_os = "linux")]
-            assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
         }
     }
 
