@@ -84,6 +84,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         }
         SpeechModel::WhisperTurkish => "Turkish (Türkçe), runs locally",
         SpeechModel::WhisperBengali => "Bengali (Bangladesh), runs locally",
+        SpeechModel::WhisperHebrew => "Hebrew, runs locally (845 MB download)",
         SpeechModel::ParakeetUltra => "Romanian + 24 European languages, runs locally",
         SpeechModel::Moonshine => "Legacy English model (retired — Cohere 2 Nano recommended)",
         SpeechModel::TinyAsrEnglish => "English with Telegram's TinyASR, small and fast on any CPU",

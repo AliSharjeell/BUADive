@@ -245,7 +245,34 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(in crate::companion) fn has_hebrew_voice() -> bool {
+    buadive_voice::windows_voice::spoken_languages().iter().any(|language| language == "he")
+}
+
+/// Hebrew replies use a voice installed in Windows, with or without the English Piper voice.
+#[cfg(all(windows, target_arch = "x86_64"))]
 fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    let lang = s.lang();
+    let on = s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent;
+    let mut block = col().w_full().gap(6.).child(english_replies(s, k, stack));
+    if s.hebrew_voice && !matches!(s.speech_pack, SpeechPack::Ready) {
+        block = block.child(toggle_row(
+            tr(lang, "Read Hebrew replies aloud"),
+            tr(lang, "Uses the Hebrew voice installed in Windows. Say “שקט” to silence it."),
+            on, "sw-read-hebrew", move |s| s.read_replies(!on), k,
+        ));
+    } else if s.speech_model == SpeechModel::WhisperHebrew {
+        block = block.child(field_label(tr(lang, if s.hebrew_voice {
+            "Hebrew replies use the Hebrew voice installed in Windows. Say “שקט” to silence it."
+        } else {
+            "To hear Hebrew replies, add a Hebrew voice under Windows Settings → Time & language → Speech → Add voices."
+        })));
+    }
+    block
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn english_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let lang = s.lang();
     let on = s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent;
     if matches!(s.speech_pack, SpeechPack::Ready) {

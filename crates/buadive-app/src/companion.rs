@@ -345,6 +345,9 @@ pub struct CompanionState {
     confirm_delete: Option<crate::install::storage::Downloaded>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     speech_pack: SpeechPack,
+    /// Windows can read Hebrew replies aloud
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    hebrew_voice: bool,
     onejev_installing: Option<u8>,
     onejev_error: Option<String>,
     reflex_installing: Option<u8>,
@@ -437,6 +440,8 @@ impl CompanionState {
             setup_error: None,
             downloads: crate::install::storage::downloaded(),
             confirm_delete: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            hebrew_voice: settings::voice::has_hebrew_voice(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             speech_pack: if crate::install::piper::directory().is_ok_and(|p| crate::install::piper::ready(&p)) {
                 SpeechPack::Ready
@@ -603,6 +608,8 @@ impl CompanionState {
             setup_error: None,
             downloads: Vec::new(),
             confirm_delete: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            hebrew_voice: false,
             #[cfg(all(windows, target_arch = "x86_64"))]
             speech_pack: SpeechPack::Missing,
             onejev_installing: None,
@@ -3405,6 +3412,14 @@ mod tests {
         {
             use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
             assert!(rt.find("install-piper").is_some());
+            assert!(rt.find("sw-read-hebrew").is_none());
+            rt.update(|s, _| s.hebrew_voice = true);
+            rt.frame(0.3);
+            rt.click("sw-read-hebrew");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+            rt.frame(0.3);
+            rt.click("sw-read-hebrew");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
             rt.update(|s, _| s.speech_pack = SpeechPack::Ready);
             rt.frame(0.3);
             rt.click("sw-read-replies");

@@ -144,12 +144,12 @@ Open **Settings → Voice → Voice and pointer**. Point at a button, label or w
 
 - **Start and stop:** **Alt+Shift+Space** toggles the mic (change it under **Settings → Controls**). **Esc** or the square on the notch stops a run.
 - **Hold to talk** (Windows and macOS): hold the shortcut, speak, release.
-- **Hey Dive** (off by default): say “Hey Dive, what does this mean?” to start hands-free. Other greetings work too, such as “Bonjour Dive” or “你好 Dive”.
+- **Hey Dive** (off by default): say “Hey Dive, what does this mean?” to start hands-free. Other greetings work too, such as “Bonjour Dive”, “你好 Dive” or “היי דייב”.
 - **Steer mid-task:** “make it red”, “scratch that”, “don't do the previous task”, “after that, open Maps”.
 - **Interrupt and come back:** say “Open Calculator” while it is drawing. It does that, checks the screen, then finishes the drawing.
 - **Control the app:** “stop listening”, “hide the notch”, “show the notch”, “open BUA Dive”.
 - **Dive Lens:** **Alt+Shift+L** pins the spot under your pointer, so you can ask about it or act on it.
-- **Read replies aloud** (off by default): a local Piper voice on Windows x64, built-in voices on macOS. Say “quiet” to stop it.
+- **Read replies aloud** (off by default): a local Piper voice on Windows x64, built-in voices on macOS. On Windows, replies in Hebrew, Arabic or Russian use a voice installed under **Windows Settings → Time & language → Speech**. Say “quiet” (or “שקט”) to stop it.
 - **Filter other voices** (experimental): record your voice and it tries to ignore everyone else. It is not a security check.
 
 ## Languages
@@ -167,6 +167,7 @@ Speech is transcribed on your computer. **Cohere Transcribe 2 Nano** (14 languag
 | Indonesian | Qwen3-ASR | “Berhenti”, “Batalkan” |
 | Romanian | Parakeet Ultra | “Oprește”, “Deschide calculatorul” |
 | Turkish | Whisper Medium, TinyASR | “dur”, “hesap makinesini aç” |
+| Hebrew | ivrit.ai Whisper Turbo (845 MiB, Hebrew only, best with a GPU) | “עצור”, “תפתח את המחשבון” |
 | Bengali | Whisper Medium, Indic-Transcribe-Flex, TinyASR | “থামো”, “নতুন ট্যাব” |
 | Urdu | Whisper Small | |
 | Sindhi | Whisper Small Sindhi (the text appears at each pause) | |

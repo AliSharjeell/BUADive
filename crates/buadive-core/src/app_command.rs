@@ -1,5 +1,5 @@
 //! Spoken or typed commands that control BUA Dive itself, in English, Indonesian, Romanian,
-//! French, Russian and Chinese.
+//! French, Hebrew, Russian and Chinese.
 //!
 //! Only an utterance made up entirely of known commands and polite filler matches, so "stop
 //! listening to music" and "hide the notch and open YouTube" still go to the model.
@@ -120,6 +120,17 @@ static PHRASES: LazyLock<Vec<(String, AppCommand)>> = LazyLock::new(|| {
     for phrase in ["shush", "quiet", "be quiet", "stop speaking", "stop reading aloud"] {
         out.push((phrase.into(), StopSpeaking));
     }
+    // Hebrew, for men and women. "תכבה את המיקרופון" often means the one in a call, so it needs "שלך".
+    for (command, phrases) in [
+        (StopListening, &["תפסיק להקשיב", "תפסיקי להקשיב", "להפסיק להקשיב", "אל תקשיב", "אל תקשיבי",
+            "תכבה את המיקרופון שלך", "תכבי את המיקרופון שלך"][..]),
+        (HideOutput, &["תסתיר את התשובה", "תסתירי את התשובה", "הסתר את התשובה", "סיימתי לקרוא"]),
+        (StopSpeaking, &["שקט", "ששש", "שש", "בשקט", "תהיה בשקט", "תהיי בשקט", "שתוק", "שתקי", "תשתוק", "תשתקי",
+            "תפסיק לדבר", "תפסיקי לדבר", "תפסיק להקריא", "תפסיקי להקריא"]),
+        (OpenWindow, &["תפתח את ההגדרות שלך", "תפתחי את ההגדרות שלך", "תפתח את bua dive", "תפתחי את bua dive"]),
+    ] {
+        out.extend(phrases.iter().map(|phrase| (phrase.to_string(), command)));
+    }
     out
 });
 
@@ -134,6 +145,7 @@ const LEADING: &[&str] = &[
     "te rog", "va rog", "poti sa", "hai", "si", "apoi", "acum",
     "tu peux", "peux tu", "est ce que tu peux", "sil te plait", "stp", "svp", "et", "puis", "ensuite", "maintenant", "bon", "alors",
     "faut", "il faut", "essaie de",
+    "בבקשה", "אתה יכול", "את יכולה", "אוקי", "עכשיו",
 ];
 const TRAILING: &[&str] = &[
     "please", "now", "right now", "for now", "for me", "for a while", "for a bit", "anymore",
@@ -142,6 +154,7 @@ const TRAILING: &[&str] = &[
     "makasih", "terima kasih",
     "te rog", "va rog", "acum", "un pic", "putin", "din nou", "mersi", "multumesc",
     "sil te plait", "sil vous plait", "stp", "svp", "maintenant", "un peu", "pour linstant", "encore", "merci",
+    "בבקשה", "עכשיו", "רגע", "תודה",
 ];
 
 struct Scan {
@@ -161,7 +174,7 @@ fn longest<'a>(text: &str, entries: impl Iterator<Item = &'a str>) -> Option<usi
 }
 
 fn scan(raw: &str) -> Scan {
-    let text = crate::french::fold(&crate::romanian::fold(raw)).replace(['\'', '’'], "");
+    let text = crate::french::fold(&crate::romanian::fold(&crate::hebrew::plain(raw))).replace(['\'', '’'], "");
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let mut rest = words.join(" ");
     let mut commands = Vec::new();
@@ -261,6 +274,9 @@ mod tests {
             ("Nu mai asculta și ascunde notch-ul", vec![StopListening, HideNotch]),
             ("Arată notch-ul din nou", vec![ShowNotch]),
             ("Deschide BUA Dive", vec![OpenWindow]),
+            ("תפסיקי להקשיב בבקשה.", vec![StopListening]),
+            ("שֶׁקֶט!", vec![StopSpeaking]),
+            ("תסתיר את התשובה", vec![HideOutput]),
             ("Arrête d'écouter.", vec![StopListening]),
             ("Arrête de m’écouter, s'il te plaît", vec![StopListening]),
             ("N'écoute plus", vec![StopListening]),
@@ -316,6 +332,8 @@ mod tests {
             "Ascunde bara de activități",
             "Ascunde notch-ul și deschide YouTube",
             "Arrête d'écouter la musique",
+            "תפסיק להקשיב למוזיקה",
+            "תכבה את המיקרופון",
             "Coupe le micro",
             "Écoute",
             "Cache la barre des tâches",
