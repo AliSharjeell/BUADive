@@ -14,6 +14,7 @@ mod companion;
 mod instance;
 mod mcp;
 mod notch;
+mod remote;
 mod startup;
 #[cfg(target_os = "linux")]
 mod voice_route;
@@ -461,6 +462,12 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
+    let phone_cursor = cursor.clone();
+    rt.spawn(async move {
+        if let Err(e) = remote::serve_if_configured(phone_cursor).await {
+            tracing::error!("phone remote is off: {e:#}");
+        }
+    });
     let providers = ProviderEngine::new();
     providers.set_startup_notify(|| notch::wake());
     let watcher = UiaEventWatcher::start(

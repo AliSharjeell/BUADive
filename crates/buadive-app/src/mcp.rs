@@ -361,7 +361,7 @@ pub fn parse_http_request_full(raw: &[u8]) -> Option<ParsedHttpRequest> {
     })
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
