@@ -112,9 +112,29 @@ fn is_official_openai_base(base: &str) -> bool {
 }
 
 /// Third-party OpenAI-compatible gateways often reject `reasoning_effort: "none"`; omit it
-/// on remote non-OpenAI hosts when effort is `None` while keeping it on official OpenAI.
-fn should_send_openai_reasoning_effort(base: &str, effort: ReasoningEffort) -> bool {
-    effort != ReasoningEffort::None || is_official_openai_base(base) || is_local_loopback_url(base)
+/// on remote non-OpenAI hosts when effort is `None` except on models verified to accept it
+/// (e.g. Cerebras Inkling / Qwen) or when effort is already a positive level.
+fn should_send_openai_reasoning_effort(base: &str, model: &str, effort: ReasoningEffort) -> bool {
+    effort != ReasoningEffort::None
+        || is_official_openai_base(base)
+        || allows_cerebras_none_effort(base, model)
+        || is_local_loopback_url(base)
+}
+
+/// Cerebras accepts `reasoning_effort: "none"` for Inkling (`inkling-*`) and Qwen (`qwen-*`) models,
+/// returning `reasoning_tokens: 0`. Cerebras `gpt-oss-120b` rejects `"none"` with HTTP 400
+/// ("Supported values are 'low', 'medium', and 'high'"), so `"none"` stays suppressed for it.
+fn allows_cerebras_none_effort(base: &str, model: &str) -> bool {
+    let is_cerebras = reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "api.cerebras.ai" || h.ends_with(".cerebras.ai"));
+    if !is_cerebras {
+        return false;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    let leaf = m.rsplit('/').next().unwrap_or(&m);
+    leaf.starts_with("inkling") || leaf.starts_with("qwen")
 }
 
 /// Normalizes a Gemini base URL so pasting `.../v1beta` or `.../v1beta/models` never
@@ -428,11 +448,16 @@ impl WarmByokClient {
             "stream": true
         });
         if is_openai_reasoning_model(&req.model) {
-            if should_send_openai_reasoning_effort(&base, req.effort) {
+            if should_send_openai_reasoning_effort(&base, &req.model, req.effort) {
                 body["reasoning_effort"] = json!(openai_reasoning_effort(&req.model, req.effort));
             }
             if req.effort == ReasoningEffort::None {
                 body["max_completion_tokens"] = json!(byok_max_output_tokens(&req.prompt));
+                if allows_cerebras_none_effort(&base, &req.model) {
+                    // On Cerebras Inkling at effort "none" without a JSON constraint, content is often
+                    // free-form English plan prose; json_object keeps BUADive's text-JSON protocol parseable.
+                    body["response_format"] = json!({"type": "json_object"});
+                }
             }
         } else {
             body["temperature"] = json!(0.1);
@@ -1083,6 +1108,7 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
         || leaf.starts_with("o4")
         || leaf.starts_with("gpt-5")
         || leaf.starts_with("gpt-6")
+        || leaf.starts_with("inkling")
 }
 
 fn byok_max_output_tokens(prompt: &str) -> u32 {
@@ -2122,9 +2148,14 @@ mod tests {
         assert!(is_openai_reasoning_model("openai/gpt-5.4-mini"));
         assert!(is_openai_reasoning_model("o3-mini"));
         assert!(!is_openai_reasoning_model("llama-3.3-70b"));
-        assert!(should_send_openai_reasoning_effort("https://api.openai.com/v1", ReasoningEffort::None));
-        assert!(!should_send_openai_reasoning_effort("https://openrouter.ai/api/v1", ReasoningEffort::None));
-        assert!(should_send_openai_reasoning_effort("https://openrouter.ai/api/v1", ReasoningEffort::Low));
+        assert!(is_openai_reasoning_model("inkling-2-small"));
+        assert!(should_send_openai_reasoning_effort("https://api.openai.com/v1", "gpt-5.4-mini", ReasoningEffort::None));
+        assert!(!should_send_openai_reasoning_effort("https://openrouter.ai/api/v1", "inkling-2-small", ReasoningEffort::None));
+        assert!(should_send_openai_reasoning_effort("https://openrouter.ai/api/v1", "inkling-2-small", ReasoningEffort::Low));
+        assert!(should_send_openai_reasoning_effort("https://api.cerebras.ai/v1", "inkling-2-small", ReasoningEffort::None));
+        assert!(should_send_openai_reasoning_effort("https://api.cerebras.ai/v1", "qwen-3.8-27b", ReasoningEffort::None));
+        assert!(!should_send_openai_reasoning_effort("https://api.cerebras.ai/v1", "gpt-oss-120b", ReasoningEffort::None));
+        assert!(!allows_cerebras_none_effort("https://api.cerebras.ai.evil.com/v1", "inkling-2-small"));
     }
 
     #[test]
