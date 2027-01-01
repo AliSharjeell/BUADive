@@ -783,6 +783,20 @@ fn find_handy_q8_nemotron() -> Option<String> {
     None
 }
 
+/// True when a base URL points at this computer (Ollama, LM Studio and the like).
+pub fn is_local_url(url: &str) -> bool {
+    let Some((_, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "::1")
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ByokConfig {
     #[serde(default, skip_serializing)]
@@ -1534,6 +1548,7 @@ mod tests {
         assert!(!cfg.saves_model_requests());
         cfg.stuck_escalation_model = "deep-model".into();
         assert_eq!(cfg.strong_model(), "deep-model");
+
     }
 
     #[test]
