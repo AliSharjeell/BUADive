@@ -1,28 +1,33 @@
-<div align="center">
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.png">
+    <img src="assets/wordmark-light.png" width="340" alt="BUA Dive">
+  </picture>
+</h1>
 
-<img src="assets/cursor.png" width="60" alt="">
+<p align="center">
+  <a href="https://github.com/AliSharjeell/BUADive/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/AliSharjeell/BUADive/ci.yml?branch=main&event=push&label=CI&logo=github" alt="CI status"></a>
+  <a href="https://github.com/AliSharjeell/BUADive/releases/latest"><img src="https://img.shields.io/github/v/release/AliSharjeell/BUADive?color=orange" alt="Latest release"></a>
+  <a href="https://github.com/AliSharjeell/BUADive/releases"><img src="https://img.shields.io/github/downloads/AliSharjeell/BUADive/total" alt="Downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/AliSharjeell/BUADive" alt="MIT license"></a>
+  <a href="#install-on-windows-x64"><img src="https://img.shields.io/badge/Windows-x64-0078D4" alt="Windows x64"></a>
+  <a href="#install-on-macos"><img src="https://img.shields.io/badge/macOS-14%2B-000000?logo=apple" alt="macOS 14 or later"></a>
+  <a href="#install-on-linux"><img src="https://img.shields.io/badge/Linux-x64%20%7C%20arm64-555555?logo=linux&logoColor=white" alt="Linux x64 and arm64"></a>
+</p>
 
-# BUA Dive
+<p align="center"><b>An ultra-fast computer-use agent for Windows, macOS and Linux, built in Rust.</b></p>
 
-**An ultra-fast computer-use agent for Windows, macOS and Linux, built in Rust.**
+<p align="center">
+  <a href="https://youtu.be/T0ufoQ_AD7Q"><img src="assets/bua-dive-demo.gif" width="880" alt="BUA Dive performing desktop tasks in real time with Gemini Pro Helium Low"></a>
+  <br>
+  <sub>Recorded with Gemini Pro Helium Low. The montage includes cuts, but all footage plays at real-time speed. <a href="https://youtu.be/T0ufoQ_AD7Q"><b>Watch the full demo on YouTube</b></a></sub>
+</p>
 
-**Completely free to use with your existing subscriptions.** BUA Dive adds no subscription fee or per-task charge.
+**Completely free to use with your existing subscriptions.** BUA Dive adds no subscription fee or per-task charge. Speak while it works. Change your mind mid-task. See every move.
 
-Speak while it works. Change your mind mid-task. See every move.
+Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “and”, BUA Dive can already be opening YouTube. Then say **“actually, make it about ownership”** and the same run changes course. Press **Alt+Shift+Space** to talk, or just type. **Esc** stops it.
 
-[Windows](#install-on-windows-x64) · [macOS](#install-on-macos) · [Linux](#install-on-linux) · [Model Guide](MODELS.md) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks) · [Dive 5 Roadmap](DIVE5.md)
-
-<img src="assets/bua-dive-demo.gif" width="880" alt="BUA Dive performing desktop tasks in real time with Gemini Pro Helium Low">
-
-<sub>Recorded with Gemini Pro Helium Low. The montage includes cuts, but all footage plays at real-time speed.</sub>
-
-**[Watch the full demo on YouTube](https://youtu.be/T0ufoQ_AD7Q)**
-
-</div>
-
-Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “and”, BUA Dive can already be opening YouTube. Then say **“actually, make it about ownership”** and the same run changes course.
-
-Press **Alt+Shift+Space** to talk, or just type. **Esc** stops it.
+> [Windows](#install-on-windows-x64) · [macOS](#install-on-macos) · [Linux](#install-on-linux) · [Model Guide](MODELS.md) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks) · [Dive 5 Roadmap](DIVE5.md)
 
 ## Why BUA Dive
 
@@ -54,7 +59,7 @@ Press **Alt+Shift+Space** to talk, or just type. **Esc** stops it.
 1. Download **BUA-Dive-Setup.exe** from [Releases](https://github.com/AliSharjeell/BUADive/releases). If an older copy is running, quit it from the tray icon first.
 2. Run it. The installer isn't code-signed yet, so Windows may warn you. It installs to `%LOCALAPPDATA%\Programs\BUA Dive`, adds **BUA Dive** to Start and opens the welcome screen. You don't need Rust or any other tools.
 3. Choose **Install voice** (Cohere Transcribe 2 Nano, about 320 MiB plus a small runtime), or skip it and type.
-4. Choose a provider and sign in. The welcome screen offers Codex and Antigravity. The others are under **Settings → Providers**. Install buttons use Windows Package Manager.
+4. Choose Codex or Antigravity on the welcome screen. If you’re already signed in, select **Use provider** to switch without signing in again. For other providers, open **Choose model**. Install buttons use Windows Package Manager.
 
 ## Install on macOS
 
@@ -64,7 +69,7 @@ Needs macOS 14 or later on Apple Silicon.
 2. In the same place, turn on BUA Dive under **Accessibility** and **Screen & System Audio Recording**, then reopen it. macOS asks for the microphone the first time you talk.
 3. Choose **Install voice** or type, then choose a provider and sign in. Install buttons use [Homebrew](https://brew.sh).
 
-An update that isn't signed with the same Developer ID counts as a new app, so macOS asks for both permissions again. The notch sits below the camera housing, the menu bar icon toggles the mic, and **Voice Isolation** (start listening, then **Settings → Voice**) filters out other people and noise.
+An update that isn't signed with the same Developer ID counts as a new app. BUA Dive clears the old access the first time it opens, so macOS asks for both permissions again. The notch sits below the camera housing, the menu bar icon toggles the mic, and **Voice Isolation** (start listening, then **Settings → Voice**) filters out other people and noise.
 
 ## Install on Linux
 
@@ -79,7 +84,7 @@ The [Linux guide](docs/linux.md) lists the GTK and AT-SPI packages you need and 
 
 ## Connect a model
 
-Everything is under **Settings → Providers**.
+Choose your active provider and model under **Settings → Model → Connection**. To install a provider or manage its sign-in, go to **Settings → Providers**.
 
 ### Subscriptions you already have
 
@@ -180,7 +185,7 @@ The provider always receives your original words. The app itself is available in
 ## Memory
 
 - Your session continues after a restart. **New session** starts fresh, and **Clear memory** deletes it.
-- Notes are plain Markdown in `%APPDATA%\BUADive-Computer\memory` (on a Mac, `~/Library/Application Support/BUADive-Computer/memory`). BUA Dive searches them when a new request relates to an old one.
+- Notes are plain Markdown in `%APPDATA%\BUADive-Computer\memory` (on a Mac, `~/Library/Application Support/BUADive-Computer/memory`). BUA Dive searches them when a new request relates to an old one. Topic filenames keep Unicode letters and accents. Older notes are not renamed; if several titles were saved together in `notes/note.md`, that file is still available through the memory index.
 - Switch provider or model mid-task and the new one gets handoff notes plus the log.
 - On long tasks, Codex and Claude write notes before their context fills up and carry on in a fresh conversation.
 

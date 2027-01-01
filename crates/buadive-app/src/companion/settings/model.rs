@@ -75,10 +75,27 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
                         .child(pill_badge(&i18n::version_badge(lang, env!("CARGO_PKG_VERSION")), text_muted())))
                     .child(field_label(&status_line))
                     .child(field_label(tr(lang, if ready && busy { "Finish your task and turn off the microphone to restart." }
-                        else { "BUA Dive checks every six hours and installs updates when you quit." })))
+                        else if s.cfg_snapshot.automatic_updates { "BUA Dive checks every six hours and installs updates when you quit." }
+                        else { "Automatic updates are off. Use Check now to look for updates manually." })))
+                    .child(toggle_row(
+                        tr(lang, "Automatic updates"),
+                        tr(lang, "Check every six hours and install an update when you quit."),
+                        s.cfg_snapshot.automatic_updates,
+                        "sw-automatic-updates",
+                        |s: &mut CompanionState| {
+                            s.cfg_snapshot.automatic_updates = !s.cfg_snapshot.automatic_updates;
+                            s.update_status = if s.cfg_snapshot.automatic_updates {
+                                "Automatic updates enabled".into()
+                            } else {
+                                "Automatic updates disabled".into()
+                            };
+                            s.commit_config(true);
+                        },
+                        k,
+                    ))
                     .child(row().child(Button::new(tr(lang, if ready { "Install and restart" } else { "Check now" }))
                         .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
-                        .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
+                        .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates(true)})
                         .build(k).key("check-updates"))))
             }
             #[cfg(target_os = "macos")]

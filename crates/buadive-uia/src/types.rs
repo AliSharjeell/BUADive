@@ -249,6 +249,9 @@ pub struct UiSnapshot {
     pub browser_tabs: Vec<BrowserTab>,
     pub nodes: Vec<UiNode>,
     pub captured_ms: u64,
+    /// Local monotonic time at which this accessibility scan began.
+    #[serde(skip)]
+    pub captured_at: Option<std::time::Instant>,
     pub is_sparse: bool,
     /// True when the foreground window matched `[privacy] excluded_apps` and was withheld.
     #[serde(default)]

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 /// Notes written when a full conversation is replaced, oldest first.
 const SESSION_SUMMARIES: &str = "session-summaries.md";
@@ -898,13 +899,16 @@ fn parse_session_log_age_secs(line: &str, now_epoch: i64) -> Option<i64> {
 
 fn sanitize_slug(raw: &str) -> String {
     let slug: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .nfc()
+        .flat_map(char::to_lowercase)
+        .nfc()
+        .map(|c| if c.is_alphanumeric() || is_combining_mark(c) { c } else { '-' })
         .collect();
     let trimmed = slug.trim_matches('-');
     if trimmed.is_empty() {
         "note".to_string()
     } else {
+        // At most 192 UTF-8 bytes, even with four-byte letters.
         trimmed.chars().take(48).collect()
     }
 }
@@ -981,6 +985,41 @@ fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_topic_notes_stay_separate_when_saved_and_read_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_path_buf());
+        store.save("note", "خوراک", "Buy groceries").unwrap();
+        store.save("note", "موسم", "Check the forecast").unwrap();
+        let food = store.read("خوراک", 1024).unwrap();
+        let weather = store.read("موسم", 1024).unwrap();
+        assert!(food.contains("Buy groceries"));
+        assert!(!food.contains("Check the forecast"));
+        assert!(weather.contains("Check the forecast"));
+        assert!(!weather.contains("Buy groceries"));
+    }
+
+    #[test]
+    fn topic_slugs_keep_equivalent_spellings_and_safe_filename_bounds() {
+        assert_eq!(sanitize_slug("CAFE\u{301}"), sanitize_slug("Café"));
+        assert_ne!(sanitize_slug("عِلْم"), sanitize_slug("عَلَم"));
+        assert_eq!(sanitize_slug("../A/B\\C..."), "a-b-c");
+        assert_eq!(sanitize_slug("Work  Notes"), "work--notes");
+        assert_eq!(sanitize_slug("..."), "note");
+        assert_eq!(sanitize_slug(&"𐐨".repeat(100)), "𐐨".repeat(48));
+    }
+
+    #[test]
+    fn saving_a_unicode_note_leaves_the_old_ascii_note_file_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_path_buf());
+        let legacy = "## [2026-12-01 09:00] خوراک\nOriginal entry\n";
+        fs::write(dir.path().join("notes/note.md"), legacy).unwrap();
+
+        store.save("note", "موسم", "New entry").unwrap();
+        assert_eq!(store.read("notes/note.md", 1024).unwrap(), legacy);
+    }
 
     #[test]
     fn unicode_memory_and_tab_search_preserve_display_case() {

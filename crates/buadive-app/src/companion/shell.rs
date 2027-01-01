@@ -95,6 +95,37 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
         )
 }
 
+fn recent_header(s: &CompanionState, k: &Kit) -> El {
+    let lang = s.lang();
+    if !s.pending_clear_recent.is_empty() {
+        return col().w_full().px(20.).pt(16.).pb(6.).gap(6.)
+            .child(field_label(tr(lang, "Clear all finished runs? Saved memory stays available.")))
+            .child(row().gap(6.)
+                .child(Button::new(tr(lang, "Cancel"))
+                    .variant(ButtonVariant::Neutral).control_size(ControlSize::Small)
+                    .on_press(|s: &mut CompanionState| s.pending_clear_recent.clear())
+                    .build(k).key("cancel-clear-recent"))
+                .child(Button::new(tr(lang, "Clear"))
+                    .variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
+                    .on_press(|s: &mut CompanionState| {
+                        let entries = std::mem::take(&mut s.pending_clear_recent);
+                        s.remove_recent(&entries);
+                    })
+                    .build(k).key("confirm-clear-recent")));
+    }
+    row().w_full().pl(23.).pr(12.).pt(18.).pb(4.).items_center()
+        .child(text(tr(lang, "Recent activity")).grow(1.).shrink().min_w(0.).truncate()
+            .font(ui_style(lang, 12.5, 520.).lh(17.)).color(text_dim()))
+        .children(s.runs.iter().any(|r| r.success.is_some()).then(|| {
+            Button::new(tr(lang, "Clear")).help(tr(lang, "Clear recent activity"))
+                .variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small)
+                .on_press(|s: &mut CompanionState| {
+                    s.pending_clear_recent = s.runs.iter().filter_map(RunTrace::completion).collect();
+                })
+                .build(k).key("clear-recent").label(tr(lang, "Clear recent activity"))
+        }))
+}
+
 pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titlebar: bool) -> El {
     let lang = s.lang();
     let titlebar = has_titlebar.then(|| {
@@ -114,7 +145,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
     let model = row().key("sidebar-model").w_full().h(56.).px(11.).gap(8.)
         .items_center().radius(10.).hover(bg_hover()).role("button").label(tr(lang, "Change model"))
         .on_press(|s: &mut CompanionState| {
-            s.menu_open = false;
+            s.close_sidebar();
             s.tab = ActiveTab::Models;
             s.settings_page = 0;
         })
@@ -134,7 +165,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
             .fill(if active { text_primary().alpha(0.08) } else { Color::TRANSPARENT })
             .hover(text_primary().alpha(0.11))
             .on_press(move |s: &mut CompanionState| {
-                { s.menu_open = false; }
+                s.close_sidebar();
                 if tab == ActiveTab::Timeline { s.fresh_session = false; }
                 s.tab = tab;
             })
@@ -150,7 +181,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .w_full().h(37.).px(12.).gap(10.).radius(9.).items_center()
         .fill(Color::TRANSPARENT).hover(text_primary().alpha(0.11))
         .on_press(|s: &mut CompanionState| {
-            s.menu_open = false;
+            s.close_sidebar();
             s.tab = ActiveTab::Timeline;
             s.reset_session();
             s.fresh_session = true;
@@ -169,7 +200,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .child(nav_item("Settings", &ICON_MODELS, ActiveTab::Models, "nav-models"));
 
     let mut runs_list = col().w_full().gap(4.);
-    for run in s.runs.iter().rev().take(24) {
+    for run in s.runs.iter().rev() {
         let id = run.run_id.clone();
         let selected = !s.fresh_session && s.tab == ActiveTab::Timeline && s.selected_run_id.as_ref() == Some(&id);
         let count = run.command_count();
@@ -177,13 +208,21 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         let status = i18n::run_status(lang, run.success);
         let duration = run.total_ms.map(|ms| i18n::duration_secs_1(lang, ms))
             .unwrap_or_else(|| status.into());
-        runs_list = runs_list.child(
+        let remove = run.completion().map(|entry| {
+            let label = tr(lang, "Remove from Recent activity");
+            IconButton::new(&ICON_WIN_CLOSE).control_size(ControlSize::Small).side(26.)
+                .skin(ButtonSkin::for_variant(k, ButtonVariant::GhostMuted).icon(text_dim()))
+                .label(format!("{label}: {}", run.goal)).help(label)
+                .on_press(move |s: &mut CompanionState| s.remove_recent(std::slice::from_ref(&entry)))
+                .build(k).key(format!("remove-run-{id}"))
+        });
+        runs_list = runs_list.child(row().w_full().items_center().child(
             row().key(format!("run-{id}")).role("button").label(format!("{status} · {}", run.goal))
-                .w_full().px(11.).py(10.).gap(10.).radius(9.)
+                .grow(1.).shrink().min_w(0.).px(11.).py(10.).gap(10.).radius(9.)
                 .fill(if selected { text_primary().alpha(0.065) } else { Color::TRANSPARENT })
                 .hover(text_primary().alpha(0.10))
                 .on_press(move |s: &mut CompanionState| {
-                    s.menu_open = false;
+                    s.close_sidebar();
                     s.fresh_session = false;
                     s.selected_run_id = Some(id.clone());
                     s.tab = ActiveTab::Timeline;
@@ -194,7 +233,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
                         .color(if selected { text_primary() } else { text_muted() }))
                     .child(text(format!("{label}  ·  {duration}")).truncate()
                         .font(ui_style(lang, 12., 420.).lh(16.)).color(text_dim()))),
-        );
+        ).children(remove));
     }
 
     let shortcut = if s.recording_hotkey {
@@ -223,7 +262,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .help(tr(lang, "Open the BUA Dive feedback & complaints form in your default browser."))
         .on_press(|s: &mut CompanionState| {
             let lang = s.lang();
-            s.menu_open = false;
+            s.close_sidebar();
             if s.deps.is_some() {
                 if let Err(err) = buadive_cursor::AppCatalog::open_url(FEEDBACK_FORM_URL) {
                     s.toast = Some(i18n::couldnt_open_feedback(lang, err));
@@ -244,7 +283,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
     if crate::updates::ready() {
         footer = footer.child(Button::new(tr(lang, "Update ready"))
             .on_press(|s: &mut CompanionState| {
-                s.menu_open = false;
+                s.close_sidebar();
                 s.tab = ActiveTab::Models;
                 s.settings_page = 4;
             }).build(k).key("show-updates"));
@@ -266,8 +305,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .children(titlebar)
         .child(brand)
         .child(nav)
-        .child(text(tr(lang, "Recent activity")).px(23.).pt(24.).pb(9.)
-            .font(ui_style(lang, 12.5, 520.).lh(17.)).color(text_dim()))
+        .child(recent_header(s, k))
         .child(
             runs_list
                 .px(12.)
