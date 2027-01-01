@@ -373,6 +373,17 @@ fn is_quiet(value: &Value) -> bool {
     value.get("quiet").and_then(|v| v.as_bool()) == Some(true)
 }
 
+/// The words of a `done`, under whichever name the model gave them.
+fn done_text(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(text) => Some(text),
+        Value::Object(fields) => ["summary", "text", "message", "answer", "result", "response", "reply"]
+            .into_iter()
+            .find_map(|name| fields.get(name)?.as_str()),
+        _ => None,
+    }
+}
+
 fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
     let obj = val.as_object()?;
     #[cfg(target_os = "linux")]
@@ -414,33 +425,29 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
         }
         if !steps.is_empty() {
             if steps.len() == 1 && steps[0].tool == "done" {
-                let summary = steps[0]
-                    .args
-                    .get("summary")
-                    .or_else(|| steps[0].args.get("text"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Done")
-                    .to_string();
+                let summary = done_text(&steps[0].args).unwrap_or("Done").to_string();
                 return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(&steps[0].args) });
             }
             return Some(AgentDecision::Steps { thought, steps });
         }
     }
 
-    // Single tool call: {"tool": "...", "args": {...}} or Dive 2 {"seq": 1, "op": "...", "args": {...}}
+    // Single tool call: {"tool": "...", "args": {...}} or Dive 2 {"seq": 1, "op": "...", "args": {...}}.
+    // Models used to function calling write {"name": "...", "args": {...}}.
+    let called = obj.contains_key("args") || obj.contains_key("arguments");
     if let Some(tool) = obj
         .get("tool")
         .or_else(|| obj.get("op"))
+        .or_else(|| obj.get("action").or_else(|| obj.get("name")).filter(|_| called))
         .and_then(|v| v.as_str())
     {
         let tool = tool.trim();
         if tool == "done" || tool == "finish" {
             let summary = obj
                 .get("args")
-                .and_then(|a| a.get("summary").or_else(|| a.get("text")).or_else(|| a.get("message")))
-                .or_else(|| obj.get("summary"))
-                .or_else(|| obj.get("text"))
-                .and_then(|v| v.as_str())
+                .or_else(|| obj.get("arguments"))
+                .and_then(done_text)
+                .or_else(|| done_text(val))
                 .unwrap_or("Task completed.")
                 .to_string();
             return Some(AgentDecision::Done { thought, summary, quiet });
@@ -455,13 +462,14 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
         });
     }
 
-    // Direct completion: {"done": "..."} or {"text": "..."}
-    if let Some(summary) = obj
-        .get("done")
-        .or_else(|| obj.get("text"))
-        .or_else(|| obj.get("summary"))
-        .and_then(|v| v.as_str())
-    {
+    // Direct completion: {"done": "..."}, {"done": {"text": "..."}}, {"done": true, "summary": "..."}
+    // or just {"text": "..."}
+    let finished = match obj.get("done") {
+        Some(Value::Bool(true)) => done_text(val),
+        Some(done) => done_text(done),
+        None => ["text", "summary", "answer"].into_iter().find_map(|name| obj.get(name)?.as_str()),
+    };
+    if let Some(summary) = finished {
         return Some(AgentDecision::Done {
             thought,
             summary: summary.trim().to_string(),
@@ -525,7 +533,7 @@ fn parse_jsonl_decision(raw: &str) -> Option<AgentDecision> {
             let tool = op.trim().to_string();
             let args = step_args(obj, "tool");
             steps.push(PlannedStep { tool, args });
-        } else if let Some(done) = obj.get("done").and_then(|v| v.as_str()) {
+        } else if let Some(done) = obj.get("done").and_then(done_text) {
             steps.push(PlannedStep {
                 tool: "done".into(),
                 args: serde_json::json!({ "summary": done.trim(), "quiet": is_quiet(&val) }),
@@ -575,6 +583,33 @@ mod tests {
         // A done alone, or after prose, is still a done.
         assert!(matches!(extract_decision(r#"Looks good. {"done":"It is 42"}"#).unwrap(), AgentDecision::Done { .. }));
         assert!(matches!(extract_decision(r#"{"steps":[{"tool":"done","args":{"summary":"Ok"}}]}"#).unwrap(), AgentDecision::Done { .. }));
+    }
+
+    #[test]
+    fn a_single_call_may_name_its_tool_name_or_action() {
+        for raw in [r#"{"name":"screenshot","args":{}}"#, r#"{"action":"screenshot","arguments":{}}"#] {
+            let AgentDecision::Steps { steps, .. } = extract_decision(raw).unwrap() else { panic!("{raw}") };
+            assert_eq!(steps[0].tool, "screenshot", "{raw}");
+        }
+        // Without arguments it is not a call.
+        assert!(extract_decision(r#"{"name":"Rectangle"}"#).is_err());
+    }
+
+    #[test]
+    fn a_done_keeps_its_answer_under_other_field_names() {
+        for raw in [
+            r#"{"tool":"done","args":{"answer":"It is 42"}}"#,
+            r#"{"tool":"finish","arguments":{"response":"It is 42"}}"#,
+            r#"{"tool":"done","args":"It is 42"}"#,
+            r#"{"tool":"done","result":"It is 42"}"#,
+            r#"{"steps":[{"tool":"done","args":{"reply":"It is 42"}}]}"#,
+            r#"{"done":{"text":"It is 42"}}"#,
+            r#"{"done":true,"summary":"It is 42"}"#,
+            r#"{"answer":"It is 42"}"#,
+        ] {
+            let AgentDecision::Done { summary, .. } = extract_decision(raw).unwrap() else { panic!("{raw}") };
+            assert_eq!(summary, "It is 42", "{raw}");
+        }
     }
 
     #[test]

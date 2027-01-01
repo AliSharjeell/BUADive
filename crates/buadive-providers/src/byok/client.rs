@@ -452,8 +452,21 @@ impl WarmByokClient {
         if is_opencode_gateway(&base) {
             request = request.header("x-opencode-session", session_id);
         }
-        let resp = request.send().await?;
-        let resp = ensure_success(resp, key).await?;
+        let mut retries = 0;
+        let resp = loop {
+            let attempt = request.try_clone().ok_or_else(|| anyhow!("request cannot be repeated"))?;
+            let resp = attempt.send().await?;
+            let wait = rate_limit_wait(&resp, retries);
+            match (ensure_success(resp, key).await, wait) {
+                (Ok(resp), _) => break resp,
+                // Stop or new speech drops the turn, which ends this wait too.
+                (Err(err), Some(wait)) if is_rate_limit(&err) => {
+                    tokio::time::sleep(wait).await;
+                    retries += 1;
+                }
+                (Err(err), _) => return Err(err),
+            }
+        };
 
         read_sse_or_json(resp, SseVendor::OpenAi, delta_tx, key).await
     }
@@ -683,6 +696,28 @@ impl WarmByokClient {
     }
 }
 
+/// How often, and for how long at most, to wait out a rate limit before reporting it.
+const RATE_LIMIT_RETRIES: u32 = 2;
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(20);
+
+/// How long to wait before asking again after a 429. None to report it instead.
+fn rate_limit_wait(resp: &reqwest::Response, retries: u32) -> Option<Duration> {
+    if resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || retries >= RATE_LIMIT_RETRIES {
+        return None;
+    }
+    let asked = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse().ok());
+    let wait = match asked {
+        Some(secs) => Duration::try_from_secs_f64(secs).ok()?,
+        None => Duration::from_secs(2 << retries),
+    };
+    (wait <= MAX_RATE_LIMIT_WAIT).then_some(wait)
+}
+
+/// Whether a refusal is about speed, not an exhausted quota or balance.
+fn is_rate_limit(err: &anyhow::Error) -> bool {
+    buadive_core::detect_quota_or_rate_limit(&err.to_string(), "").is_some_and(|m| m.contains("rate limited"))
+}
+
 const MAX_ERROR_BODY_BYTES: usize = 8192;
 const MAX_ERROR_SNIPPET_CHARS: usize = 320;
 
@@ -818,8 +853,10 @@ async fn read_sse_or_json(
     let mut stream_error: Option<String> = None;
     // Keep raw bytes until a line is complete: a chunk can end inside a multi-byte character.
     let mut buf: Vec<u8> = Vec::new();
+    let mut finished = false;
 
-    while let Some(chunk) = resp.chunk().await? {
+    while !finished {
+        let Some(chunk) = resp.chunk().await? else { break };
         buf.extend_from_slice(&chunk);
         while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&buf[..nl]).trim().to_string();
@@ -827,7 +864,13 @@ async fn read_sse_or_json(
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
             };
-            if data.is_empty() || data == "[DONE]" {
+            // The reply ends here, even if the server keeps the response open.
+            if data == "[DONE]" {
+                finished = true;
+                buf.clear();
+                break;
+            }
+            if data.is_empty() {
                 continue;
             }
             let Ok(evt) = serde_json::from_str::<Value>(data) else {
@@ -855,6 +898,15 @@ async fn read_sse_or_json(
                 consume_sse_event(&evt, vendor, &mut text, &mut thoughts, delta_tx);
             }
         }
+    }
+
+    if finished {
+        // Read the rest in the background, so a server that does end the response gives
+        // the connection back to the pool.
+        tokio::spawn(async move {
+            let drain = async { while let Ok(Some(_)) = resp.chunk().await {} };
+            let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
+        });
     }
 
     if text.trim().is_empty() {
@@ -1255,6 +1307,56 @@ mod tests {
             .await
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(2), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn openai_byok_waits_out_a_short_rate_limit_only() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"ok\\\"}\"}}]}\n\ndata: [DONE]\n\n";
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len());
+        for (retry_after, answered) in [("0", true), ("120", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let limited = format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let replies = [limited, answer.clone()];
+            let server = tokio::spawn(async move {
+                for reply in replies {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let _ = sock.read(&mut [0u8; 8192]).await;
+                    sock.write_all(reply.as_bytes()).await.unwrap();
+                    let _ = sock.shutdown().await;
+                    // Closing with unread request bytes could reset the connection.
+                    let _ = sock.read_to_end(&mut Vec::new()).await;
+                }
+            });
+            let (cfg, req) = openai_turn(base);
+            let result = WarmByokClient::new().send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await;
+            match result {
+                Ok(reply) => assert!(answered && reply.raw_text == "{\"done\":\"ok\"}", "{retry_after}"),
+                Err(err) => assert!(!answered && format!("{err:#}").contains("429"), "{retry_after}: {err:#}"),
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn done_ends_the_reply_even_when_the_server_keeps_it_open() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut tmp = [0u8; 8192];
+            let _ = sock.read(&mut tmp).await;
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"ok\\\"}\"}}]}\n\ndata: [DONE]\n\n";
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            sock.write_all(format!("{head}{sse}").as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (cfg, req) = openai_turn(base);
+        let client = WarmByokClient::new();
+        let turn = client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None);
+        let reply = tokio::time::timeout(Duration::from_secs(10), turn).await.expect("the reply ends at [DONE]");
+        assert_eq!(reply.unwrap().raw_text, "{\"done\":\"ok\"}");
+        server.abort();
     }
 
     #[tokio::test]
