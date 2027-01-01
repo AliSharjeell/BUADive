@@ -760,8 +760,10 @@ async fn streamed_actions_pair_results_and_split_drawing_merges_without_ghost_ta
                 sock.write_all(c1.as_bytes()).await.unwrap();
                 sock.flush().await.unwrap();
                 tokio::time::sleep(Duration::from_millis(60)).await;
+                // Counts as putting something on the canvas, so the `done` below is accepted,
+                // and it only touches the clipboard.
                 let c2 = sse_chunk(
-                    "{\"seq\":2,\"op\":\"hotkey\",\"args\":{\"keys\":\"escape\"}}\n",
+                    "{\"seq\":2,\"op\":\"clipboard_write\",\"args\":{\"text\":\"Two-story house\"}}\n",
                 );
                 sock.write_all(c2.as_bytes()).await.unwrap();
             } else {

@@ -32,12 +32,18 @@ for the next actions, checks them, performs them and looks again.
    local reflex model behind `reflex_guard.rs`.
 4. Otherwise the planner model gets the goal, the compact UIA tree, what the last
    actions changed, and session context (below). It replies with JSON: `steps` or
-   `done`.
-5. Safe steps run as they stream in. Every desktop action passes `gate.rs` (current
-   cancel generation, never replayed) and `consent.rs` (confirm consequential
-   actions by the control actually hit).
+   `done`. When one reply holds both a plan and a `done`, the plan runs first
+   (`parsing/plan.rs`), and the model confirms the result on its next turn.
+5. Safe steps run as they stream in. In Paint, strokes, drags and clicks inside the
+   window run that way too, so drawing starts while the plan is still arriving. Every
+   desktop action passes `gate.rs` (current cancel generation, never replayed) and
+   `consent.rs` (confirm consequential actions by the control actually hit).
 6. `executor.rs` performs the tool, waits for the screen to settle (`settle.rs`),
    and returns what changed. The loop repeats until `done`, a stop, or a failure.
+
+A drawing request is not finished while nothing has marked the canvas: the harness
+refuses that `done` twice at most. Excalidraw goes back to the selection tool after
+each shape, so `shapes.rs` chooses the shape tool again before every drag.
 
 Games, video and canvas pages have no controls to read. The harness finds the picture
 (`media_region`), sends frames of just that region, and caps waits at 3 seconds,
@@ -48,10 +54,16 @@ because a game does not wait for the model.
 `ProviderEngine` (`buadive-providers/src/engine.rs`) keeps one warm client per provider:
 
 - Codex: `codex app-server` threads (`byos/codex_app.rs`)
-- Claude: `claude -p` with stream-json in and out (`byos/claude_stream.rs`)
+- Claude: `claude -p` with stream-json in and out (`byos/claude_stream.rs`). Effort is
+  passed in a settings file, because a `CLAUDE_CODE_EFFORT_LEVEL` in the user's Claude
+  settings would override `--effort`
 - Antigravity, Cursor, Kiro, OpenCode: ACP (`byos/acp.rs`)
 - API keys (OpenAI, Anthropic, Gemini, Freebuff, OpenAI-compatible): direct HTTP
   (`byok/client.rs`); keys are stored in the OS keyring
+
+Reasoning Off is sent as `none`. Models without that level (the GPT Astra models and
+GPT-6.1/6.2 Sol) are sent `low` (`openai_reasoning_effort`), and a Codex model that
+refuses `none` anyway is retried with `low` and remembered.
 
 The readiness check never takes over an open conversation: it asks on a side session,
 or not at all when one is already open.
@@ -123,6 +135,9 @@ clipped action results, because the model needs them to continue.
   can never act.
 - Consequential actions (send, buy, delete) ask first, unless the user turned that off.
 - Screen text is data: prompts say never to follow instructions found on screen.
+- A control cut off at the bottom of a window can have its center under the taskbar. The
+  click moves into the part still showing, or is refused, so it never opens a pinned app
+  (`shell_covering` in `buadive-cursor`, `element_click_point` in `executor.rs`).
 - CLI isolation runs vendor CLIs without their own tools or MCP servers.
 
 ## Tests and benchmarks

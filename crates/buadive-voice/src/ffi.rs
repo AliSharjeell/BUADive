@@ -169,6 +169,7 @@ enum SttModelFamily {
     GigaAm,
     Qwen3Asr,
     WhisperUrdu,
+    WhisperSindhi,
     WhisperBengali,
     WhisperTurkish,
     IndicFlexBengali,
@@ -185,6 +186,10 @@ impl SttModelFamily {
             Self::GigaAm => 9_600,
             // Wait 500 ms before the first Cohere 2 partial so clicks/breaths never trigger junk.
             Self::CohereTranscribe2 | Self::ParakeetUltra | Self::TinyAsr => 8_000,
+            // Whisper pads even a one-second preview to 30 seconds. Sindhi can also
+            // invent long continuations on incomplete audio. Let the pause, window
+            // limit or finalization decode the clause once, before any preview.
+            Self::WhisperSindhi => self.max_window_len(),
             // Below about a second Qwen3 turns Indonesian speech into unrelated words.
             Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali => 16_000,
             _ => 0,
@@ -194,7 +199,7 @@ impl SttModelFamily {
     /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
     fn is_windowed(self) -> bool {
         matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra
-            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali
+            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali
             | Self::TinyAsr)
     }
 
@@ -205,6 +210,7 @@ impl SttModelFamily {
     fn language(self, cohere_vietnamese: bool) -> Option<&'static CStr> {
         match self {
             Self::WhisperUrdu => Some(c"ur"),
+            Self::WhisperSindhi => Some(c"sd"),
             Self::WhisperTurkish => Some(c"tr"),
             Self::WhisperBengali | Self::IndicFlexBengali => Some(c"bn"),
             Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
@@ -251,7 +257,7 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::TinyAsr) || self.uses_cohere_tail() {
+        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::TinyAsr) || self.uses_cohere_tail() {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -296,6 +302,8 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
     } else if lower.contains("gigaam") {
         let label = if lower.contains("v4") { "GigaAM v4" } else { "GigaAM" };
         (SttModelFamily::GigaAm, label.to_string())
+    } else if lower == "whisper-small-sindhi-transcribe-q5_k_m" {
+        (SttModelFamily::WhisperSindhi, "Whisper Small (Sindhi, Pakistan)".to_string())
     } else if lower == "whisper-small-q5_k_m" {
         (SttModelFamily::WhisperUrdu, "Whisper Small (Urdu, Pakistan)".to_string())
     } else if lower == "indic-transcribe-flex-q8_0" {
@@ -671,7 +679,7 @@ impl TranscribeEngine {
             return tiny.language() == "en";
         }
         !matches!(self.model_family,
-            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu
+            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu | SttModelFamily::WhisperSindhi
                 | SttModelFamily::IndicFlexBengali | SttModelFamily::WhisperTurkish | SttModelFamily::WhisperBengali)
     }
 
@@ -772,7 +780,7 @@ impl TranscribeEngine {
                 | SttModelFamily::ParakeetUltra
                 | SttModelFamily::GigaAm
                 | SttModelFamily::Qwen3Asr
-                | SttModelFamily::WhisperUrdu
+                | SttModelFamily::WhisperUrdu | SttModelFamily::WhisperSindhi
                 | SttModelFamily::IndicFlexBengali | SttModelFamily::WhisperTurkish | SttModelFamily::WhisperBengali
                 | SttModelFamily::TinyAsr | SttModelFamily::Generic => {}
             }
@@ -1058,6 +1066,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires transcribe.cpp, Whisper Sindhi and a 16 kHz mono s16le speech clip"]
+    fn sindhi_native_decoder_smoke() {
+        let dll = std::env::var_os("BUADIVE_TEST_TRANSCRIBE").unwrap();
+        let model = std::env::var_os("BUADIVE_TEST_SINDHI").unwrap();
+        let pcm = std::fs::read(std::env::var_os("BUADIVE_TEST_SINDHI_PCM").unwrap()).unwrap();
+        let samples: Vec<f32> = pcm.chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
+            .collect();
+        let mut engine = TranscribeEngine::load(Path::new(&dll), Path::new(&model), 4, false).unwrap();
+        assert_eq!(engine.model_family, SttModelFamily::WhisperSindhi);
+        assert!(engine.uses_windowed_run());
+        assert!(!engine.allows_fuzzy_names());
+        engine.begin_stream().unwrap();
+        for frame in samples.chunks(512) {
+            engine.feed(frame).unwrap();
+        }
+        let text = engine.finalize().unwrap();
+        assert!(text.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c) && c.is_alphabetic()), "{text}");
+    }
+
+    #[test]
     fn model_family_comes_from_the_file_name() {
         for (file, family, label) in [
             ("cohere-transcribe-2.0-nano-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2 Nano"),
@@ -1101,6 +1130,34 @@ mod tests {
         assert_eq!(family.language(false), Some(c"ur"));
         assert_eq!(family.language(true), Some(c"ur"));
         assert_eq!(family.first_decode_len(), 16_000);
+    }
+
+    #[test]
+    fn sindhi_model_selects_windowed_sindhi_after_language_switch() {
+        let model = buadive_core::SpeechModel::WhisperSindhi;
+        assert!(buadive_core::SpeechModel::PRIMARY.contains(&model));
+        assert_eq!(buadive_core::SpeechModel::from_path(model.file_name()), model);
+        let (family, label) = detect_model_family_and_label(Path::new(model.file_name()));
+        assert_eq!(family, SttModelFamily::WhisperSindhi);
+        assert_eq!(label, "Whisper Small (Sindhi, Pakistan)");
+        assert!(family.is_windowed());
+        assert_eq!(family.language(false), Some(c"sd"));
+        assert_eq!(family.language(true), Some(c"sd"));
+        assert_eq!(family.first_decode_len(), family.max_window_len());
+        assert_eq!(family.max_window_len(), 192_000);
+    }
+
+    #[test]
+    fn sindhi_waits_for_clause_boundaries_without_delaying_urdu() {
+        let family = SttModelFamily::WhisperSindhi;
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 16_384], true);
+        assert!(!window.partial_due(family));
+        assert!(window.partial_due(SttModelFamily::WhisperUrdu));
+        let remaining = family.max_window_len() - 1 - window.window_pcm.len();
+        window.append_frame(&vec![0.05; remaining], true);
+        assert!(!window.partial_due(family));
+        assert_eq!(window.speech_len(family), family.max_window_len() - 1);
     }
 
     #[test]

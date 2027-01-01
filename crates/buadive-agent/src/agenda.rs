@@ -15,6 +15,8 @@ pub(crate) struct Paused {
     pub verify: bool,
     pub passes: usize,
     pub round: usize,
+    /// Whether this task had put anything on a canvas yet.
+    pub drew: bool,
     /// Original timestamp when this goal was first created (never reset on re-pause, preventing zombie loops!).
     pub created_at: std::time::Instant,
 }
@@ -1197,7 +1199,36 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     {
         return None;
     }
+    // "AI Harness" after "draw me a diagram of an harness" names what to draw; it is not a new job.
+    if crate::harness::drawing_request(&active.text) && drawing_detail(text) {
+        return None;
+    }
     Some(Change::Interrupt(ev.clone()))
+}
+
+/// A few words with no command in them, such as "AI Harness" or "a red one".
+fn drawing_detail(text: &str) -> bool {
+    const COMMANDS: &[&str] = &[
+        "open", "launch", "close", "switch", "go", "search", "find", "play", "pause", "stop", "scroll",
+        "click", "type", "press", "mute", "unmute", "volume", "next", "previous", "back", "new", "save",
+        "undo", "redo", "cancel", "copy", "paste", "delete", "send", "show", "hide", "minimize",
+        "maximize", "zoom", "take", "read", "what", "who", "why", "how", "when", "where",
+    ];
+    let words: Vec<&str> = text.split_whitespace().collect();
+    (1..=4).contains(&words.len())
+        && text.is_ascii()
+        && !text.ends_with('?')
+        && !words.iter().any(|w| COMMANDS.contains(&w.trim_matches(|c: char| !c.is_ascii_alphanumeric())))
+}
+
+#[test]
+fn a_short_detail_belongs_to_the_drawing() {
+    let draw = SteerEvent::voice_final("Open Excalidraw and draw me a diagram of an harness.", 11);
+    assert!(route(&draw, &SteerEvent::voice_final("AI Harness", 2)).is_none());
+    assert!(route(&draw, &SteerEvent::voice_final("a red one", 3)).is_none());
+    assert!(matches!(route(&draw, &SteerEvent::voice_final("Open Spotify", 2)), Some(Change::Interrupt(_) | Change::Replace(_))));
+    let other = SteerEvent::voice_final("Open YouTube", 2);
+    assert!(route(&other, &SteerEvent::voice_final("AI Harness", 2)).is_some());
 }
 
 #[cfg(test)]

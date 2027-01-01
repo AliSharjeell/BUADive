@@ -456,6 +456,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // Both calls show the system prompt once. The timeline reports a missing permission.
     #[cfg(target_os = "macos")]
     {
+        companion::reset_after_update();
         buadive_uia::ax::request_access();
         buadive_cursor::screenshot::request_screen_recording();
     }

@@ -2,6 +2,8 @@ mod accounts;
 mod layout;
 mod providers;
 mod settings;
+#[cfg(target_os = "macos")]
+pub(crate) use settings::permissions::reset_after_update;
 mod shell;
 mod timeline;
 mod welcome;
