@@ -859,6 +859,10 @@ pub async fn install_custom_model(
             .await?;
         }
     }
+    // A download tops out at 99. 100 is what says the model is now being checked.
+    if let Ok(mut report) = progress.lock() {
+        report(100);
+    }
     let mut staged = vec![stage.clone()];
     let mut probe = stage.clone();
     if is_gz {
@@ -996,9 +1000,6 @@ pub async fn install_custom_model(
     cfg.upsert_custom_speech_model(model.clone());
     cfg.stt_model_path = model.path.clone();
     cfg.enabled = true;
-    if let Ok(mut report) = progress.lock() {
-        report(100);
-    }
     Ok(model)
 }
 
