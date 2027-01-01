@@ -207,6 +207,11 @@ fn gemini_key_refused(error: &str) -> bool {
         || (error.contains("HTTP 400") && error.to_ascii_lowercase().contains("api key"))
 }
 
+/// True when the next key may get an answer: this one is refused, or at its limit for the model.
+pub(crate) fn another_gemini_key_helps(error: &str) -> bool {
+    gemini_key_refused(error) || error.contains("HTTP 429") || error.contains("HTTP 404")
+}
+
 /// How long to leave a refused key alone when there are others.
 const REFUSED_KEY_REST: Duration = Duration::from_secs(600);
 
@@ -1651,7 +1656,12 @@ mod tests {
             loop {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut request = String::new();
-                while !request.contains("\r\n\r\n") || (request.starts_with("POST") && !request.ends_with("}}}") && !request.ends_with("]}")) {
+                let whole = |request: &str| {
+                    let Some((head, body)) = request.split_once("\r\n\r\n") else { return false };
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                    body.len() >= length.unwrap_or(0)
+                };
+                while !whole(&request) {
                     let mut buf = [0u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap();
                     assert!(n > 0, "{request}");
@@ -1701,6 +1711,24 @@ mod tests {
         assert_eq!(seen.lock().await.len(), 2);
         assert!(client.send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.is_err());
         assert_eq!(keys_used(&seen).await, ["key-one", "key-two", "key-one"]);
+    }
+
+    #[tokio::test]
+    async fn the_direct_runner_tries_fallback_gemini_keys_too() {
+        let (cfg, seen) = gemini_key_server("key-one,key-two,key-three", |key| match key {
+            "key-one" => ("429 Too Many Requests", "{}"),
+            "key-two" => ("403 Forbidden", "{}"),
+            _ => ("200 OK", DONE),
+        })
+        .await;
+        let turn = gemini_turn("gemini-helium", true);
+        let reply = crate::cli_runners::run_byok_turn(&ProviderKind::GeminiByok, &cfg, &turn).await.unwrap();
+        assert_eq!(reply.raw_text, "done");
+        assert_eq!(keys_used(&seen).await, ["key-one", "key-two", "key-three"]);
+
+        let (cfg, seen) = gemini_key_server("key-one,key-two", |_| ("503 Service Unavailable", "{}")).await;
+        assert!(crate::cli_runners::run_byok_turn(&ProviderKind::GeminiByok, &cfg, &turn).await.is_err());
+        assert_eq!(seen.lock().await.len(), 1, "a busy model is not asked again");
     }
 
     #[tokio::test]

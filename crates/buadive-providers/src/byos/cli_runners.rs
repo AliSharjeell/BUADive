@@ -442,9 +442,10 @@ pub async fn run_byok_turn(
                 .to_string()
         }
         ProviderKind::GeminiByok => {
-            let Some(&key) = byok.gemini_keys().first() else {
+            let keys = byok.gemini_keys();
+            if keys.is_empty() {
                 return Err(anyhow!("Gemini API key is empty — set it in Settings"));
-            };
+            }
             let base = crate::byok::client::normalize_gemini_base(&byok.gemini_base_url);
             let model = crate::byok::client::normalize_gemini_model(&req.model);
             let mut parts = vec![json!({ "text": req.prompt })];
@@ -466,14 +467,22 @@ pub async fn run_byok_turn(
                 base,
                 model
             );
-            let resp = http
-                .post(url)
-                // reqwest errors include the URL, so the key must not be part of it.
-                .header("x-goog-api-key", key)
-                .json(&body)
-                .send()
-                .await?;
-            let resp: Value = crate::byok::client::ensure_success(resp, key).await?.json().await?;
+            let mut keys = keys.into_iter().peekable();
+            let resp = loop {
+                let key = keys.next().expect("the last key returns its answer");
+                let resp = http
+                    .post(&url)
+                    // reqwest errors include the URL, so the key must not be part of it.
+                    .header("x-goog-api-key", key)
+                    .json(&body)
+                    .send()
+                    .await?;
+                match crate::byok::client::ensure_success(resp, key).await {
+                    Err(e) if keys.peek().is_some() && crate::byok::client::another_gemini_key_helps(&format!("{e:#}")) => {}
+                    answer => break answer?,
+                }
+            };
+            let resp: Value = resp.json().await?;
             crate::byok::client::extract_gemini_non_stream_text(&resp)
         }
         _ => return Err(anyhow!("not a BYOK provider")),
