@@ -497,6 +497,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Use accessible controls or independent touch taps on Hyprland. Block gestures that need your mouse.", "Erişilebilir denetimleri veya Hyprland’de bağımsız dokunuşları kullanır. Farenizi gerektiren hareketleri engeller."),
     ("Use models on your own computers through Trace Engine. This adds a separate account.", "Trace Engine üzerinden kendi bilgisayarlarınızdaki modelleri kullanın. Bu ayrı bir hesap ekler."),
     ("Use my pointer for questions", "Sorularda imlecimi kullan"),
+    ("Use provider", "Sağlayıcıyı kullan"),
     ("Using TYPESAFE_API_KEY. A saved key takes priority.", "TYPESAFE_API_KEY kullanılıyor. Kayıtlı anahtar önceliklidir."),
     ("Using the saved key. Removing it restores TYPESAFE_API_KEY if set.", "Kayıtlı anahtar kullanılıyor. Kaldırırsanız, ayarlıysa TYPESAFE_API_KEY yeniden kullanılır."),
     ("Verification", "Doğrulama"),

@@ -499,6 +499,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Use accessible controls or independent touch taps on Hyprland. Block gestures that need your mouse.", "优先使用无障碍控件或独立触控点击，拦截需要占用实体鼠标的手势。"),
     ("Use models on your own computers through Trace Engine. This adds a separate account.", "通过 Trace Engine 使用本机或局域网上的模型，这将添加一个独立账号条目。"),
     ("Use my pointer for questions", "结合鼠标指向回答问题"),
+    ("Use provider", "使用提供商"),
     ("Using TYPESAFE_API_KEY. A saved key takes priority.", "当前正在使用 TYPESAFE_API_KEY；在此保存密钥将优先使用。"),
     ("Using the saved key. Removing it restores TYPESAFE_API_KEY if set.", "当前正在使用已保存的密钥；移除后如已设置 TYPESAFE_API_KEY 将恢复使用该环境变量。"),
     ("Verification", "校验"),
