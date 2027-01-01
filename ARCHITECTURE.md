@@ -79,7 +79,9 @@ The 0.8B vision model runs in `llama-server` (`local/onejev.rs`, pack in
 is its local eyes:
 
 - Live Eyes: a background observer (`observer.rs`) keeps a one-line description of the
-  screen ready for the next prompt.
+  screen ready for the next prompt. It is not given the goal (v2.5 reports a goal back as
+  something it can see), so a change of goal keeps the description; a change of window or
+  title drops it.
 - Visual grounding: `click {"visual": "...", "in": "<id>"}` finds a target in pixels,
   in a low-resolution pass and then a zoomed crop.
 - Local reflex and stream reflex (the latter in shadow mode only, via
