@@ -543,6 +543,33 @@ impl AgentHarness {
         }
     }
 
+    /// A button or link often brings its screen a moment after the click, and a planner shown the
+    /// old one spends a turn waiting or looking again. While the same controls are showing, gives the
+    /// next screen up to 600 ms to arrive and hold still.
+    async fn await_next_screen(&self, before: &UiSnapshot, mut now: UiSnapshot, pinned: Option<isize>) -> UiSnapshot {
+        if crate::settle::has_other_controls(before, &now) {
+            return now;
+        }
+        let until = Instant::now() + Duration::from_millis(600);
+        let mut changed: Option<Instant> = None;
+        while Instant::now() < until && !self.hub.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let fresh = match pinned {
+                Some(hwnd) => self.executor.uia.snapshot_window(hwnd, 90).await,
+                None => self.executor.uia.snapshot_foreground(VIEW_NODES).await,
+            };
+            let Ok(fresh) = fresh else { break };
+            if crate::settle::has_other_controls(&now, &fresh) {
+                changed = Some(Instant::now());
+            }
+            now = fresh;
+            if changed.is_some_and(|at| at.elapsed() >= Duration::from_millis(150)) {
+                break;
+            }
+        }
+        now
+    }
+
     pub async fn run_with_events(
         &self, mut input: SteerEvent, cfg: AppConfig, pinned_hwnd: Option<isize>,
         resume: Option<&AgentRunOutcome>, steer_rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
@@ -6349,7 +6376,14 @@ impl AgentHarness {
                                     }
                                     (_, fresh) => fresh,
                                 };
-                                if let Some(new_snap) = observed {
+                                if let Some(mut new_snap) = observed {
+                                    // The planner is asked again after the batch's last step.
+                                    if idx + 1 == batch_len
+                                        && let Some(before) = &last_snap
+                                        && brings_a_screen(&planned, before)
+                                    {
+                                        new_snap = self.await_next_screen(before, new_snap, pinned_hwnd).await;
+                                    }
                                     self.record_snapshot_visit(&new_snap);
                                     // D4.2: Observe live browser URL/tab/window so switching tabs or
                                     // sites inside the same browser HWND immediately invalidates
@@ -7438,6 +7472,13 @@ pub(crate) fn chess_board_rect(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
                 bottom: top + size,
             })
         })
+}
+
+/// Whether the step pressed something that often opens another screen a moment later.
+fn brings_a_screen(step: &PlannedStep, before: &UiSnapshot) -> bool {
+    let arg = |key: &str| step.args.get(key).and_then(|v| v.as_str());
+    matches!(step.tool.as_str(), "click" | "select")
+        && before.find_node(arg("id"), arg("name")).is_some_and(|n| matches!(n.role.as_str(), "btn" | "link" | "tab" | "item"))
 }
 
 /// A later step of a batch holds an id from the screen the model saw. Swaps it for the control's

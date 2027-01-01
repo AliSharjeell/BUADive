@@ -45,7 +45,9 @@ for the next actions, checks them, performs them and looks again.
    matches or none stop the batch and go back to the planner. So one reply can carry steps
    for screens it has not seen.
 6. `executor.rs` performs the tool, waits for the screen to settle (`settle.rs`),
-   and returns what changed. The loop repeats until `done`, a stop, or a failure.
+   and returns what changed. When a batch ends on a button or link and the same controls
+   are still showing, the harness gives the next screen up to 600 ms to arrive, so the planner
+   isn't asked about the old one. The loop repeats until `done`, a stop, or a failure.
 
 A drawing request is not finished while nothing has marked the canvas: the harness
 refuses that `done` twice at most. Excalidraw goes back to the selection tool after
