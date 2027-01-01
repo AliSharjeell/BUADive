@@ -454,7 +454,6 @@ fn crypto() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
-/// 32 random bytes as text.
 fn secret() -> String {
     let mut bytes = [0u8; 32];
     SystemRandom::new().fill(&mut bytes).expect("the system has no randomness");

@@ -2414,7 +2414,7 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
         | "phone-no-network" | "phone-port" | "phone-damaged" | "phone-failed" | "phone-off-not-saved"
         | "phone-disconnect-not-saved" => {
             state.tab = ActiveTab::Models;
-            state.settings_page = 6;
+            state.settings_page = settings::phone::PAGE;
             state.phone = settings::phone::Phone::preview(settings::phone::preview_state(screen));
         }
         "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }

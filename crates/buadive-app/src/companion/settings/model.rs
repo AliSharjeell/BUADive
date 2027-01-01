@@ -87,7 +87,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
             #[cfg(target_os = "macos")]
             5 => super::permissions::permission_settings(s, k, stack),
             #[cfg(target_os = "macos")]
-            6 => super::phone::phone_settings(s, k, stack),
+            super::phone::PAGE => super::phone::phone_settings(s, k, stack),
             _ => model_settings(s, k, stack, &mut overlays),
         };
     let body = col().key(format!("settings-content-{}", s.settings_page)).w_full()

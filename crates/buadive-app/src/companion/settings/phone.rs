@@ -8,6 +8,8 @@ use std::time::SystemTime;
 /// Light modules a scanner needs around the code.
 const BORDER: i32 = 4;
 const CODE_POINTS: i32 = 300;
+/// The Phone page's place in the settings tabs.
+pub(in super::super) const PAGE: usize = 6;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Confirm {
@@ -15,10 +17,14 @@ enum Confirm {
     Disconnect,
 }
 
+enum Source {
+    Live(Arc<PhoneAccess>, tokio::runtime::Handle),
+    /// Previews show a fixed state.
+    Preview(State),
+}
+
 pub(in super::super) struct Phone {
-    /// `None` in previews, which show `preview` instead.
-    access: Option<(Arc<PhoneAccess>, tokio::runtime::Handle)>,
-    preview: State,
+    source: Source,
     /// What waits for a second press.
     confirm: Option<Confirm>,
     /// The drawn code and its link, so the countdown doesn't draw it again each second.
@@ -29,21 +35,32 @@ pub(in super::super) struct Phone {
 
 impl Phone {
     pub(in super::super) fn new(access: Arc<PhoneAccess>, runtime: tokio::runtime::Handle) -> Self {
-        Self { access: Some((access, runtime)), own_setup: crate::remote::is_set_up(), ..Self::preview(State::Off) }
+        let source = Source::Live(access, runtime);
+        Self { source, confirm: None, code: RefCell::default(), own_setup: crate::remote::is_set_up() }
     }
 
     pub(in super::super) fn preview(state: State) -> Self {
-        Self { access: None, preview: state, confirm: None, code: RefCell::default(), own_setup: false }
+        Self { source: Source::Preview(state), confirm: None, code: RefCell::default(), own_setup: false }
+    }
+
+    fn live(&self) -> Option<(&Arc<PhoneAccess>, &tokio::runtime::Handle)> {
+        match &self.source {
+            Source::Live(access, runtime) => Some((access, runtime)),
+            Source::Preview(_) => None,
+        }
     }
 
     fn state(&self) -> State {
-        self.access.as_ref().map_or_else(|| self.preview.clone(), |(access, _)| access.state())
+        match &self.source {
+            Source::Live(access, _) => access.state(),
+            Source::Preview(state) => state.clone(),
+        }
     }
 
     /// Cancels the code on the page. Messages stay until the user has seen them.
     pub(in super::super) fn hide_code(&self) {
         self.code.take();
-        if let Some((access, _)) = &self.access
+        if let Some((access, _)) = self.live()
             && matches!(access.state(), State::Pairing { .. })
         {
             access.done();
@@ -56,7 +73,7 @@ impl Phone {
 
     fn run<F: Future<Output = ()> + Send + 'static>(&mut self, action: fn(Arc<PhoneAccess>) -> F) {
         self.confirm = None;
-        if let Some((access, runtime)) = &self.access {
+        if let Some((access, runtime)) = self.live() {
             runtime.spawn(action(Arc::clone(access)));
         }
     }
@@ -64,7 +81,7 @@ impl Phone {
     fn toggle(&mut self) {
         if !switched_on(&self.state()) {
             self.run(PhoneAccess::turn_on);
-        } else if self.access.as_ref().is_some_and(|(access, _)| access.busy()) {
+        } else if self.live().is_some_and(|(access, _)| access.busy()) {
             self.confirm = Some(Confirm::TurnOff);
         } else {
             self.run(PhoneAccess::turn_off);
@@ -73,7 +90,7 @@ impl Phone {
 
     fn done(&mut self) {
         self.confirm = None;
-        if let Some((access, _)) = &self.access {
+        if let Some((access, _)) = self.live() {
             access.done();
         }
     }
@@ -91,7 +108,7 @@ impl Phone {
 impl CompanionState {
     /// A code lasts while its page shows. Every rebuild checks this.
     pub(in super::super) fn cancel_hidden_phone_code(&self) {
-        if self.tab != ActiveTab::Models || self.settings_page != 6 || self.setup_page.is_some() {
+        if self.tab != ActiveTab::Models || self.settings_page != PAGE || self.setup_page.is_some() {
             self.phone.hide_code();
         }
     }
