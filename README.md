@@ -132,6 +132,7 @@ Keys are stored in Windows Credential Manager, macOS Keychain or a Linux Secret 
 - **Control the app:** “stop listening”, “hide the notch”, “show the notch”, “open BUA Dive”.
 - **Dive Lens:** **Alt+Shift+L** pins the spot under your pointer, so you can ask about it or act on it.
 - **Read replies aloud** (off by default): a local Piper voice on Windows x64, built-in voices on macOS. Say “quiet” to stop it.
+- **ElevenLabs replies** (Windows x64): choose ElevenLabs under **Settings → Voice**, add an API key and a Voice Design voice ID, then turn on **Read replies aloud**. On a free account, saved Voice Library voices return HTTP 402 when used through the API. BUA Dive sends each completed reply to ElevenLabs, which uses your credits; the API key stays in the OS credential store.
 - **Filter other voices** (experimental): record your voice and it tries to ignore everyone else. It is not a security check.
 
 ## Languages
@@ -265,6 +266,7 @@ cargo test --locked --workspace
 .\target\release\buadive.exe run "open youtube and" --steer-after "find a Rust tutorial" --steer-delay-ms 1200
 .\target\release\buadive.exe test-stt
 .\target\release\buadive.exe uia-dump
+.\target\release\buadive.exe snap --out elevenlabs-voice.png --tab voice-elevenlabs
 ```
 
 On a Mac the same `cargo` commands need only the Rust toolchain and Xcode Command Line Tools. Grant Accessibility and Screen Recording to the terminal you run from.

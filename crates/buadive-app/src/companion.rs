@@ -11,7 +11,7 @@ use buadive_agent::{
     TestMode,
 };
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SpeechOutput,
     SteerEvent, SteeringHub, TraceEventKind, UiLanguage,
 };
 use buadive_providers::{
@@ -265,6 +265,8 @@ pub struct CompanionState {
     anthropic_url_edit: TextEdit,
     gemini_key_edit: TextEdit,
     freebuff_key_edit: TextEdit,
+    elevenlabs_key_edit: TextEdit,
+    elevenlabs_voice_edit: TextEdit,
     gemini_url_edit: TextEdit,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
@@ -361,6 +363,8 @@ impl CompanionState {
             anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
             gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
+            elevenlabs_key_edit: TextEdit::new(&cfg.voice.elevenlabs_api_key),
+            elevenlabs_voice_edit: TextEdit::new(&cfg.voice.elevenlabs_voice_id),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -521,6 +525,8 @@ impl CompanionState {
             anthropic_url_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
             freebuff_key_edit: TextEdit::new(""),
+            elevenlabs_key_edit: TextEdit::new(""),
+            elevenlabs_voice_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -1453,6 +1459,8 @@ impl CompanionState {
     }
 
     fn commit_config(&mut self, save_to_disk: bool) {
+        self.cfg_snapshot.voice.elevenlabs_api_key = self.elevenlabs_key_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.elevenlabs_voice_id = self.elevenlabs_voice_edit.text.trim().to_string();
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         self.cfg_snapshot.normalize_model_variant();
         self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
@@ -2393,10 +2401,16 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
                 providers::trace_engine::preview_waiting(&mut state);
             }
         }
-        "voice" | "voice-ready" => {
+        "voice" | "voice-ready" | "voice-elevenlabs" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 1;
             state.live_status.running = false;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if screen == "voice-elevenlabs" {
+                state.cfg_snapshot.voice.speech_output = SpeechOutput::ElevenLabs;
+                state.cfg_snapshot.voice.feedback_mode = buadive_core::VoiceFeedbackMode::Conversational;
+                state.elevenlabs_voice_edit = TextEdit::new("demo123456789");
+            }
             if screen == "voice-ready" {
                 state.cfg_snapshot.voice.wake_on_hey_dive = true;
                 state.voice_ui.monitoring = true;

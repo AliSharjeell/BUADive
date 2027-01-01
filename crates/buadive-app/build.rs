@@ -1,6 +1,13 @@
 use std::path::PathBuf;
 
 fn main() {
+    // Rune's interactive debug UI exceeds the Windows linker's 1 MiB main-thread
+    // stack reserve during startup. This reserves address space, not 8 MiB of RAM.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("PROFILE").as_deref() == Ok("debug")
+    {
+        println!("cargo:rustc-link-arg-bin=buadive=/STACK:8388608");
+    }
     let source = "../../assets/logo.png";
     println!("cargo:rerun-if-changed={source}");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
