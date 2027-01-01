@@ -44,6 +44,7 @@ pub fn is_launch_at_startup_enabled() -> bool {
 /// Enables or disables starting BUA Dive automatically when the current Windows user signs in.
 #[cfg(windows)]
 pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
+    anyhow::ensure!(buadive_core::paths::profile_root().is_none(), "Startup registration is disabled in an isolated profile");
     let subkey = wide_null(RUN_SUBKEY);
     let name = wide_null(VALUE_NAME);
     let mut hkey = HKEY::default();

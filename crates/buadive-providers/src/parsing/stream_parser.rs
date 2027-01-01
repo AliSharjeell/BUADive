@@ -1019,7 +1019,7 @@ mod tests {
 
     #[test]
     fn clarification_is_a_streaming_barrier() {
-        let mut parser = StreamingActionParser::new();
+        let mut parser = StreamingActionParser::steps_first();
         let events = parser.push_chunk(r#"{"steps":[{"tool":"ask_user","args":{"question":"Which?"}},{"tool":"open_url","args":{"url":"https://example.com"}}]}"#);
         assert!(!events.iter().any(|e| matches!(e, StreamParseEvent::Action(_))));
         assert!(parser.push_chunk(r#"{"tool":"open_url","args":{"url":"https://example.com"}}"#).iter()

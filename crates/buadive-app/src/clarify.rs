@@ -9,13 +9,14 @@ pub fn ask(
     _request: &ClarificationRequest,
     _voice: VoiceEngine,
     _hub: SteeringHub,
+    _generation: u64,
 ) -> Option<String> {
     None
 }
 
 #[cfg(windows)]
-pub fn ask(request: &ClarificationRequest, voice: VoiceEngine, hub: SteeringHub) -> Option<String> {
-    native::ask(request, voice, hub)
+pub fn ask(request: &ClarificationRequest, voice: VoiceEngine, hub: SteeringHub, generation: u64) -> Option<String> {
+    native::ask(request, voice, hub, generation)
 }
 
 #[cfg(windows)]
@@ -48,6 +49,7 @@ mod native {
         edit: HWND,
         record_button: HWND,
         recording: bool,
+        finishing: bool,
         started_mic: bool,
         heard: String,
         answer: Option<String>,
@@ -116,6 +118,7 @@ mod native {
                         if state.recording {
                             state.voice.set_confirm_intercept(true);
                             state.heard.clear();
+                            state.finishing = false;
                             if !state.voice.is_listening() {
                                 state.voice.start_listening();
                                 state.started_mic = true;
@@ -124,7 +127,7 @@ mod native {
                             // Finish captures the tail; the text remains editable and
                             // the person must explicitly submit it.
                             state.voice.finish_listening();
-                            state.started_mic = false;
+                            state.finishing = true;
                         }
                         Some((state.record_button, state.recording))
                     });
@@ -167,8 +170,9 @@ mod native {
                         state.answer = None;
                         return (true, None);
                     }
-                    if state.recording {
+                    if state.recording || state.finishing {
                         let heard = state.voice.confirm_transcript();
+                        if state.finishing && !state.voice.is_listening() { state.finishing = false; }
                         if !heard.trim().is_empty() && heard != state.heard {
                             state.heard = heard.clone();
                             return (false, Some((state.edit, heard)));
@@ -189,7 +193,7 @@ mod native {
             WM_DESTROY => {
                 unsafe {
                     let _ = KillTimer(hwnd, TIMER);
-                    PostQuitMessage(0);
+                    if STATE.with(|slot| slot.borrow().is_some()) { PostQuitMessage(0); }
                 }
                 LRESULT(0)
             }
@@ -197,7 +201,8 @@ mod native {
         }
     }
 
-    pub fn ask(request: &ClarificationRequest, voice: VoiceEngine, hub: SteeringHub) -> Option<String> {
+    pub fn ask(request: &ClarificationRequest, voice: VoiceEngine, hub: SteeringHub, generation: u64) -> Option<String> {
+        if hub.is_cancelled() || hub.intent_generation() != generation { return None; }
         unsafe {
             let instance = GetModuleHandleW(None).ok()?;
             let class = w!("BUADiveClarificationCard");
@@ -230,16 +235,23 @@ mod native {
                         18, top, 440, 40, FIRST_OPTION + i)?;
                     top += 46;
                 }
-                let hint = if request.mode == ClarificationMode::ManualTakeover {
-                    "Complete the step yourself, then click Continue (optional note below)."
+                let manual = request.mode == ClarificationMode::ManualTakeover;
+                let hint = if manual {
+                    "Complete the step yourself, then click Continue. Do not share passwords or codes here."
                 } else { "Or type or record your own answer:" };
                 control(hwnd, w!("STATIC"), hint, WINDOW_STYLE(0), 18, top, 440, 32, 0)?;
                 top += 32;
-                let edit = control(hwnd, w!("EDIT"), "", WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                    18, top, 440, 28, 1)?;
-                top += 44;
-                let record_button = control(hwnd, w!("BUTTON"), "Record answer", WS_TABSTOP,
-                    18, top, 142, 30, RECORD)?;
+                let (edit, record_button) = if manual {
+                    // Manual takeover never collects credentials, codes or CAPTCHA solutions.
+                    (HWND::default(), HWND::default())
+                } else {
+                    let edit = control(hwnd, w!("EDIT"), "", WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                        18, top, 440, 28, 1)?;
+                    top += 44;
+                    let record = control(hwnd, w!("BUTTON"), "Record answer", WS_TABSTOP,
+                        18, top, 142, 30, RECORD)?;
+                    (edit, record)
+                };
                 let submit = if request.mode == ClarificationMode::ManualTakeover { "Continue" } else { "Answer" };
                 control(hwnd, w!("BUTTON"), submit, WS_TABSTOP, 174, top, 138, 30, SUBMIT)?;
                 control(hwnd, w!("BUTTON"), "Cancel", WS_TABSTOP, 326, top, 132, 30, CANCEL)?;
@@ -253,8 +265,8 @@ mod native {
             voice.set_confirm_intercept(true);
             STATE.with(|slot| {
                 *slot.borrow_mut() = Some(State {
-                    request: request.clone(), voice: voice.clone(), generation: hub.intent_generation(),
-                    hub, edit, record_button, recording: false, started_mic: false,
+                    request: request.clone(), voice: voice.clone(), generation,
+                    hub, edit, record_button, recording: false, finishing: false, started_mic: false,
                     heard: String::new(), answer: None, last_foreground: prior,
                 });
             });

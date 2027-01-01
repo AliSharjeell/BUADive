@@ -31,7 +31,7 @@ impl ClarificationRequest {
         let mut req: Self = serde_json::from_value(args.clone())
             .map_err(|e| format!("Invalid ask_user arguments: {e}"))?;
         req.question = req.question.trim().to_owned();
-        if req.question.is_empty() || req.question.chars().count() > 400 {
+        if req.question.is_empty() || req.question.chars().count() > 400 || req.question.contains('\0') {
             return Err("Question must be 1-400 characters".into());
         }
         if req.options.len() > 4 {
@@ -39,7 +39,7 @@ impl ClarificationRequest {
         }
         for option in &mut req.options {
             *option = option.trim().to_owned();
-            if option.is_empty() || option.chars().count() > 120 {
+            if option.is_empty() || option.chars().count() > 120 || option.contains('\0') {
                 return Err("Each option must be 1-120 characters".into());
             }
         }
@@ -56,7 +56,7 @@ impl ClarificationRequest {
 
     pub fn answer(&self, raw: &str) -> Option<String> {
         let value = raw.trim();
-        (!value.is_empty() && value.chars().count() <= 4000).then(|| value.to_owned())
+        (!value.is_empty() && value.chars().count() <= 4000 && !value.contains('\0')).then(|| value.to_owned())
     }
 }
 

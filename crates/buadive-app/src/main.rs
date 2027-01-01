@@ -525,8 +525,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     {
         let question_voice = voice.clone();
         let question_hub = hub.clone();
-        harness = harness.with_clarification_handler(move |request| {
-            clarify::ask(request, question_voice.clone(), question_hub.clone())
+        harness = harness.with_clarification_handler(move |request, generation| {
+            clarify::ask(request, question_voice.clone(), question_hub.clone(), generation)
         });
     }
     if let Some(ref w) = watcher {

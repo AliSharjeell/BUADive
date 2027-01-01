@@ -235,7 +235,7 @@ pub struct AgentHarness {
     pub context_sync: Option<Arc<dyn Fn(&str, Vec<String>) + Send + Sync>>,
     /// Optional native confirmation hook for consequential actions (e.g. un-bypassable Win32 Confirm dialog).
     pub confirm_handler: Option<Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>>,
-    pub clarification_handler: Option<Arc<dyn Fn(&crate::clarification::ClarificationRequest) -> Option<String> + Send + Sync>>,
+    pub clarification_handler: Option<Arc<dyn Fn(&crate::clarification::ClarificationRequest, u64) -> Option<String> + Send + Sync>>,
     /// Save the session as it goes, so a relaunch continues it.
     pub persist_session: bool,
     /// The settings as they are now: a model picked mid-task takes over the running task.
@@ -386,7 +386,7 @@ impl AgentHarness {
 
     pub fn with_clarification_handler<F>(mut self, f: F) -> Self
     where
-        F: Fn(&crate::clarification::ClarificationRequest) -> Option<String> + Send + Sync + 'static,
+        F: Fn(&crate::clarification::ClarificationRequest, u64) -> Option<String> + Send + Sync + 'static,
     {
         self.clarification_handler = Some(Arc::new(f));
         self
@@ -4561,7 +4561,7 @@ impl AgentHarness {
                     self.set_status_text("Waiting for your answer");
                     self.live_status.write().activity = Activity::Watching;
                     let card_question = question.clone();
-                    let answer = tokio::task::spawn_blocking(move || handler(&card_question)).await.ok().flatten();
+                    let answer = tokio::task::spawn_blocking(move || handler(&card_question, generation)).await.ok().flatten();
                     if self.hub.is_cancelled() {
                         final_summary = "Cancelled by user.".into();
                         break 'planning;
@@ -4577,7 +4577,7 @@ impl AgentHarness {
                         final_summary = "Clarification cancelled. No further actions taken.".into();
                         break 'planning;
                     };
-                    task_record.clarifications.push((question.question.clone(), answer.clone()));
+                    task_record.clarifications.push((question.question.clone(), answer));
                     task_record.invalidate_scroll_target();
                     task_record.nested_editor = None;
                     if let Some(ref mut bound) = task_record.bound_target { bound.valid = false; }
