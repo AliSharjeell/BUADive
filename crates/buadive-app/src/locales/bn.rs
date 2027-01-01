@@ -527,6 +527,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Urdu", "উর্দু"),
     ("Urdu (Pakistan), runs locally", "উর্দু (পাকিস্তান), লোকালি চলে"),
     ("Use /login or /logout in Pi, then close the terminal.", "Pi-তে /login বা /logout ব্যবহার করে টার্মিনাল বন্ধ করুন।"),
+    ("Use /logout in Qoder, then close the terminal.", "Qoder-এ /logout ব্যবহার করে টার্মিনাল বন্ধ করুন।"),
     ("Use Ctrl, Alt, or Shift + Space, letter, digit, or F1–F11", "Ctrl, Alt বা Shift + Space, অক্ষর, সংখ্যা বা F1–F11 ব্যবহার করুন"),
     ("Use Vietnamese for speech recognition. Turn off to detect the language automatically.", "স্পিচ রিকগনিশনের জন্য ভিয়েতনামি ব্যবহার করুন। স্বয়ংক্রিয় ভাষা শনাক্তকরণে এটি বন্ধ রাখুন।"),
     ("Use accessible controls and skip mouse gestures. Apps can still take keyboard focus.", "অ্যাক্সেসিবল কন্ট্রোল ব্যবহার করে মাউস জেসচার এড়িয়ে যান। অ্যাপ তখনও কীবোর্ড ফোকাস নিতে পারে।"),

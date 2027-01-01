@@ -63,11 +63,20 @@ impl AcpWorkspace {
         }
     }
 
-    fn args(&self) -> &'static [&'static str] {
+    fn args(&self, kind: &ProviderKind) -> &'static [&'static str] {
         match self {
-            Self::Default(_) => &["acp"],
+            Self::Default(_) => acp_args(kind),
             Self::IsolatedAntigravity(_) => &["acp", "--agent", "buadive"],
         }
+    }
+}
+
+/// How each CLI is started as an ACP server. Qoder gets no tools of its own: BUA Dive runs the
+/// actions itself.
+pub(crate) fn acp_args(kind: &ProviderKind) -> &'static [&'static str] {
+    match kind {
+        ProviderKind::Qoder => &["--acp", "--tools", "", "--permission-mode", "dont_ask", "--strict-mcp-config"],
+        _ => &["acp"],
     }
 }
 
@@ -118,7 +127,7 @@ impl WarmAcpClient {
         isolated: bool,
     ) -> Result<Self> {
         let workspace = AcpWorkspace::new(&kind, isolated)?;
-        let mut cmd = spawn_cli_command(&exe, workspace.args());
+        let mut cmd = spawn_cli_command(&exe, workspace.args(&kind));
         cmd.current_dir(workspace.path())
             .env_clear()
             .envs(account_env(&kind, account)?)
@@ -1011,12 +1020,15 @@ fn infer_effort_from_model(model: &str) -> Option<ReasoningEffort> {
 #[test]
 fn isolation_uses_a_private_workspace_agent_only_for_antigravity() -> Result<()> {
     let default = AcpWorkspace::new(&ProviderKind::Antigravity, false)?;
-    assert_eq!(default.args(), ["acp"]);
+    assert_eq!(default.args(&ProviderKind::Antigravity), ["acp"]);
     for kind in [ProviderKind::Cursor, ProviderKind::Kiro, ProviderKind::OpenCode] {
-        assert_eq!(AcpWorkspace::new(&kind, true)?.args(), ["acp"]);
+        assert_eq!(AcpWorkspace::new(&kind, true)?.args(&kind), ["acp"]);
     }
+    // Qoder starts with none of its own tools.
+    let qoder = AcpWorkspace::new(&ProviderKind::Qoder, false)?;
+    assert_eq!(qoder.args(&ProviderKind::Qoder)[..3], ["--acp", "--tools", ""]);
     let workspace = AcpWorkspace::new(&ProviderKind::Antigravity, true)?;
-    assert_eq!(workspace.args(), ["acp", "--agent", "buadive"]);
+    assert_eq!(workspace.args(&ProviderKind::Antigravity), ["acp", "--agent", "buadive"]);
     let path = workspace.path().join(".agents/agents/buadive.md");
     let agent = std::fs::read_to_string(&path)?;
     for line in [

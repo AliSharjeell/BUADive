@@ -78,6 +78,8 @@ pub fn command_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::OpenCode => "opencode",
         ProviderKind::Grok => "grok",
         ProviderKind::Kiro => "kiro-cli",
+        // `qoder` can open the Qoder IDE instead.
+        ProviderKind::Qoder => "qodercli",
         ProviderKind::Pi => "pi",
         ProviderKind::OpenAiByok => "http",
         ProviderKind::AnthropicByok => "http",
@@ -95,6 +97,7 @@ pub fn login_command_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::OpenCode => "opencode auth login",
         ProviderKind::Grok => "grok login",
         ProviderKind::Kiro => "kiro-cli login",
+        ProviderKind::Qoder => "qodercli login",
         ProviderKind::Pi => "pi login",
         ProviderKind::OpenAiByok => "Set OpenAI API key in Settings",
         ProviderKind::AnthropicByok => "Set Anthropic API key in Settings",
@@ -108,6 +111,7 @@ pub fn protocol_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::Antigravity
         | ProviderKind::Cursor
         | ProviderKind::Kiro
+        | ProviderKind::Qoder
         | ProviderKind::OpenCode => "acp",
         ProviderKind::Codex => "codex app-server",
         ProviderKind::Claude => "claude stream-json",
@@ -198,6 +202,9 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
         ProviderKind::Kiro => vec![
             ModelInfo { id: "auto".into(), name: "Auto".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "claude-haiku-4.5".into(), name: "Claude Haiku 4.5".into(), description: "".into(), supported_efforts: effort_none() },
+        ],
+        ProviderKind::Qoder => vec![
+            ModelInfo { id: "auto".into(), name: "Auto".into(), description: "".into(), supported_efforts: effort_none() },
         ],
         ProviderKind::Pi => vec![
             ModelInfo { id: "default".into(), name: "Default".into(), description: "".into(), supported_efforts: effort_3() },
@@ -390,6 +397,7 @@ pub async fn login_info(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>
         ProviderKind::Antigravity => &["login", "--status"],
         ProviderKind::Codex => &["login", "status"],
         ProviderKind::Claude => &["auth", "status"],
+        ProviderKind::Qoder => &["status", "-o", "json"],
         _ => return None,
     };
     let mut cmd = spawn_cli_command(path, args);
@@ -397,7 +405,14 @@ pub async fn login_info(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await.ok()?.ok()?;
+    // `qodercli status` takes around 9 s.
+    let limit = Duration::from_secs(if *kind == ProviderKind::Qoder { 20 } else { 6 });
+    let out = tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()?;
+    // Qoder exits 0 either way and says in JSON whether it is signed in.
+    if *kind == ProviderKind::Qoder {
+        let status: Value = serde_json::from_slice(&out.stdout).ok()?;
+        return Some((status.get("logged_in")?.as_bool()?, None));
+    }
     match out.status.code() {
         Some(0) => {
             let email = if *kind == ProviderKind::Antigravity {
@@ -526,7 +541,8 @@ pub async fn probe_all_providers(live_discover: bool, last: &[ProviderStatus]) -
 
 async fn probe_live_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uuid>) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
     match kind {
-        ProviderKind::Antigravity | ProviderKind::OpenCode | ProviderKind::Cursor | ProviderKind::Kiro => {
+        ProviderKind::Antigravity | ProviderKind::OpenCode | ProviderKind::Cursor | ProviderKind::Kiro
+        | ProviderKind::Qoder => {
             probe_acp_models(kind, exe, id).await
         }
         ProviderKind::Codex => probe_codex_models(exe, id).await,
@@ -592,7 +608,7 @@ pub async fn probe_openai_compat_models(base: &str, key: &str) -> Option<Vec<Mod
 
 async fn probe_acp_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uuid>) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
     let cwd = std::env::temp_dir();
-    let mut cmd = spawn_cli_command(exe, &["acp"]);
+    let mut cmd = spawn_cli_command(exe, crate::byos::acp::acp_args(kind));
     cmd.current_dir(&cwd)
         .env_clear()
         .envs(account_env(kind, id)?)

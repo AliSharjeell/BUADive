@@ -142,6 +142,7 @@ impl ProviderEngine {
             ProviderKind::Cursor => Some("Starting Cursor CLI…"),
             ProviderKind::OpenCode => Some("Starting OpenCode CLI…"),
             ProviderKind::Kiro => Some("Starting Kiro CLI…"),
+            ProviderKind::Qoder => Some("Starting Qoder CLI…"),
             ProviderKind::Grok => Some("Starting Grok CLI…"),
             ProviderKind::Pi => Some("Starting Pi CLI…"),
             ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok | ProviderKind::FreebuffByok => None,
@@ -921,6 +922,7 @@ fn is_acp_provider(kind: &ProviderKind) -> bool {
         ProviderKind::Antigravity
             | ProviderKind::Cursor
             | ProviderKind::Kiro
+            | ProviderKind::Qoder
             | ProviderKind::OpenCode
     )
 }

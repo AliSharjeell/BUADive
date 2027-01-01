@@ -1,6 +1,6 @@
 # BUA Dive Model Guide
 
-BUA Dive works with your existing AI subscriptions (**OpenCode, ChatGPT / Codex, Antigravity, Claude Code, Cursor, Grok, Kiro, Pi**) or direct API keys (**OpenAI, Anthropic, Gemini**). Because Dive keeps provider CLIs warm in the background, real-world responsiveness is governed by **warm turn latency** rather than first-launch startup time.
+BUA Dive works with your existing AI subscriptions (**OpenCode, ChatGPT / Codex, Antigravity, Claude Code, Cursor, Grok, Kiro, Qoder, Pi**) or direct API keys (**OpenAI, Anthropic, Gemini**). Because Dive keeps provider CLIs warm in the background, real-world responsiveness is governed by **warm turn latency** rather than first-launch startup time.
 
 ---
 

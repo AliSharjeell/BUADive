@@ -902,6 +902,8 @@ impl CompanionState {
             Some(tr(lang, "Choose a provider in the OpenCode terminal. For local models, skip sign-in, configure OpenCode and refresh models here.").into())
         } else if kind == ProviderKind::Pi {
             Some(tr(lang, "Use /login or /logout in Pi, then close the terminal.").into())
+        } else if kind == ProviderKind::Qoder && logout {
+            Some(tr(lang, "Use /logout in Qoder, then close the terminal.").into())
         } else { None };
         let id = self.cfg_snapshot.account_id(&kind);
         let engine = deps.harness.providers.for_account(id);

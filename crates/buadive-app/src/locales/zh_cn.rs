@@ -527,6 +527,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Urdu", "乌尔都语"),
     ("Urdu (Pakistan), runs locally", "乌尔都语，本地离线运行"),
     ("Use /login or /logout in Pi, then close the terminal.", "请在 Pi 终端中使用 /login 或 /logout，完成后关闭终端窗口。"),
+    ("Use /logout in Qoder, then close the terminal.", "请在 Qoder 终端中使用 /logout 退出登录，完成后关闭终端窗口。"),
     ("Use Ctrl, Alt, or Shift + Space, letter, digit, or F1–F11", "请使用 Ctrl、Alt 或 Shift 搭配空格、字母、数字或 F1–F11"),
     ("Use Vietnamese for speech recognition. Turn off to detect the language automatically.", "锁定越南语进行语音识别；关闭则自动检测语言（说中文请保持关闭）。"),
     ("Use accessible controls and skip mouse gestures. Apps can still take keyboard focus.", "优先使用无障碍控件并跳过鼠标手势，应用仍可能获取键盘焦点。"),
