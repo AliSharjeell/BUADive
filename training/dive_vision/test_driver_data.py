@@ -13,10 +13,8 @@ RIL_RS = Path(__file__).resolve().parents[2] / "crates" / "buadive-providers" / 
 class DriverData(unittest.TestCase):
     def test_system_prompt_matches_the_app(self):
         source = RIL_RS.read_text(encoding="utf-8")
-        literal = re.search(r'DIVE_DRIVER_SYSTEM: &str = "((?:[^"\\]|\\.)*)";', source, re.S).group(1)
-        # A backslash before a newline joins the lines and drops the next line's indent.
-        literal = re.sub(r"\\\r?\n\s*", "", literal)
-        self.assertEqual(literal.replace("\\n", "\n").replace('\\"', '"'), SYSTEM)
+        literal = re.search(r'DIVE_DRIVER_SYSTEM: &str = "([^"\\]*)";', source).group(1)
+        self.assertEqual(literal, SYSTEM)
 
     def test_screen_matches_the_app(self):
         widgets = [

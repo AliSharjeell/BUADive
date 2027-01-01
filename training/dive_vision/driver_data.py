@@ -20,14 +20,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-SYSTEM = (
-    "RIL desktop driver. Do the next step of PLAN for GOAL on SCREEN. "
-    "Emit ONLY one «...» command. Never think or explain.\n"
-    'Verbs: click!id | toggle!id | select!id | type!"txt" | key!combo | scroll!dir,n | '
-    'confirm!click,id | noop! | done!"msg" | escalate!plan,"why"\n'
-    'click!id>type!"txt" fills a field. noop! waits while loading. confirm!click,id for send, '
-    "buy, pay or delete. escalate! when the screen lacks what the step needs."
-)
+# Kept short: the server re-reads the whole prompt each step, and the fine-tuning teaches the verbs.
+SYSTEM = "RIL driver: one «...» command for the next PLAN step."
 
 MAX_NODES = 60
 HISTORY = 6
