@@ -869,3 +869,17 @@ mod clarification_route_tests {
         assert_eq!(normal.try_recv().unwrap().text, "next task");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn manual_question_ignores_typed_answers_and_accepts_explicit_choice() {
+    let hub = SteeringHub::new();
+    let mut normal = hub.subscribe();
+    let q = hub.begin_clarification(hub.intent_generation(), None, false).unwrap();
+    hub.send(SteerEvent::text_final("unrelated typed words", 3));
+    assert!(normal.try_recv().is_err());
+    assert!(q.try_answer().is_none());
+    assert!(q.choose("Continue"));
+    assert!(!q.choose("Second choice"));
+    assert_eq!(q.try_answer().as_deref(), Some("Continue"));
+}

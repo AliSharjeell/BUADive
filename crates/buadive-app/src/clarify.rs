@@ -275,14 +275,15 @@ mod native {
                         return true;
                     }
                     if s.request.mode == ClarificationMode::ManualTakeover {
-                        s.answer = Some(
-                            "I completed the manual step; please inspect the current screen."
-                                .into(),
+                        s.inbox.choose(
+                            "I completed the manual step; please inspect the current screen.",
                         );
                     } else if let Some(label) = s.request.options.get(i) {
-                        s.answer = s.request.answer(label);
+                        s.inbox.choose(label);
                     }
-                    s.answer.is_some()
+                    // Choices and text/voice use exactly the same one-answer mailbox.
+                    // The timer consumes whichever answer arrived first.
+                    false
                 });
                 if close {
                     let _ = unsafe { DestroyWindow(hwnd) };
