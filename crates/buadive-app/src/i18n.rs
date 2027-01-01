@@ -860,6 +860,7 @@ mod tests {
         for key in keys {
             assert!(has_han(tr(UiLanguage::ChineseSimplified, key)), "missing Chinese translation for {key:?}");
             assert!(has_bengali(tr(UiLanguage::Bengali, key)), "missing Bengali translation for {key:?}");
+            assert_ne!(tr(UiLanguage::Turkish, key), key, "missing Turkish translation for {key:?}");
         }
     }
 
