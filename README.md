@@ -59,7 +59,7 @@ Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “an
 1. Download **BUA-Dive-Setup.exe** from [Releases](https://github.com/AliSharjeell/BUADive/releases). If an older copy is running, quit it from the tray icon first.
 2. Run it. The installer isn't code-signed yet, so Windows may warn you. It installs to `%LOCALAPPDATA%\Programs\BUA Dive`, adds **BUA Dive** to Start and opens the welcome screen. You don't need Rust or any other tools.
 3. Choose **Install voice** (Cohere Transcribe 2 Nano, about 320 MiB plus a small runtime), or skip it and type.
-4. Choose a provider and sign in. The welcome screen offers Codex and Antigravity. The others are under **Settings → Providers**. Install buttons use Windows Package Manager.
+4. Choose Codex or Antigravity on the welcome screen. If you’re already signed in, select **Use provider** to switch without signing in again. For other providers, open **Choose model**. Install buttons use Windows Package Manager.
 
 ## Install on macOS
 
@@ -84,7 +84,7 @@ The [Linux guide](docs/linux.md) lists the GTK and AT-SPI packages you need and 
 
 ## Connect a model
 
-Everything is under **Settings → Providers**.
+Choose your active provider and model under **Settings → Model → Connection**. To install a provider or manage its sign-in, go to **Settings → Providers**.
 
 ### Subscriptions you already have
 

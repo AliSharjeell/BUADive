@@ -2884,6 +2884,37 @@ mod tests {
     }
 
     #[test]
+    fn welcome_switches_to_an_already_signed_in_provider() {
+        let mut state = CompanionState::preview_demo();
+        state.setup_page = Some(2);
+        let cfg = &mut state.cfg_snapshot;
+        cfg.add_account(ProviderKind::Codex, "Work", "saved-codex-model").unwrap();
+        let work = cfg.account_id(&ProviderKind::Codex).unwrap();
+        cfg.select_account(ProviderKind::Antigravity, None, "gemini-helium");
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+
+        assert_eq!(rt.state.cfg_snapshot.provider, ProviderKind::Antigravity);
+        assert!(rt.find_by_role("button", "Signed in  ·  Antigravity").unwrap().disabled);
+        assert!(!rt.find_by_role("button", "Use provider  ·  Codex").unwrap().disabled);
+        rt.click("welcome-codex");
+        rt.frame(0.1);
+
+        let cfg = &rt.state.cfg_snapshot;
+        assert_eq!(cfg.provider, ProviderKind::Codex);
+        assert_eq!(cfg.account_id(&ProviderKind::Codex), Some(work));
+        assert_eq!(cfg.model, "saved-codex-model");
+        assert_eq!(rt.state.setup_page, Some(2));
+        assert!(rt.find_by_role("button", "Signed in  ·  Codex").unwrap().disabled);
+        assert!(!rt.find_by_role("button", "Use provider  ·  Antigravity").unwrap().disabled);
+
+        rt.state.discovering_providers = true;
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.find_by_role("button", "Use provider  ·  Antigravity").unwrap().disabled);
+    }
+
+    #[test]
     fn provider_model_and_microphone_menus_open_above_settings() {
         for (label, page) in [
             ("Provider", 0),
