@@ -10,6 +10,7 @@ mod search;
 mod agenda;
 mod route_watch;
 mod local;
+mod drive;
 #[cfg(target_os = "linux")]
 mod jev_navigation;
 #[cfg(test)]

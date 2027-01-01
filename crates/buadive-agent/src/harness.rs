@@ -1,6 +1,6 @@
 use crate::agenda::{self, Change, Paused, PausedTaskStatus};
 use crate::controller::{self, ControllerDecision, EvidenceNeed};
-use crate::executor::{ToolExecutor, VIEW_NODES};
+use crate::executor::{ExecutedAction, ToolExecutor, VIEW_NODES};
 use crate::gate::{ActionKey, DispatchCheck, ExecutionGate, GateVerdict, WindowBinding};
 use crate::lens_flow::resolve_lens_selection;
 use crate::prepare::SessionPreparer;
@@ -5969,16 +5969,26 @@ impl AgentHarness {
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom");
                         let action_started = Instant::now();
                         let exec_res = {
-                            let exec_fut = self.executor.execute_batch_step(
-                                &planned.tool,
-                                &planned.args,
-                                last_snap.as_ref(),
-                                &cfg,
-                                observe_after,
-                                Some(self.hub.clone()),
-                                key_frame_batch && idx + 1 < batch_len,
-                                idx == 0 || step_needs_observe[idx - 1],
-                            );
+                            let drive_goal = (planned.tool == "drive").then(|| input.text.clone());
+                            let exec_fut = async {
+                                match &drive_goal {
+                                    Some(goal) => self.drive(&run_id, step, &planned.args, goal, &cfg).await,
+                                    None => {
+                                        self.executor
+                                            .execute_batch_step(
+                                                &planned.tool,
+                                                &planned.args,
+                                                last_snap.as_ref(),
+                                                &cfg,
+                                                observe_after,
+                                                Some(self.hub.clone()),
+                                                key_frame_batch && idx + 1 < batch_len,
+                                                idx == 0 || step_needs_observe[idx - 1],
+                                            )
+                                            .await
+                                    }
+                                }
+                            };
                             tokio::pin!(exec_fut);
                             // Set while play runs and the user is adding to the request.
                             let mut told_more = false;
@@ -6830,6 +6840,22 @@ impl AgentHarness {
             return true;
         }
         false
+    }
+
+    /// The planner's steps done by the local driver, with each command it gave in the trace.
+    async fn drive(&self, run_id: &str, step: usize, args: &serde_json::Value, goal: &str, cfg: &AppConfig) -> Result<ExecutedAction> {
+        let steps = crate::drive::steps(args)?;
+        let started = Instant::now();
+        let confirm = self.confirm_handler.clone();
+        let report = crate::drive::run(&self.executor, confirm, cfg, &self.hub, goal, &steps, |command, ms| {
+            let event = TraceEvent::new(step, TraceEventKind::LocalDecision, format!("Dive-Vision drive ({ms} ms)"), command);
+            self.traces.push_event(run_id, event);
+        })
+        .await?;
+        let snapshot = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok();
+        let acted = report.done.iter().filter(|action| *action != "wait").count();
+        let summary = format!("Filled in {acted} actions for {} steps", steps.len());
+        Ok(ExecutedAction::from_local("drive", summary, report.to_string(), started.elapsed(), acted > 0, snapshot))
     }
 
     fn apply_steer_event(
@@ -9381,6 +9407,7 @@ fn is_non_nav_interaction_tool(tool: &str) -> bool {
             | "expand"
             | "snippet"
             | "play"
+            | "drive"
     )
 }
 

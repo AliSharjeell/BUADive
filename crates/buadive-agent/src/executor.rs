@@ -68,6 +68,41 @@ pub struct ExecutedAction {
     pub aborted_by_user: bool,
 }
 
+impl ExecutedAction {
+    /// A result from work done outside the executor, such as the local driver.
+    pub(crate) fn from_local(
+        tool: &str,
+        summary: String,
+        output: String,
+        elapsed: Duration,
+        observed_effect: bool,
+        new_snapshot: Option<UiSnapshot>,
+    ) -> Self {
+        Self {
+            watch_matched: None,
+            #[cfg(target_os = "linux")]
+            opened_fallback: false,
+            tool: tool.into(),
+            summary,
+            output,
+            duration_ms: elapsed.as_millis() as u64,
+            dispatched_at_offset_ms: 0,
+            observation_ms: 0,
+            observed_effect,
+            cv_checked: false,
+            #[cfg(target_os = "linux")]
+            settled_visual_change: false,
+            uia_full_snapshots: usize::from(new_snapshot.is_some()),
+            image_meta: None,
+            scroll_panel_rect: None,
+            scroll_point: None,
+            new_snapshot,
+            attached_image: None,
+            aborted_by_user: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ShotTransform {
     pub orig_left: i32,
@@ -176,6 +211,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "drag_drop" => "Dragging and dropping",
         "hold_key" => "Holding key",
         "play" => "Playing",
+        "drive" => "Filling in",
         "relative_move" => "Moving pointer",
         "clipboard_copy_files" => "Copying files",
         "clipboard_read" => "Reading clipboard",

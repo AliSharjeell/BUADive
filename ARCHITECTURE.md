@@ -135,6 +135,19 @@ is its local eyes:
   in a low-resolution pass and then a zoomed crop.
 - Local reflex and stream reflex (the latter in shadow mode only, via
   `BUADIVE_STREAM_SHADOW`).
+- The driver: with `dive-vision-0.8b-driver-lora-f16.gguf` in the pack, the planner gets a
+  `drive {"steps": [...]}` tool (`drive.rs`) and Dive-Vision does the steps itself from the
+  control tree (`to_driver_prompt`), one command per look. The adapter is a LoRA used only
+  for driver requests; the server switches it off after starting, since it otherwise applies
+  it to every request. The grammar lets it name only controls on screen, it may type only
+  words from the request or the steps, each action goes through the same approval as the
+  planner's, and it hands back on a missing control, a changed window, a repeated command or
+  a change of mind. It is trained on generated practice apps
+  (`training/dive_vision/driver_data.py`, `train_driver.py`), never on user screens.
+
+  llama.cpp cannot reuse part of a prompt for this model (half its layers are recurrent), so
+  each step re-reads the whole prompt: about 2 ms a token on Iris Xe, which is why the
+  driver's system prompt is one line.
 
 ## Memory and the session
 

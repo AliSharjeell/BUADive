@@ -104,6 +104,8 @@ pub(crate) fn approval_label(
         "window_control" | "focus_window" => None,
         // Presses only game keys, never a send, buy or delete button, and stops with the window.
         "play" => None,
+        // Each action the driver takes is checked here as it is taken.
+        "drive" => None,
         // Default-deny any unrecognized/future tool (#62).
         other => Some(format!("run tool '{other}'")),
     }

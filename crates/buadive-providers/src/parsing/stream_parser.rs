@@ -580,6 +580,7 @@ pub fn is_allowed_tool(tool: &str) -> bool {
             | "drag_drop"
             | "hold_key"
             | "play"
+            | "drive"
             | "relative_move"
             | "clipboard_copy_files"
             | "clipboard_read"
@@ -648,6 +649,11 @@ pub fn validate_tool_schema(tool: &str, args: &Value) -> Result<(), String> {
         "app_control" => {
             if args.get("action").and_then(|v| v.as_str()).and_then(buadive_core::AppCommand::from_id).is_none() {
                 return Err("app_control requires action stop_listening, hide_notch, show_notch or open_window".into());
+            }
+        }
+        "drive" => {
+            if args.get("steps").and_then(|v| v.as_array()).is_none_or(|s| s.is_empty()) {
+                return Err("drive requires a non-empty 'steps' list".into());
             }
         }
         "play" => {

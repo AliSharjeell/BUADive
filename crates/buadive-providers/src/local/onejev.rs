@@ -532,6 +532,14 @@ impl OneJevClient {
             "4".into(),
             "--no-webui".into(),
         ];
+        // Loaded but switched off once it is up: only a driver request turns it on.
+        let adapter = crate::local::driver::driver_adapter();
+        let driver = adapter.is_some();
+        if let Some(adapter) = adapter {
+            args.push("--lora".into());
+            args.push(adapter.to_string_lossy().into_owned());
+            args.push("--lora-init-without-apply".into());
+        }
         let has_vision = if let Some(ref mm) = status.mmproj_path {
             args.push("--mmproj".into());
             args.push(mm.to_string_lossy().into_owned());
@@ -612,6 +620,17 @@ impl OneJevClient {
                     if let Some(ref mut srv) = *self.server.lock().await {
                         srv.media_marker = marker.clone();
                         srv.backend = Some(backend);
+                    }
+                    // The server applies a loaded adapter to every request unless told otherwise
+                    // (`--lora-init-without-apply` doesn't stop it).
+                    if driver {
+                        self.http
+                            .post(format!("http://127.0.0.1:{port}/lora-adapters"))
+                            .json(&json!([{"id": 0, "scale": 0.0}]))
+                            .send()
+                            .await
+                            .and_then(|r| r.error_for_status())
+                            .context("could not switch the driver adapter off")?;
                     }
                     return Ok((port, has_vision, marker));
                 }
@@ -752,6 +771,25 @@ impl OneJevClient {
     }
 
     /// Mode A (`Dive-Vision-0.8B`): zero-image UIA DOM -> RIL v2 desktop reflex on the shared server.
+    /// The next command for the planner's steps, from the driver adapter. Names only `ids`.
+    pub async fn infer_driver(&self, request: &str, ids: &[&str]) -> Result<crate::local_reflex::LocalReflexReply> {
+        let _fg = self.acquire_foreground();
+        let (port, _, _) = self.ensure_running().await?;
+        let started = Instant::now();
+        let body = json!({
+            "prompt": crate::local::driver::driver_prompt(request),
+            "n_predict": 96,
+            "temperature": 0.0,
+            "top_k": 1,
+            "cache_prompt": true,
+            "id_slot": 0,
+            "grammar": crate::local::driver::driver_grammar(ids),
+            "stop": ["»", "<|im_end|>"],
+            "lora": [{"id": 0, "scale": 1.0}]
+        });
+        self.post_ril_completion(port, body, started, None).await
+    }
+
     pub async fn infer_dom_ril(
         &self,
         speech: &str,
