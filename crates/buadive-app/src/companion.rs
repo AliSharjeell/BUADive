@@ -1505,7 +1505,7 @@ impl CompanionState {
                 if let Some(ref deps) = self.deps {
                     let result = deps.harness.traces.clear();
                     // The saved session was cleared separately from recent activity.
-                    deps.new_session_signal.store(true, Ordering::SeqCst);
+                    self.reset_session();
                     if let Err(e) = result {
                         self.toast = Some(i18n::could_not_clear_recent_activity(lang, e));
                         return;
@@ -1584,6 +1584,24 @@ impl CompanionState {
         true
     }
 
+    // The notch thread can move or lock the panel between companion updates.
+    // Only explicit placement controls should replace those live preferences.
+    fn change_notch_placement(&mut self, change: impl FnOnce(&mut AppConfig)) {
+        if let Some(deps) = &self.deps {
+            let mut cfg = deps.config.write();
+            change(&mut cfg);
+            self.cfg_snapshot.notch_anchor = cfg.notch_anchor;
+            self.cfg_snapshot.notch_locked = cfg.notch_locked;
+            self.cfg_snapshot.bottom_notch = cfg.bottom_notch;
+            self.cfg_snapshot.floating_notch = cfg.floating_notch;
+            self.toast = cfg.save().err().map(|e| i18n::save_error(self.lang(), e));
+            drop(cfg);
+            crate::notch::wake();
+        } else {
+            change(&mut self.cfg_snapshot);
+        }
+    }
+
     fn commit_config(&mut self, save_to_disk: bool) {
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         self.cfg_snapshot.normalize_model_variant();
@@ -1619,15 +1637,15 @@ impl CompanionState {
                 .providers
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
-            *deps.config.write() = self.cfg_snapshot.clone();
-            crate::notch::wake();
-        }
-        // Headless previews exercise real switches without a live profile.
-        if save_to_disk && self.deps.is_some() {
-            match self.cfg_snapshot.save() {
-                Ok(_) => self.toast = None,
-                Err(e) => self.toast = Some(i18n::save_error(self.lang(), e)),
+            let mut cfg = deps.config.write();
+            self.cfg_snapshot.notch_anchor = cfg.notch_anchor;
+            self.cfg_snapshot.notch_locked = cfg.notch_locked;
+            *cfg = self.cfg_snapshot.clone();
+            if save_to_disk {
+                self.toast = cfg.save().err().map(|e| i18n::save_error(self.lang(), e));
             }
+            drop(cfg);
+            crate::notch::wake();
         }
     }
 
@@ -2325,7 +2343,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut last_meter = (0u8, String::new(), false, false);
                 let notch_visibility = || {
                     let cfg = pulse_deps.config.read();
-                    (cfg.hide_notch, cfg.speech_only_notch)
+                    (cfg.hide_notch, cfg.speech_only_notch, cfg.notch_locked, cfg.notch_anchor)
                 };
                 let mut notch_hidden = notch_visibility();
                 loop {
@@ -2351,12 +2369,15 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     if voice_changed { crate::notch::wake(); }
                     voice_state = Some(next);
-                    // Voice can change this setting. Without this, the next save here would undo it.
+                    // Voice, dragging the notch and its tray menu change these settings.
+                    // Without this, the next save here would undo them.
                     let hidden = notch_visibility();
                     if std::mem::replace(&mut notch_hidden, hidden) != hidden {
                         pulse_handle.update(move |s, _| {
                             s.cfg_snapshot.hide_notch = hidden.0;
                             s.cfg_snapshot.speech_only_notch = hidden.1;
+                            s.cfg_snapshot.notch_locked = hidden.2;
+                            s.cfg_snapshot.notch_anchor = hidden.3;
                         });
                     }
                     #[cfg(target_os = "linux")]
@@ -3308,6 +3329,58 @@ mod tests {
             rt.frame(0.1);
             assert!(rt.find("speech-model-banner").is_none());
         }
+    }
+
+    #[test]
+    fn notch_sliders_adjust_size_and_text_independently() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 2;
+        state.cfg_snapshot.overlay_scale.size_percent = 100;
+        state.cfg_snapshot.overlay_scale.text_percent = 100;
+        let mut rt = preview_runtime(state, (1140., 900.), 1.);
+        rt.frame(0.);
+        rt.click("notch-size");
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.text_percent, 100);
+        rt.frame(0.3);
+        rt.click("notch-text");
+        assert!(rt.state.cfg_snapshot.overlay_scale.text_percent > 100);
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn notch_lock_and_reset_change_only_the_notch_position() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 2;
+        state.cfg_snapshot.notch_locked = false;
+        state.cfg_snapshot.notch_anchor = None;
+        let mut rt = preview_runtime(state, (1140., 1400.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("btn-reset-notch").is_none(), "nothing to reset before a drag");
+        rt.click("sw-lock-notch");
+        assert!(rt.state.cfg_snapshot.notch_locked);
+        rt.frame(0.3);
+        rt.click("sw-lock-notch");
+        assert!(!rt.state.cfg_snapshot.notch_locked);
+
+        rt.state.cfg_snapshot.notch_anchor = Some((400, 700));
+        rt.invalidate();
+        rt.frame(0.6);
+        rt.click("btn-reset-notch");
+        assert_eq!(rt.state.cfg_snapshot.notch_anchor, None);
+        assert!(!rt.state.cfg_snapshot.notch_locked);
+
+        // Choosing an edge also puts a dragged notch back on it.
+        rt.state.cfg_snapshot.notch_anchor = Some((400, 700));
+        let bottom = rt.state.cfg_snapshot.bottom_notch;
+        rt.invalidate();
+        rt.frame(0.9);
+        rt.click("sw-bottom-notch");
+        assert_eq!(rt.state.cfg_snapshot.bottom_notch, !bottom);
+        assert_eq!(rt.state.cfg_snapshot.notch_anchor, None);
     }
 
     #[test]

@@ -106,6 +106,8 @@ fn caption(frame: u32, motion: &mut NotchMotion) -> Pixmap {
     };
     motion.advance((24..704).contains(&frame), true, 0., 1. / FPS as f32, false);
     let rows = NotchRows {
+        text_scale: 1.,
+        page_limit: REPLY_PAGE_LINES,
         lang: UiLanguage::English,
         activity,
         running: activity != Idle,
@@ -133,6 +135,8 @@ fn caption(frame: u32, motion: &mut NotchMotion) -> Pixmap {
         speaking: false,
         listening: false,
         typing_active: false,
+        has_reply: false,
+        previous_reply: false,
         draft: "",
     };
     paint_notch(

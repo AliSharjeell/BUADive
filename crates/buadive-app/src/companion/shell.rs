@@ -183,11 +183,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .on_press(|s: &mut CompanionState| {
             s.close_sidebar();
             s.tab = ActiveTab::Timeline;
-            if let Some(d) = &s.deps {
-                d.new_session_signal.store(true, Ordering::SeqCst);
-                // Dropped now too, so a relaunch before the next command does not bring it back.
-                d.harness.forget_session();
-            }
+            s.reset_session();
             s.fresh_session = true;
             s.details = false;
             s.toast = Some(tr(s.lang(), "Next command starts a new session. Saved memory stays available.").into());
