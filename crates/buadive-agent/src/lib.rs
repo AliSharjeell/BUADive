@@ -45,7 +45,8 @@ pub(crate) use games::{bot, search};
 pub(crate) use games::{linux_blocks, linux_board, linux_gameplay};
 pub use games::tictactoe;
 
-pub(crate) use plans::{plan_guard, shapes};
+pub use plans::plan_guard;
+pub(crate) use plans::shapes;
 
 pub use runtime::{draft_stream, prepare, settle, stream_shadow, thought_spec};
 
