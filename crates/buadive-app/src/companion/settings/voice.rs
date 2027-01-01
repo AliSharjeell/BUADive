@@ -249,7 +249,7 @@ fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let lang = s.lang();
     let on = s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent;
     let selected = usize::from(s.cfg_snapshot.voice.speech_output == SpeechOutput::ElevenLabs);
-    let choice = SegmentedControl::new(&["On-device Piper", "ElevenLabs"], Some(selected))
+    let choice = SegmentedControl::new(&[tr(lang, "On-device Piper"), tr(lang, "ElevenLabs")], Some(selected))
         .key("seg-speech-output")
         .fit()
         .on_pick(|s: &mut CompanionState, idx: usize, _| {
@@ -259,23 +259,23 @@ fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .build(k);
     if selected == 1 {
         return col().w_full().gap(10.)
-            .child(field_label("Spoken replies · ElevenLabs Flash v2.5 (0.5 credit per character). Requires internet."))
+            .child(field_label(tr(lang, "Spoken replies · ElevenLabs Flash v2.5 (0.5 credit per character). Requires internet.")))
             .child(choice)
             .child(TextInput::new(&s.elevenlabs_key_edit)
-                .secure().width(None).placeholder("ElevenLabs API key")
+                .secure().width(None).placeholder(tr(lang, "ElevenLabs API key"))
                 .on_edit(|s: &mut CompanionState| &mut s.elevenlabs_key_edit)
                 .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-                .label("API key").build(k))
+                .label(tr(lang, "API key")).build(k))
             .child(TextInput::new(&s.elevenlabs_voice_edit)
-                .width(None).placeholder("Voice Design voice ID")
+                .width(None).placeholder(tr(lang, "Voice Design voice ID"))
                 .on_edit(|s: &mut CompanionState| &mut s.elevenlabs_voice_edit)
                 .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-                .label("Voice ID").build(k))
-            .child(field_label("On the free plan, create a voice with ElevenLabs Voice Design and copy its ID from My Voices. Saved Voice Library voices require a paid plan for API use. Reply text is sent to ElevenLabs."))
-            .child(toggle_row("Read replies aloud", "Speak each completed reply.", on,
+                .label(tr(lang, "Voice ID")).build(k))
+            .child(field_label(tr(lang, "On the free plan, create a voice with ElevenLabs Voice Design and copy its ID from My Voices. Saved Voice Library voices require a paid plan for API use. Reply text is sent to ElevenLabs.")))
+            .child(toggle_row(tr(lang, "Read replies aloud"), tr(lang, "Speak each completed reply."), on,
                 "sw-read-replies", move |s| {
                     if !on && (s.elevenlabs_key_edit.text.trim().is_empty() || s.elevenlabs_voice_edit.text.trim().is_empty()) {
-                        s.toast = Some("Add an ElevenLabs API key and voice ID first".into());
+                        s.toast = Some(tr(lang, "Add an ElevenLabs API key and voice ID first").into());
                     } else {
                         s.read_replies(!on);
                     }

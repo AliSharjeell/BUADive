@@ -844,6 +844,26 @@ mod tests {
     }
 
     #[test]
+    fn elevenlabs_settings_are_localized() {
+        let keys = [
+            "API key",
+            "Add an ElevenLabs API key and voice ID first",
+            "ElevenLabs",
+            "ElevenLabs API key",
+            "On-device Piper",
+            "On the free plan, create a voice with ElevenLabs Voice Design and copy its ID from My Voices. Saved Voice Library voices require a paid plan for API use. Reply text is sent to ElevenLabs.",
+            "Speak each completed reply.",
+            "Spoken replies · ElevenLabs Flash v2.5 (0.5 credit per character). Requires internet.",
+            "Voice Design voice ID",
+            "Voice ID",
+        ];
+        for key in keys {
+            assert!(has_han(tr(UiLanguage::ChineseSimplified, key)), "missing Chinese translation for {key:?}");
+            assert!(has_bengali(tr(UiLanguage::Bengali, key)), "missing Bengali translation for {key:?}");
+        }
+    }
+
+    #[test]
     fn every_bengali_entry_is_translated() {
         let untranslated: Vec<&str> = bn::ENTRIES
             .iter()

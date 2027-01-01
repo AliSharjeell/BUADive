@@ -224,9 +224,10 @@ async fn play_elevenlabs(config: &VoiceConfig, spoken: &str, guard: &SpeechFeedb
 async fn synthesize_elevenlabs(config: &VoiceConfig, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
     let voice_id = config.elevenlabs_voice_id.trim();
     ensure!(voice_id.chars().all(|c| c.is_ascii_alphanumeric()), "Invalid ElevenLabs voice ID");
-      let client = reqwest::Client::builder()
-          .timeout(Duration::from_secs(300))
-          .build()?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .build()?;
     for chunk in speech_chunks(text, 10_000) {
         let mut response = client
             .post(format!("https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format=pcm_16000"))

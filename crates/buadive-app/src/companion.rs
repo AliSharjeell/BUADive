@@ -3013,7 +3013,17 @@ mod tests {
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
         // Clicking Cohere switches right back to main.
-        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
+        let cohere_key = format!("speech-{}", SpeechModel::Cohere2Nano.file_name());
+        let mut clicked = false;
+        for _ in 0..12 {
+            if rt.try_click(&cohere_key).is_ok() {
+                clicked = true;
+                break;
+            }
+            rt.wheel(800., 550., -180.);
+            rt.frame(0.016);
+        }
+        assert!(clicked, "Cohere chip must be reachable by scrolling the Voice settings");
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
@@ -3044,7 +3054,16 @@ mod tests {
                 "Qwen3-ASR chip overflows window {size:?}: {:?}",
                 chip.rect
             );
-            rt.click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)");
+            let mut clicked = false;
+            for _ in 0..16 {
+                if rt.try_click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)").is_ok() {
+                    clicked = true;
+                    break;
+                }
+                rt.wheel(size.0 * 0.7, size.1 * 0.6, -180.);
+                rt.frame(0.016);
+            }
+            assert!(clicked, "Qwen3-ASR chip must be reachable by scrolling at {size:?}");
             assert_eq!(rt.state.speech_model, SpeechModel::Qwen3Asr);
         }
     }
