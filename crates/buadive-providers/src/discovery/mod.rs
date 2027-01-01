@@ -472,9 +472,9 @@ async fn account_status(
         let cfg = buadive_core::AppConfig::load();
         let api = cfg.account(&kind).filter(|a| a.kind.is_byok()).map_or(&cfg.byok, |a| &a.api);
         let base = crate::byok::client::openai_base(&api.openai_base_url).to_string();
-        let key = api.openai_api_key.trim().to_string();
+        let key = crate::byok::client::clean_bearer_key(&api.openai_api_key).to_string();
         // Local servers need no key; remote gateways need one before probing.
-        if !key.is_empty() || is_loopback_base(&base) {
+        if !key.is_empty() || crate::byok::client::is_local_loopback_url(&base) {
             if let Some(live) = probe_openai_compat_models(&base, &key).await {
                 models = live;
                 source = "API".to_string();
@@ -532,17 +532,6 @@ async fn probe_live_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uui
         ProviderKind::Codex => probe_codex_models(exe, id).await,
         _ => Ok(None),
     }
-}
-
-/// Local OpenAI-compatible servers (LM Studio, Ollama) serve `/v1` on loopback and
-/// need no API key to list their models.
-fn is_loopback_base(base: &str) -> bool {
-    reqwest::Url::parse(base)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .is_some_and(|h| {
-            h == "127.0.0.1" || h == "localhost" || h == "[::1]" || h == "::1" || h == "0.0.0.0"
-        })
 }
 
 /// Fetches the live model list from an OpenAI-compatible endpoint (`GET {base}/models`).

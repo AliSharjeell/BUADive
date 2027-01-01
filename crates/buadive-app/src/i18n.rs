@@ -78,6 +78,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         SpeechModel::GigaAm => "Russian + English, runs locally",
         SpeechModel::Qwen3Asr => "Chinese, Indonesian + English, runs locally",
         SpeechModel::WhisperUrdu => "Urdu (Pakistan), runs locally",
+        SpeechModel::WhisperSindhi => "Sindhi (Pakistan), runs locally",
         SpeechModel::IndicFlexBengali => {
             "Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat. Bengali, native script."
         }
@@ -274,6 +275,11 @@ pub fn found_microphones(lang: UiLanguage, count: usize) -> String {
 pub fn could_not_clear_memory(lang: UiLanguage, err: impl std::fmt::Display) -> String {
     let err = err.to_string();
     t(lang, "Could not clear memory: {err}", &[("err", err.as_str())])
+}
+
+pub fn could_not_clear_recent_activity(lang: UiLanguage, err: impl std::fmt::Display) -> String {
+    let err = err.to_string();
+    t(lang, "Could not clear recent activity: {err}", &[("err", err.as_str())])
 }
 
 pub fn save_error(lang: UiLanguage, err: impl std::fmt::Display) -> String {

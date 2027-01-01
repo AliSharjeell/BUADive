@@ -11,7 +11,7 @@ use buadive_cursor::{
     mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
-    EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
+    EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction, shell_covering,
 };
 use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
@@ -294,7 +294,8 @@ impl ToolExecutor {
         self.execute_observed(tool, args, last_snap, cfg, true, None).await
     }
 
-    pub(crate) async fn execute_observed(
+    /// `execute`, ended early when `cancel_hub` is cancelled.
+    pub async fn execute_observed(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
@@ -377,7 +378,15 @@ impl ToolExecutor {
             if let Some(delay) = args.get("delay_ms").and_then(|v| v.as_u64()) {
                 let clamped = delay.min(1500);
                 if clamped > 0 {
-                    tokio::time::sleep(Duration::from_millis(clamped)).await;
+                    let pause = tokio::time::sleep(Duration::from_millis(clamped));
+                    match &cancel_hub {
+                        Some(hub) => tokio::select! {
+                            _ = hub.cancelled() => {}
+                            _ = pause => {}
+                        },
+                        None => pause.await,
+                    }
+                    check_cancel()?;
                 }
             }
         }
@@ -417,7 +426,13 @@ impl ToolExecutor {
                     | "wait"
             ) {
             let t0 = Instant::now();
-            let frame = capture_cv_region((window != 0).then_some(window), cv_region).ok();
+            let capture = move || capture_cv_region((window != 0).then_some(window), cv_region).ok();
+            let frame = if tool == "wait" {
+                // Let the harness receive a redirect while native capture is still running.
+                tokio::task::spawn_blocking(capture).await.ok().flatten()
+            } else {
+                capture()
+            };
             if t0.elapsed() > Duration::from_millis(85) && tool != "wait" {
                 None
             } else {
@@ -1267,14 +1282,14 @@ impl ToolExecutor {
                             }
                             _ => {
                                 ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "click fallback")?;
-                                let (cx, cy) = live_center;
+                                let (cx, cy) = element_click_point(window, node.rect, live_center, &node.name)?;
                                 mouse_click(window, cx, cy, false, false)?;
                                 output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                             }
                         }
                     } else {
                         ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "pointer click")?;
-                        let (cx, cy) = live_center;
+                        let (cx, cy) = element_click_point(window, node.rect, live_center, &node.name)?;
                         mouse_click(window, cx, cy, right, double)?;
                         output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                     }
@@ -1298,6 +1313,12 @@ impl ToolExecutor {
                         // at `y=-2171..-61`, which would otherwise click the desktop and select files!),
                         // while allowing verified macOS system HUD overlays (e.g. Cmd+Shift+5 bar,
                         // Control Center, Menu Bar Extras, Notification Center, Spotlight).
+                        // A point inside the window that the taskbar covers was meant for the window.
+                        if last_snap.is_some_and(|s| s.window.rect.contains_point(cx, cy))
+                            && shell_covering(window, cx, cy).is_some()
+                        {
+                            return Err(anyhow!("({cx},{cy}) is under the taskbar; scroll the target into view first"));
+                        }
                         if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
                             if is_off_window_click(win, cx, cy) {
                                 #[cfg(target_os = "macos")]
@@ -1380,7 +1401,14 @@ impl ToolExecutor {
                                 if independent {
                                     anyhow::ensure!(focused?.used_pattern, "Unable to focus the requested field");
                                 } else {
-                                    let _ = mouse_click(window, cx, cy, false, false);
+                                    match element_click_point(window, node.rect, (cx, cy), &node.name) {
+                                        Ok((x, y)) => {
+                                            let _ = mouse_click(window, x, y, false, false);
+                                        }
+                                        // Focused through UIA, so the typing still reaches the field.
+                                        Err(_) if focused.is_ok_and(|f| f.used_pattern) => {}
+                                        Err(err) => return Err(err),
+                                    }
                                 }
                                 tokio::time::sleep(Duration::from_millis(20)).await;
                                 if should_move_caret_to_end(
@@ -1463,7 +1491,7 @@ impl ToolExecutor {
                             // A fallback click could undo the change.
                             Err(err) => return Err(err),
                             Ok(_) => {
-                                let (cx, cy) = node.center();
+                                let (cx, cy) = element_click_point(window, node.rect, node.center(), &node.name)?;
                                 check_pointer_fallback()?;
                                 mouse_click(window, cx, cy, false, false)?;
                                 output = format!("Clicked to toggle \"{}\"", node.name);
@@ -1486,7 +1514,7 @@ impl ToolExecutor {
                 match self.uia.select(&node.id).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
-                        let (cx, cy) = node.center();
+                        let (cx, cy) = element_click_point(window, node.rect, node.center(), &node.name)?;
                         check_pointer_fallback()?;
                         mouse_click(window, cx, cy, false, false)?;
                         output = format!("Clicked to select \"{}\"", node.name);
@@ -1508,7 +1536,7 @@ impl ToolExecutor {
                 match self.uia.expand(&node.id, expand).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
-                        let (cx, cy) = node.center();
+                        let (cx, cy) = element_click_point(window, node.rect, node.center(), &node.name)?;
                         check_pointer_fallback()?;
                         mouse_click(window, cx, cy, false, false)?;
                         output = format!("Clicked to toggle expand \"{}\"", node.name);
@@ -2500,6 +2528,7 @@ impl ToolExecutor {
                             "click_number",
                         )?;
                         let target_hwnd = if badge_hwnd != 0 { badge_hwnd } else { window };
+                        let (cx, cy) = element_click_point(target_hwnd, expected_rect, (cx, cy), &cand.name)?;
                         mouse_click(target_hwnd, cx, cy, false, false)?;
                         output = format!("Clicked #{} \"{}\" at ({},{})", num, cand.name, cx, cy);
                     }
@@ -4033,6 +4062,43 @@ fn parse_drag_request(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Pa
         relative,
         is_3d,
     })
+}
+
+/// Where to click a control of `window` whose center is `center`. One cut off at the bottom of a
+/// maximized window has its center under the taskbar, where a click opens whatever is pinned
+/// there, so the click moves into the part still showing, or is refused.
+fn element_click_point(window: isize, rect: buadive_uia::Rect, center: (i32, i32), name: &str) -> Result<(i32, i32)> {
+    match shell_covering(window, center.0, center.1) {
+        None => Ok(center),
+        Some(shell) => uncovered_point(rect, shell)
+            .ok_or_else(|| anyhow!("'{name}' is under the taskbar; scroll it into view first")),
+    }
+}
+
+/// The middle of what the strip `(left, top, right, bottom)` leaves showing of `rect`.
+fn uncovered_point(rect: buadive_uia::Rect, strip: (i32, i32, i32, i32)) -> Option<(i32, i32)> {
+    let (left, top, right, bottom) = strip;
+    let mut part = rect;
+    if right - left >= bottom - top {
+        // A taskbar along the top or bottom.
+        if top > rect.top { part.bottom = part.bottom.min(top) } else { part.top = part.top.max(bottom) }
+    } else if left > rect.left {
+        part.right = part.right.min(left)
+    } else {
+        part.left = part.left.max(right)
+    }
+    (part.right - part.left >= 4 && part.bottom - part.top >= 4).then(|| part.center())
+}
+
+#[test]
+fn a_control_cut_off_by_the_taskbar_is_clicked_where_it_still_shows() {
+    let rect = |top, bottom| buadive_uia::Rect { left: 100, top, right: 300, bottom };
+    let taskbar = (0, 1824, 3072, 1920);
+    assert_eq!(uncovered_point(rect(1790, 1890), taskbar), Some((200, 1807)));
+    assert_eq!(uncovered_point(rect(1840, 1890), taskbar), None);
+    // A taskbar along the top, and one down the left side.
+    assert_eq!(uncovered_point(rect(40, 140), (0, 0, 3072, 96)), Some((200, 118)));
+    assert_eq!(uncovered_point(rect(500, 540), (0, 0, 150, 1920)), Some((225, 520)));
 }
 
 /// For hover-routed creative / 3D apps (Blender GHOST 3D viewport, Krita, Figma, Excalidraw),
