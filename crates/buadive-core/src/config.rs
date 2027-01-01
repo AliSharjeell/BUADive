@@ -352,6 +352,9 @@ pub struct VoiceConfig {
     /// Optional spoken feedback mode (defaults to Silent)
     #[serde(default)]
     pub feedback_mode: VoiceFeedbackMode,
+    /// Separate permission for extra Codex requests using task context and screenshots.
+    #[serde(default)]
+    pub codex_task_replies: bool,
     /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
     #[serde(default = "default_voice_idle_unload_secs")]
     pub idle_unload_secs: u64,
@@ -436,6 +439,7 @@ impl Default for VoiceConfig {
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
+            codex_task_replies: false,
             idle_unload_secs: default_voice_idle_unload_secs(),
         }
     }

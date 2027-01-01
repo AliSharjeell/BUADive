@@ -425,6 +425,60 @@ impl SteerEvent {
     }
 }
 
+// Do not divert requests phrased as questions ("Can you open Writer?").
+pub fn task_question(text: &str) -> bool {
+    if pointing_question(text) {
+        return false;
+    }
+    let lower = text.trim().to_ascii_lowercase();
+    let request = ["hey dive", "hey bua dive", "hey skydive", "bua dive", "skydive", "dive"]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(prefix)?.strip_prefix([' ', ',', ':', '!']))
+        .unwrap_or(&lower)
+        .trim_start();
+    let s = request.strip_prefix("also ").unwrap_or(request);
+    let interrogative = [
+        "what ",
+        "what's ",
+        "which ",
+        "why ",
+        "where ",
+        "how many ",
+        "how much ",
+        "how does ",
+        "how is ",
+        "how's ",
+        "is it ",
+        "is the ",
+        "does the ",
+        "are the ",
+        "can you tell me ",
+        "do you see ",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p));
+    if !interrogative {
+        return false;
+    }
+    ![
+        " then ",
+        " and open ",
+        " and make ",
+        " and change ",
+        " and save ",
+        " and write ",
+        " and add ",
+        " and delete ",
+        " and send ",
+        " and replace ",
+        " and switch ",
+        " and move ",
+    ]
+    .iter()
+    .any(|p| s.contains(p))
+        && !s.trim_end_matches('?').contains("? ")
+}
+
 /// A complete pointing question can consist entirely of words the recognizer
 /// normally ignores individually ("what", "does", "this", "mean").
 pub fn pointing_question(request: &str) -> bool {
@@ -544,12 +598,16 @@ impl SteeringHub {
         *self.question_handler.write() = handler;
     }
 
-    pub fn send(&self, mut event: SteerEvent) {
-        if event.is_user_intent()
+    /// A repeated final may close a question without replaying an already dispatched command.
+    pub fn try_question(&self, event: &SteerEvent) -> bool {
+        event.is_user_intent()
             && matches!(event.signal, SteerSignal::Speech | SteerSignal::UtteranceEnd)
             && !self.is_cancelled()
-            && self.question_handler.read().as_ref().is_some_and(|ask| ask(&event))
-        {
+            && self.question_handler.read().as_ref().is_some_and(|ask| ask(event))
+    }
+
+    pub fn send(&self, mut event: SteerEvent) {
+        if self.try_question(&event) {
             return;
         }
         if event.is_user_intent() && event.text_changed && event.pointer.is_none() {

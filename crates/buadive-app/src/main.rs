@@ -940,10 +940,13 @@ async fn run_cli_task(
         .then(|| tts::Speaker::attach(&mut harness, buadive_voice::SpeechFeedbackGuard::new(cfg.voice.feedback_mode), None));
     #[cfg(target_os = "linux")]
     if live_input {
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        harness.live_input_ready = Some(ready);
         let stop_speaker = speaker.clone();
         let live = hub.clone();
         // Do not hold the runtime open waiting for a terminal after the run ends.
         std::thread::Builder::new().name("buadive-input".into()).spawn(move || {
+            if started.recv().is_err() { return; }
             for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
                 let text = line.trim();
                 if text.is_empty() { continue; }

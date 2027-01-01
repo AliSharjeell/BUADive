@@ -9,7 +9,8 @@ struct FeedbackState {
     speaking: bool,
     last_spoken_text: String,
     echo_suppress_until: Option<Instant>,
-    cancel_count: u64,
+    generation: u64,
+    pending: usize,
 }
 
 /// An isolated "shush" is sometimes transcribed as a name. Only consider
@@ -95,6 +96,41 @@ pub struct SpeechFeedbackGuard {
     state: Arc<Mutex<FeedbackState>>,
 }
 
+#[cfg(target_os = "linux")]
+pub struct SpeechRequest {
+    guard: SpeechFeedbackGuard,
+    generation: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl SpeechRequest {
+    pub fn is_current(&self) -> bool {
+        self.guard.state.lock().generation == self.generation
+    }
+
+    pub fn begin_playback(&self, text: &str) -> bool {
+        let mut state = self.guard.state.lock();
+        state.generation == self.generation && begin_utterance(&mut state, text, 0).is_some()
+    }
+
+    pub fn finish_playback(&self) {
+        let mut state = self.guard.state.lock();
+        if state.generation == self.generation {
+            finish_utterance(&mut state);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SpeechRequest {
+    fn drop(&mut self) {
+        let mut state = self.guard.state.lock();
+        if state.generation == self.generation {
+            state.pending -= 1;
+        }
+    }
+}
+
 impl Default for SpeechFeedbackGuard {
     fn default() -> Self {
         Self::new(VoiceFeedbackMode::Silent)
@@ -109,7 +145,8 @@ impl SpeechFeedbackGuard {
                 speaking: false,
                 last_spoken_text: String::new(),
                 echo_suppress_until: None,
-                cancel_count: 0,
+                generation: 0,
+                pending: 0,
             })),
         }
     }
@@ -122,53 +159,37 @@ impl SpeechFeedbackGuard {
         let mut g = self.state.lock();
         g.mode = mode;
         if mode == VoiceFeedbackMode::Silent {
-            if g.speaking {
-                g.echo_suppress_until = Some(Instant::now() + Duration::from_millis(260));
-            }
-            g.speaking = false;
+            cancel(&mut g);
             g.last_spoken_text.clear();
         }
+    }
+
+    /// Register queued or synthesizing speech without engaging the microphone echo gate.
+    #[cfg(target_os = "linux")]
+    pub fn queue_utterance(&self) -> Option<SpeechRequest> {
+        let mut state = self.state.lock();
+        if state.mode == VoiceFeedbackMode::Silent {
+            return None;
+        }
+        state.pending += 1;
+        Some(SpeechRequest {
+            guard: self.clone(),
+            generation: state.generation,
+        })
     }
 
     /// Formats a status/reply according to the active feedback mode (`None` when Silent).
     pub fn begin_utterance(&self, text: &str, estimated_duration_ms: u64) -> Option<String> {
-        let mut g = self.state.lock();
-        let clean = text.trim();
-        if clean.is_empty() || g.mode == VoiceFeedbackMode::Silent {
-            return None;
-        }
-        let spoken = match g.mode {
-            VoiceFeedbackMode::Silent => return None,
-            VoiceFeedbackMode::Brief => clean.chars().take(90).collect::<String>(),
-            VoiceFeedbackMode::Conversational => clean.to_owned(),
-        };
-        g.speaking = true;
-        g.last_spoken_text = spoken.clone();
-        // Hold a short 350ms post-playback echo tail so room reverb never self-triggers commands
-        g.echo_suppress_until = Some(
-            Instant::now() + Duration::from_millis(estimated_duration_ms.clamp(200, 12_000) + 350),
-        );
-        Some(spoken)
+        begin_utterance(&mut self.state.lock(), text, estimated_duration_ms)
     }
 
     pub fn finish_utterance(&self) {
-        let mut g = self.state.lock();
-        g.speaking = false;
-        g.echo_suppress_until = Some(Instant::now() + Duration::from_millis(260));
+        finish_utterance(&mut self.state.lock());
     }
 
-    /// Immediately cancels spoken output when the user interrupts / barges in.
+    /// Cancels queued, synthesizing, or playing speech and reports whether any was active.
     pub fn cancel_on_barge_in(&self) -> bool {
-        let mut g = self.state.lock();
-        let was_speaking = g.speaking;
-        if was_speaking {
-            g.speaking = false;
-            g.last_spoken_text.clear();
-            // Cancelling audio does not purge sound already buffered by the device.
-            g.echo_suppress_until = Some(Instant::now() + Duration::from_millis(260));
-            g.cancel_count += 1;
-        }
-        was_speaking
+        cancel(&mut self.state.lock())
     }
 
     /// Gate the entire mic utterance, including audio already in the capture buffer.
@@ -205,9 +226,96 @@ impl SpeechFeedbackGuard {
     }
 }
 
+fn begin_utterance(
+    state: &mut FeedbackState,
+    text: &str,
+    estimated_duration_ms: u64,
+) -> Option<String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let spoken = match state.mode {
+        VoiceFeedbackMode::Silent => return None,
+        VoiceFeedbackMode::Brief => clean.chars().take(90).collect::<String>(),
+        VoiceFeedbackMode::Conversational => clean.to_owned(),
+    };
+    state.speaking = true;
+    state.last_spoken_text = spoken.clone();
+    // Hold a short echo tail so room reverb never self-triggers commands.
+    state.echo_suppress_until = Some(
+        Instant::now() + Duration::from_millis(estimated_duration_ms.clamp(200, 12_000) + 350),
+    );
+    Some(spoken)
+}
+
+fn finish_utterance(state: &mut FeedbackState) {
+    state.speaking = false;
+    state.echo_suppress_until = Some(Instant::now() + Duration::from_millis(260));
+}
+
+fn cancel(state: &mut FeedbackState) -> bool {
+    let active = state.speaking || state.pending != 0;
+    if state.speaking {
+        // The device may still contain buffered speech.
+        finish_utterance(state);
+    }
+    if active {
+        state.last_spoken_text.clear();
+        state.pending = 0;
+        state.generation = state.generation.wrapping_add(1);
+    }
+    active
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelling_synthesis_and_queued_speech_keeps_the_mic_available() {
+        let guard = SpeechFeedbackGuard::new(VoiceFeedbackMode::Conversational);
+        let synthesizing = guard.queue_utterance().unwrap();
+        let queued = guard.queue_utterance().unwrap();
+        assert!(!guard.suppress_commands());
+
+        assert!(guard.clone().cancel_on_barge_in());
+        assert!(!guard.cancel_on_barge_in());
+        assert!(!guard.suppress_commands());
+        assert!(!synthesizing.begin_playback("old reply"));
+        assert!(!queued.is_current());
+
+        let next = guard.queue_utterance().unwrap();
+        drop(synthesizing);
+        drop(queued);
+        assert!(next.begin_playback("new reply"));
+        assert!(guard.is_speaking());
+        next.finish_playback();
+        drop(next);
+        assert!(!guard.cancel_on_barge_in());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn re_enabling_speech_cannot_revive_a_disabled_request() {
+        let guard = SpeechFeedbackGuard::new(VoiceFeedbackMode::Conversational);
+        let playing = guard.queue_utterance().unwrap();
+        let queued = guard.queue_utterance().unwrap();
+        assert!(playing.begin_playback("playing reply"));
+
+        guard.set_mode(VoiceFeedbackMode::Silent);
+        assert!(!guard.is_speaking());
+        assert!(guard.suppress_commands());
+        assert!(guard.queue_utterance().is_none());
+        guard.set_mode(VoiceFeedbackMode::Brief);
+
+        assert!(!queued.begin_playback("queued reply"));
+        let next = guard.queue_utterance().unwrap();
+        assert!(next.begin_playback("new reply"));
+        playing.finish_playback();
+        assert!(guard.is_speaking());
+    }
 
     #[test]
     fn full_replies_are_preserved_and_echo_is_gated_past_playback() {

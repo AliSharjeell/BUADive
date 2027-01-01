@@ -2,12 +2,11 @@
 use anyhow::{Context, Result};
 use buadive_agent::{AgentHarness, AgentRunOutcome};
 use buadive_core::{SteeringHub, VoiceFeedbackMode};
-use buadive_voice::{SpeechFeedbackGuard, VoiceEngine, kokoro::Kokoro, play_kokoro};
+use buadive_voice::{
+    SpeechFeedbackGuard, VoiceEngine, kokoro::Kokoro, play_kokoro, speech_out::SpeechRequest,
+};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -68,7 +67,7 @@ enum Message {
     Speak {
         text: String,
         epoch: u64,
-        generation: u64,
+        request: SpeechRequest,
         queued: Instant,
         interim: bool,
     },
@@ -79,7 +78,6 @@ enum Message {
 pub struct Speaker {
     guard: SpeechFeedbackGuard,
     hub: SteeringHub,
-    generation: Arc<AtomicU64>,
     tx: mpsc::Sender<Message>,
 }
 
@@ -94,11 +92,10 @@ impl Speaker {
         let speaker = Self {
             guard: guard.clone(),
             hub: hub.clone(),
-            generation: Arc::default(),
             tx,
         };
-        let generation = speaker.generation.clone();
         let listener = speaker.clone();
+        harness.reply_available = installed;
         harness.on_reply = Some(Arc::new(move |text| {
             listener.stop();
             listener.enqueue(text, true);
@@ -108,48 +105,49 @@ impl Speaker {
             .spawn(move || {
                 let mut model = None;
                 while let Some(message) = rx.blocking_recv() {
-                    let (text, epoch, id, queued, interim) = match message {
+                    let (text, epoch, request, queued, interim) = match message {
                         Message::Speak {
                             text,
                             epoch,
-                            generation,
+                            request,
                             queued,
                             interim,
-                        } => (text, epoch, generation, queued, interim),
+                        } => (text, epoch, request, queued, interim),
                         Message::Drain(done) => {
                             let _ = done.send(());
                             continue;
                         }
                     };
                     let stale = || {
-                        id != generation.load(Ordering::Acquire)
-                            || epoch != hub.cancel_epoch()
-                            || hub.is_cancelled()
-                            || guard.mode() == VoiceFeedbackMode::Silent
+                        !request.is_current() || epoch != hub.cancel_epoch() || hub.is_cancelled()
                     };
                     if stale() {
                         continue;
                     }
                     // Keep the microphone available during model load and inference.
-                    let synthesized = (|| -> Result<Vec<i16>> {
+                    let synthesized = (|| -> Result<Option<Vec<i16>>> {
                         if model.is_none() {
                             model = Some(Kokoro::load(&pack()?)?);
+                        }
+                        if stale() {
+                            return Ok(None);
                         }
                         let samples = model
                             .as_mut()
                             .context("Missing Kokoro session")?
                             .synthesize(&text)?;
                         anyhow::ensure!(!samples.is_empty(), "Kokoro returned no samples");
-                        Ok(samples)
+                        Ok(Some(samples))
                     })();
                     let samples = match synthesized {
-                        Ok(samples) => samples,
+                        Ok(Some(samples)) => samples,
+                        Ok(None) => continue,
                         Err(e) => {
                             tracing::warn!("Kokoro synthesis failed: {e:#}");
                             continue;
                         }
                     };
-                    if stale() || guard.begin_utterance(&text, 0).is_none() {
+                    if stale() || !request.begin_playback(&text) {
                         continue;
                     }
                     if !stale() {
@@ -167,7 +165,7 @@ impl Speaker {
                             tracing::warn!("Kokoro playback failed: {e:#}");
                         }
                     }
-                    guard.finish_utterance();
+                    request.finish_playback();
                     if voice.is_some() {
                         crate::notch::wake();
                     }
@@ -180,13 +178,17 @@ impl Speaker {
     }
 
     fn enqueue(&self, text: &str, interim: bool) {
-        if self.guard.mode() == VoiceFeedbackMode::Silent || self.hub.is_cancelled() {
+        let epoch = self.hub.cancel_epoch();
+        if self.hub.is_cancelled() {
             return;
         }
+        let Some(request) = self.guard.queue_utterance() else {
+            return;
+        };
         let message = Message::Speak {
             text: text.to_owned(),
-            epoch: self.hub.cancel_epoch(),
-            generation: self.generation.load(Ordering::Acquire),
+            epoch,
+            request,
             queued: Instant::now(),
             interim,
         };
@@ -196,7 +198,6 @@ impl Speaker {
     }
 
     pub fn stop(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
         self.guard.cancel_on_barge_in();
     }
 

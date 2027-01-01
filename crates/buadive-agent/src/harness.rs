@@ -229,6 +229,9 @@ pub enum InputKind {
 pub struct AgentHarness {
     pub(crate) on_input: crate::dialogue::InputListener,
     pub on_reply: Option<crate::dialogue::Speak>,
+    pub reply_available: fn() -> bool,
+    #[cfg(target_os = "linux")]
+    pub live_input_ready: Option<std::sync::mpsc::SyncSender<()>>,
     /// Keep an explicit CLI effort fixed, including during recovery and image turns.
     pub fixed_effort: bool,
     pub providers: ProviderEngine,
@@ -270,6 +273,9 @@ impl AgentHarness {
             fixed_effort: false,
             on_input: Default::default(),
             on_reply: None,
+            reply_available: || false,
+            #[cfg(target_os = "linux")]
+            live_input_ready: None,
             dom_watch_flag: None,
             preparer: SessionPreparer::new(),
             verifier: VerificationTracker::new(),
@@ -665,6 +671,10 @@ impl AgentHarness {
         use crate::dialogue::Capture;
         let mut dialogue = crate::dialogue::Dialogue::start(self, &cfg, &run_id, resume.map(|p| &p.transcript));
         self.accepted_input(InputKind::Initial, &input);
+        #[cfg(target_os = "linux")]
+        if let Some(ready) = &self.live_input_ready {
+            let _ = ready.try_send(());
+        }
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!
@@ -779,6 +789,7 @@ impl AgentHarness {
 
         // Resolve any active Dive Lens visual selection ONCE (ShowMe / AssistMe / DoIt)
         if let Some(sel) = self.lens.current() {
+            let capture = Capture::start(dialogue.as_ref());
             let resolved = resolve_lens_selection(&self.executor.uia, &sel).await;
             self.traces.push_event(
                 &run_id,
@@ -807,7 +818,7 @@ impl AgentHarness {
                         monotonic_ms: Some(started.elapsed().as_millis() as u64),
                     },
                 );
-                Capture::start(dialogue.as_ref()).finish(&crop);
+                capture.finish(&crop, Some(sel.window_hwnd));
                 pending_images.push(crop);
             }
         }
@@ -2691,7 +2702,7 @@ impl AgentHarness {
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                 let capture = Capture::start(dialogue.as_ref());
                 if let Some((img, w, h, enc_ms, note, detail)) =
-                    capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
+                    capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES, capture)
                 {
                     let encoded = img.base64_data.len() as u64;
                     self.traces.record_image_telemetry(
@@ -2711,7 +2722,6 @@ impl AgentHarness {
                     );
                     verification_frame = true;
                     auto_shot_note = format!("{}\n", note);
-                    capture.finish(&img);
                     pending_images.push(img);
                     self.set_status_text(format!(
                         "Step {} · Visual verify ({}/{})",
@@ -2866,7 +2876,8 @@ impl AgentHarness {
                                 mime_type: shot.mime_type,
                                 base64_data: shot.base64_data,
                             };
-                            capture.finish(&img);
+                            #[cfg(target_os = "linux")]
+                            capture.finish(&img, shot.progress_frame.as_ref().map(|frame| frame.hwnd));
                             pending_images.push(img);
                         }
                     }
@@ -4788,7 +4799,7 @@ impl AgentHarness {
                         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                         let capture = Capture::start(dialogue.as_ref());
                         if let Some((img, w, h, enc_ms, note, detail)) =
-                            capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
+                            capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES, capture)
                         {
                             let encoded = img.base64_data.len() as u64;
                             self.traces.record_image_telemetry(
@@ -4807,7 +4818,6 @@ impl AgentHarness {
                                 },
                             );
                             pending_images.clear();
-                            capture.finish(&img);
                             pending_images.push(img);
                             verification_frame = true;
                             recovery_note = note;
@@ -4966,7 +4976,8 @@ impl AgentHarness {
                                 mime_type: shot.mime_type,
                                 base64_data: shot.base64_data,
                             };
-                            capture.finish(&img);
+                            #[cfg(target_os = "linux")]
+                            capture.finish(&img, shot.progress_frame.as_ref().map(|frame| frame.hwnd));
                             pending_images.push(img);
                             recovery_note = format!(
                                 "[VISUAL CHECK BEFORE CLAIMING MISSING]: You claimed a requested document or control was not on screen without checking the live pixels. Inspect this 360p screenshot ({}x{}, origin=({},{}), orig={}x{}) and the refreshed 160-node DOM{}. If the item IS visible on screen, click/download it now using its UIA id, Set-of-Mark number, or exact coordinates!",
@@ -5521,6 +5532,7 @@ impl AgentHarness {
                                 if let Some((img, w, h, enc_ms, note, detail)) = capture_visual_verify_frame(
                                     verify_passes,
                                     MAX_VISUAL_VERIFY_PASSES,
+                                    capture,
                                 ) {
                                     let encoded = img.base64_data.len() as u64;
                                     self.traces.record_image_telemetry(
@@ -5539,7 +5551,6 @@ impl AgentHarness {
                                         },
                                     );
                                     pending_images.clear();
-                                    capture.finish(&img);
                                     pending_images.push(img);
                                     verification_frame = true;
                                     recovery_note = note;
@@ -6013,11 +6024,12 @@ impl AgentHarness {
                             break;
                         };
                         // Publish the tool result before planner-side image deduplication.
-                        if let Some(image) = exec_res.as_ref().ok()
-                            .filter(|exec| !exec.aborted_by_user)
-                            .and_then(|exec| exec.attached_image.as_ref())
+                        #[cfg(target_os = "linux")]
+                        if let Some(exec) = exec_res.as_ref().ok().filter(|exec| !exec.aborted_by_user)
+                            && let Some(image) = &exec.attached_image
                         {
-                            capture.finish(image);
+                            let window = exec.image_meta.as_ref().and_then(|meta| meta.progress_frame.as_ref()).map(|frame| frame.hwnd);
+                            capture.finish(image, window);
                         } else {
                             drop(capture);
                         }
@@ -7134,6 +7146,7 @@ fn is_visual_creation_batch(
 fn capture_visual_verify_frame(
     pass: usize,
     max_passes: usize,
+    capture: crate::dialogue::Capture,
 ) -> Option<(ChatImage, u32, u32, u64, String, String)> {
     let cap_t0 = Instant::now();
     let shot = buadive_cursor::capture_screenshot(
@@ -7180,11 +7193,14 @@ fn capture_visual_verify_frame(
         "Captured 360p verify frame ({}x{}, {}KB) — pass {}/{}",
         shot.img_width, shot.img_height, kb, pass, max_passes
     );
+    let img = ChatImage {
+        mime_type: shot.mime_type,
+        base64_data: shot.base64_data,
+    };
+    #[cfg(target_os = "linux")]
+    capture.finish(&img, shot.progress_frame.as_ref().map(|frame| frame.hwnd));
     Some((
-        ChatImage {
-            mime_type: shot.mime_type,
-            base64_data: shot.base64_data,
-        },
+        img,
         shot.img_width,
         shot.img_height,
         enc_ms,

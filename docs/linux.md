@@ -44,9 +44,9 @@ The installer adds a per-user desktop entry and icon. A packaged binary can also
 
 Turn on **Settings → Voice → Read replies aloud** for short spoken results. Speech is off by default. Stop interrupts playback. The full reply stays on screen.
 
-With Codex selected, this setting also enables contextual replies during a task. BUA Dive uses an additional temporary Codex connection with the same account, model and effort. These requests consume model tokens. The connection receives a limited excerpt of recent activity and the current goal. For questions it can also receive the most recent task screenshot, which may lag behind the screen. If a task screenshot is in progress when the question arrives, the answer worker waits up to 1.8 seconds for that capture. If it fails or times out, the question goes ahead without an image. Asking a question does not start continuous screen capture. The answer worker returns text only. The desktop controller keeps working.
+For spoken acknowledgments and mid-task questions, select Codex and separately enable **Answer during tasks with Codex** before starting the task. This option is off by default. Turning off either setting stops new answer requests. BUA Dive uses an additional temporary Codex connection with the same account, model and effort. These requests consume model tokens. The connection receives a limited excerpt of recent activity and the current goal. For questions it can also receive the most recent task screenshot, which may lag behind the screen. If a task screenshot is in progress when the question arrives, the answer worker waits up to 1.8 seconds for that capture. If it fails or times out, the question goes ahead without an image. Asking a question does not start continuous screen capture. The answer worker returns text only. The desktop controller keeps working.
 
-For example, while making a poster, ask “What color is the headline?” BUA Dive records the question and answer in the current chat and includes the exchange in the session history. Recent activity keeps up to 40 dialogue messages per run. “Can you open Writer?” goes to the desktop controller as a new instruction. This prototype uses English phrasing to distinguish the two, so mixed questions and commands can be misclassified.
+For example, while making a poster, type “What color is the headline?” or say “Hey Dive, what color is the headline?” Address Dive explicitly so the microphone filter can distinguish the question from nearby conversation. BUA Dive records the question and answer in the current chat and includes the exchange in the session history. Recent activity keeps up to 40 dialogue messages per run. “Can you open Writer?” goes to the desktop controller as a new instruction. This prototype uses English phrasing to distinguish the two, so mixed questions and commands can be misclassified.
 
 This development build runs Kokoro locally on a background thread. The eSpeak NG shared library (`libespeak-ng.so.1` with English data) converts text to phonemes. Kokoro generates the audio. No separate speech service is needed.
 
@@ -57,7 +57,7 @@ The installer does not yet include the voice pack. Put these trusted files in `$
 - `am_michael.f32` with the 510 × 256 little-endian float32 voice table, row-major without a header
 - `libonnxruntime.so` compatible with the voice runtime
 
-For typed follow-ups during a CLI run, use `buadive run --live-input "Your first request"`. Enter each new instruction on a separate line. Enter `/stop` to cancel. The CLI uses the same feedback setting as the companion. This tests typed instructions and spoken replies independently of microphone recognition.
+For typed follow-ups during a CLI run, use `buadive run --live-input "Your first request"`. Enter each new instruction on a separate line. Enter `/stop` to cancel. The CLI uses the same feedback settings as the companion. This tests typed instructions and spoken replies independently of microphone recognition.
 
 ## Desktop integration
 
