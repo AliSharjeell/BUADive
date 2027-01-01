@@ -772,6 +772,20 @@ pub struct ByokConfig {
     pub gemini_free_key: bool,
 }
 
+impl ByokConfig {
+    /// Every Gemini key in the order to try them. They share one credential entry, separated by commas.
+    pub fn gemini_keys(&self) -> Vec<&str> {
+        let mut keys = Vec::new();
+        for key in self.gemini_api_key.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let key = key.trim_matches(|c| c == '"' || c == '\'');
+            if !key.is_empty() && !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderAccount {
     pub id: uuid::Uuid,

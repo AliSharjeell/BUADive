@@ -250,6 +250,30 @@ enum SpeechPack {
     Failed(String),
 }
 
+/// How many fallback Gemini keys have a field. The credential store limits how much one entry holds.
+const GEMINI_FALLBACKS: usize = 9;
+
+/// Windows keeps at most 1280 characters in one credential.
+const GEMINI_KEYS_MAX_CHARS: usize = 1200;
+
+/// Finds Gemini keys in pasted text: one per line, in a list, or as `NAME=key`.
+fn gemini_keys_in(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+        .filter(|word| word.len() >= 30 && word.contains(|c: char| c.is_ascii_digit()))
+        .collect()
+}
+
+/// The field for one saved Gemini key. Keys beyond the last field stay together in it.
+fn gemini_key_field(api: &buadive_core::config::ByokConfig, index: usize) -> TextEdit {
+    let keys = api.gemini_keys();
+    let text = if index == GEMINI_FALLBACKS {
+        keys.get(index..).unwrap_or_default().join(",")
+    } else {
+        keys.get(index).copied().unwrap_or_default().to_string()
+    };
+    TextEdit::new(&text)
+}
+
 pub struct CompanionState {
     deps: Option<Arc<AppDeps>>,
     app_handle: Option<AppHandle<CompanionState>>,
@@ -266,6 +290,7 @@ pub struct CompanionState {
     anthropic_key_edit: TextEdit,
     anthropic_url_edit: TextEdit,
     gemini_key_edit: TextEdit,
+    gemini_fallback_edits: [TextEdit; GEMINI_FALLBACKS],
     freebuff_key_edit: TextEdit,
     gemini_url_edit: TextEdit,
     #[cfg(target_os = "linux")]
@@ -361,7 +386,8 @@ impl CompanionState {
             openai_url_edit: TextEdit::new(&cfg.api().openai_base_url),
             anthropic_key_edit: TextEdit::new(&cfg.api().anthropic_api_key),
             anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
-            gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
+            gemini_key_edit: gemini_key_field(cfg.api(), 0),
+            gemini_fallback_edits: std::array::from_fn(|i| gemini_key_field(cfg.api(), i + 1)),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             #[cfg(target_os = "linux")]
@@ -526,6 +552,7 @@ impl CompanionState {
             anthropic_key_edit: TextEdit::new(""),
             anthropic_url_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
+            gemini_fallback_edits: std::array::from_fn(|_| TextEdit::new("")),
             freebuff_key_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
@@ -1228,6 +1255,42 @@ impl CompanionState {
         });
     }
 
+    /// Adds every Gemini key found in `text` after the saved ones. The status only says how many.
+    fn add_gemini_keys(&mut self, text: &str) {
+        self.commit_config(false);
+        let lang = self.lang();
+        let mut keys: Vec<String> = self.cfg_snapshot.api().gemini_keys().into_iter().map(Into::into).collect();
+        let (mut added, mut skipped) = (0, 0);
+        for key in gemini_keys_in(text) {
+            if keys.iter().any(|k| k == key) {
+                continue;
+            }
+            if keys.iter().map(|k| k.len() + 1).sum::<usize>() + key.len() > GEMINI_KEYS_MAX_CHARS {
+                skipped += 1;
+                continue;
+            }
+            keys.push(key.to_string());
+            added += 1;
+        }
+        if added > 0 {
+            self.gemini_key_edit = TextEdit::new(&keys.join(","));
+            self.gemini_fallback_edits = std::array::from_fn(|_| TextEdit::new(""));
+            self.commit_config(true);
+        }
+        self.byok_test_status = Some(if skipped > 0 {
+            (false, format!("{} {added}. {} {skipped}.", tr(lang, "Keys added:"), tr(lang, "No room for:")))
+        } else if added > 0 {
+            (true, format!("{} {added}.", tr(lang, "Keys added:")))
+        } else {
+            (false, tr(lang, "No new Gemini keys in the clipboard.").into())
+        });
+    }
+
+    fn paste_gemini_keys(&mut self) {
+        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+        self.add_gemini_keys(&text);
+    }
+
     fn test_current_byok(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.byok_testing { return; }
@@ -1478,7 +1541,20 @@ impl CompanionState {
         api.openai_base_url = self.openai_url_edit.text.trim().to_string();
         api.anthropic_api_key = self.anthropic_key_edit.text.trim().to_string();
         api.anthropic_base_url = self.anthropic_url_edit.text.trim().to_string();
-        api.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
+        api.gemini_api_key = std::iter::once(&self.gemini_key_edit)
+            .chain(&self.gemini_fallback_edits)
+            .map(|edit| edit.text.trim())
+            .filter(|key| !key.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        // Several keys in one field spread over the free ones.
+        let fields = std::iter::once(&mut self.gemini_key_edit).chain(&mut self.gemini_fallback_edits);
+        for (i, edit) in fields.enumerate() {
+            let saved = gemini_key_field(api, i);
+            if edit.text != saved.text {
+                *edit = saved;
+            }
+        }
         api.freebuff_api_key = self.freebuff_key_edit.text.trim().to_string();
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
@@ -2396,6 +2472,14 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
             state.permissions = settings::permissions::Permissions::preview(screen == "permissions");
         }
         "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
+        "byok-gemini" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 0;
+            state.cfg_snapshot.provider = ProviderKind::GeminiByok;
+            state.cfg_snapshot.model = "gemini-helium".into();
+            state.model_edit = TextEdit::new("gemini-helium");
+            state.add_gemini_keys("demo-only-key-number-one-0000001 demo-only-key-number-two-0000002 demo-only-key-number-three-0003");
+        }
         "byok" | "trace-engine" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 0;
@@ -2594,6 +2678,56 @@ mod tests {
         assert_eq!(cfg.byok.openai_api_key, "test-key");
         assert_eq!(cfg.model, "openai/gpt-4.1-mini");
         assert_eq!(cfg.provider, ProviderKind::OpenAiByok);
+    }
+
+    #[test]
+    fn gemini_fallback_keys_have_their_own_fields_and_survive_a_round_trip() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 0;
+        state.cfg_snapshot.provider = ProviderKind::GeminiByok;
+        state.model_edit = TextEdit::new("gemini-helium");
+        state.gemini_key_edit = TextEdit::new("key-one");
+        state.gemini_fallback_edits[0] = TextEdit::new("key-two, key-three");
+        state.gemini_fallback_edits[2] = TextEdit::new(" key-four ");
+        let mut rt = preview_runtime(state, (1140., 1200.), 1.);
+        rt.frame(0.);
+        rt.click("sw-gemini-free-key");
+        rt.frame(0.1);
+        let api = rt.state.cfg_snapshot.byok.clone();
+        assert!(api.gemini_free_key);
+        assert_eq!(api.gemini_keys(), ["key-one", "key-two", "key-three", "key-four"]);
+        let shown: Vec<String> = (0..=GEMINI_FALLBACKS).map(|i| gemini_key_field(&api, i).text.to_string()).collect();
+        assert_eq!(&shown[..5], ["key-one", "key-two", "key-three", "key-four", ""]);
+
+        // More keys than fields are kept, not dropped.
+        let many: Vec<String> = (0..13).map(|i| format!("k{i}")).collect();
+        let api = buadive_core::config::ByokConfig { gemini_api_key: many.join(","), ..Default::default() };
+        assert_eq!(gemini_key_field(&api, GEMINI_FALLBACKS).text.to_string(), "k9,k10,k11,k12");
+    }
+
+    #[test]
+    fn pasted_gemini_keys_fill_the_fields_in_any_layout() {
+        let key = |c: &str| format!("AIzaTest0-_{}", c.repeat(28));
+        let (a, b, c, d) = (key("a"), key("b"), key("c"), key("d"));
+        let mut state = CompanionState::preview_demo();
+        state.cfg_snapshot.provider = ProviderKind::GeminiByok;
+        state.gemini_key_edit = TextEdit::new(&a);
+        state.add_gemini_keys(&format!("# my keys\r\nGEMINI_API_KEY_FOR_PROJECT_NUMBER=\"{b}\"\r\n{c}, {a}; {d}\n"));
+        assert_eq!(state.cfg_snapshot.byok.gemini_keys(), [&a, &b, &c, &d]);
+        assert_eq!(state.gemini_key_edit.text.to_string(), a);
+        assert_eq!(state.gemini_fallback_edits[2].text.to_string(), d);
+        let status = state.byok_test_status.clone().unwrap();
+        assert!(status.0 && status.1.contains('3') && !status.1.contains("AIza"), "{status:?}");
+
+        state.add_gemini_keys("nothing useful");
+        assert!(!state.byok_test_status.clone().unwrap().0);
+        assert_eq!(state.cfg_snapshot.byok.gemini_keys().len(), 4);
+
+        let many: Vec<String> = (10..60).map(|i| format!("AIzaMany{i}{}", "x".repeat(29))).collect();
+        state.add_gemini_keys(&many.join("\n"));
+        assert!(!state.byok_test_status.clone().unwrap().0);
+        assert!(state.cfg_snapshot.byok.gemini_api_key.len() <= GEMINI_KEYS_MAX_CHARS);
     }
 
     #[test]
