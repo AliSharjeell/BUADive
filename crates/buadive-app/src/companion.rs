@@ -2893,6 +2893,19 @@ mod tests {
         }
     }
 
+    fn scroll_voice_control_into_view(rt: &mut rune::Runtime<CompanionState>, role: &str, name: &str) {
+        let [_, y, _, height] = rt.find_by_role(role, name).unwrap().rect;
+        let viewport = rt.elements().into_iter()
+            .find(|element| element.key.as_deref() == Some("settings-content-1"))
+            .expect("missing Voice settings scroll viewport");
+        let [left, top, width, viewport_height] = viewport.rect;
+        if y + height > top + viewport_height {
+            let center = top + viewport_height / 2.;
+            rt.wheel(left + width / 2., center, center - (y + height / 2.));
+            rt.frame(0.25);
+        }
+    }
+
     #[test]
     fn provider_model_and_microphone_menus_open_above_settings() {
         for (label, page) in [
@@ -2906,6 +2919,9 @@ mod tests {
             state.settings_page = page;
             let mut rt = preview_runtime(state, (1140., 720.), 1.);
             rt.frame(0.);
+            if page == 1 {
+                scroll_voice_control_into_view(&mut rt, "combobox", label);
+            }
             rt.click_by_role("combobox", label);
             rt.frame(0.25);
             assert!(rt.elements().iter().any(|e| e.role == "listbox"), "{label}");
@@ -3015,13 +3031,16 @@ mod tests {
             "Moonshine must be retired out of primary chips into Legacy models dropdown"
         );
         // Selecting Moonshine via the Legacy models dropdown still works cleanly.
+        scroll_voice_control_into_view(&mut rt, "combobox", "Legacy models");
         rt.click_by_role("combobox", "Legacy models");
         rt.frame(0.25);
         rt.click_by_role("option", "Moonshine Medium (English) · Retired");
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
-        // Clicking Cohere switches right back to main.
-        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
+        // Selecting a model changes the speech banner and can move the controls below the viewport.
+        let name = welcome::speech_label(UiLanguage::English, SpeechModel::Cohere2Nano);
+        scroll_voice_control_into_view(&mut rt, "button", name);
+        rt.click_by_role("button", name);
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
@@ -3052,7 +3071,9 @@ mod tests {
                 "Qwen3-ASR chip overflows window {size:?}: {:?}",
                 chip.rect
             );
-            rt.click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)");
+            let name = "Qwen3-ASR (Chinese, Indonesian + English)";
+            scroll_voice_control_into_view(&mut rt, "button", name);
+            rt.click_by_role("button", name);
             assert_eq!(rt.state.speech_model, SpeechModel::Qwen3Asr);
         }
     }
