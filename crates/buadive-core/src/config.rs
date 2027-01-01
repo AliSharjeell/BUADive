@@ -286,6 +286,14 @@ impl UiLanguage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechOutput {
+    #[default]
+    Piper,
+    ElevenLabs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotchMode {
     /// Sleek single-row monotone Dynamic Island pill with expandable/hideable output drawer.
@@ -352,6 +360,16 @@ pub struct VoiceConfig {
     /// Optional spoken feedback mode (defaults to Silent)
     #[serde(default)]
     pub feedback_mode: VoiceFeedbackMode,
+    /// Separate permission for extra Codex requests using task context and screenshots.
+    #[serde(default)]
+    pub codex_task_replies: bool,
+    /// Speech synthesis provider. The ElevenLabs API is only called when replies are enabled.
+    #[serde(default)]
+    pub speech_output: SpeechOutput,
+    #[serde(default, skip_serializing)]
+    pub elevenlabs_api_key: String,
+    #[serde(default)]
+    pub elevenlabs_voice_id: String,
     /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
     #[serde(default = "default_voice_idle_unload_secs")]
     pub idle_unload_secs: u64,
@@ -436,6 +454,10 @@ impl Default for VoiceConfig {
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
+            codex_task_replies: false,
+            speech_output: SpeechOutput::Piper,
+            elevenlabs_api_key: String::new(),
+            elevenlabs_voice_id: String::new(),
             idle_unload_secs: default_voice_idle_unload_secs(),
         }
     }
@@ -1363,6 +1385,23 @@ mod tests {
         voice.cohere_vietnamese = true;
         let loaded: VoiceConfig = serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
         assert!(loaded.cohere_vietnamese);
+    }
+
+    #[test]
+    fn speech_output_defaults_to_local_and_persists_elevenlabs_settings() {
+        let mut old = serde_json::to_value(VoiceConfig::default()).unwrap();
+        for field in ["speech_output", "elevenlabs_api_key", "elevenlabs_voice_id"] {
+            old.as_object_mut().unwrap().remove(field);
+        }
+        let mut voice: VoiceConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(voice.speech_output, SpeechOutput::Piper);
+        voice.speech_output = SpeechOutput::ElevenLabs;
+        voice.elevenlabs_api_key = "key".into();
+        voice.elevenlabs_voice_id = "voice123".into();
+        let loaded: VoiceConfig = serde_json::from_str(&serde_json::to_string(&voice).unwrap()).unwrap();
+        assert_eq!(loaded.speech_output, SpeechOutput::ElevenLabs);
+        assert_eq!(loaded.elevenlabs_voice_id, "voice123");
+        assert!(loaded.elevenlabs_api_key.is_empty());
     }
 
     #[test]

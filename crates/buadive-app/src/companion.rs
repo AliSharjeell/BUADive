@@ -14,7 +14,7 @@ use buadive_agent::{
 };
 use buadive_core::trace::CompletedRun;
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SpeechOutput,
     SteerEvent, SteeringHub, TraceEventKind, UiLanguage, Uuid,
 };
 use buadive_providers::{
@@ -293,6 +293,8 @@ pub struct CompanionState {
     gemini_key_edit: TextEdit,
     gemini_fallback_edits: [TextEdit; GEMINI_FALLBACKS],
     freebuff_key_edit: TextEdit,
+    elevenlabs_key_edit: TextEdit,
+    elevenlabs_voice_edit: TextEdit,
     gemini_url_edit: TextEdit,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
@@ -394,6 +396,8 @@ impl CompanionState {
             gemini_key_edit: gemini_key_field(cfg.api(), 0),
             gemini_fallback_edits: std::array::from_fn(|i| gemini_key_field(cfg.api(), i + 1)),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
+            elevenlabs_key_edit: TextEdit::new(&cfg.voice.elevenlabs_api_key),
+            elevenlabs_voice_edit: TextEdit::new(&cfg.voice.elevenlabs_voice_id),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -562,6 +566,8 @@ impl CompanionState {
             gemini_key_edit: TextEdit::new(""),
             gemini_fallback_edits: std::array::from_fn(|_| TextEdit::new("")),
             freebuff_key_edit: TextEdit::new(""),
+            elevenlabs_key_edit: TextEdit::new(""),
+            elevenlabs_voice_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -855,10 +861,10 @@ impl CompanionState {
             self.goal_edit = TextEdit::new("");
             return;
         }
-        if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
-            if let Some(deps) = &self.deps {
-                deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
-            }
+        if let Some(fin) = self.text_steerer.finalize_utterance(raw)
+            && let Some(deps) = &self.deps
+        {
+            submit_typed_final(&deps.hub, fin, self.text_session);
         }
         self.tab = ActiveTab::Timeline;
         self.text_session = buadive_voice::next_session();
@@ -1199,11 +1205,20 @@ impl CompanionState {
         });
     }
 
-    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
     fn read_replies(&mut self, enabled: bool) {
+        #[cfg(target_os = "linux")]
+        if enabled && !crate::tts::installed() {
+            self.toast = Some(tr(self.lang(), "Install the Kokoro voice pack to enable spoken replies.").into());
+            return;
+        }
         use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
         let mode = if enabled { Conversational } else { Silent };
         self.cfg_snapshot.voice.feedback_mode = mode;
+        #[cfg(target_os = "linux")]
+        if !enabled {
+            self.cfg_snapshot.voice.codex_task_replies = false;
+        }
         if let Some(deps) = &self.deps {
             deps.voice.speech_guard().set_mode(mode);
             #[cfg(target_os = "macos")]
@@ -1610,6 +1625,8 @@ impl CompanionState {
     }
 
     fn commit_config(&mut self, save_to_disk: bool) {
+        self.cfg_snapshot.voice.elevenlabs_api_key = self.elevenlabs_key_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.elevenlabs_voice_id = self.elevenlabs_voice_edit.text.trim().to_string();
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         self.cfg_snapshot.normalize_model_variant();
         self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
@@ -2575,10 +2592,16 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
                 providers::trace_engine::preview_waiting(&mut state);
             }
         }
-        "voice" | "voice-ready" => {
+        "voice" | "voice-ready" | "voice-elevenlabs" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 1;
             state.live_status.running = false;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if screen == "voice-elevenlabs" {
+                state.cfg_snapshot.voice.speech_output = SpeechOutput::ElevenLabs;
+                state.cfg_snapshot.voice.feedback_mode = buadive_core::VoiceFeedbackMode::Conversational;
+                state.elevenlabs_voice_edit = TextEdit::new("demo123456789");
+            }
             if screen == "voice-ready" {
                 state.cfg_snapshot.voice.wake_on_hey_dive = true;
                 state.voice_ui.monitoring = true;
@@ -2657,6 +2680,15 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
         .ok_or_else(|| anyhow::anyhow!("FramePixels::to_png returned None"))?;
     std::fs::write(out_path, png)?;
     Ok(())
+}
+
+fn submit_typed_final(hub: &SteeringHub, fin: buadive_voice::steerer::FinalizedSpeech, session: u64) {
+    let event = SteerEvent::text_final(fin.full, fin.word_count).in_session(session);
+    if fin.text_changed {
+        hub.send(event);
+    } else {
+        hub.try_question(&event);
+    }
 }
 
 #[cfg(test)]
@@ -3339,6 +3371,31 @@ mod tests {
     }
 
     #[test]
+    fn enter_after_live_typing_answers_once_and_does_not_repeat_commands() {
+        let hub = SteeringHub::new();
+        let mut rx = hub.subscribe();
+        let (tx, replies) = std::sync::mpsc::channel();
+        hub.set_question_handler(Some(std::sync::Arc::new(move |ev| {
+            if !buadive_core::steer::task_question(&ev.text) { return false; }
+            if ev.is_final { tx.send(ev.text.clone()).unwrap(); }
+            true
+        })));
+        let mut steerer = IncrementalWordSteerer::new(3);
+        for text in ["What changed here?", "Open the document."] {
+            let SteerDecision::EmitPartial { full, delta, word_count, .. } = steerer.on_partial(text, true)
+                else { panic!("expected a completed partial for {text}") };
+            hub.send(SteerEvent::text_partial(full, delta, word_count));
+            let fin = steerer.finalize_utterance(text).unwrap();
+            assert!(!fin.text_changed);
+            submit_typed_final(&hub, fin, 1);
+        }
+        assert_eq!(replies.try_recv().unwrap(), "What changed here?");
+        assert!(replies.try_recv().is_err());
+        assert_eq!(rx.try_recv().unwrap().text, "Open the document.");
+        assert!(rx.is_empty());
+    }
+
+    #[test]
     fn notch_sliders_adjust_size_and_text_independently() {
         let mut state = CompanionState::preview_demo();
         state.tab = ActiveTab::Models;
@@ -3396,7 +3453,7 @@ mod tests {
         state.tab = ActiveTab::Models;
         state.settings_page = 1;
         state.cfg_snapshot.voice.always_listening = true;
-        let mut rt = preview_runtime(state, (1140., 1000.), 1.);
+        let mut rt = preview_runtime(state, (1140., 1180.), 1.);
         rt.frame(0.);
         rt.click("sw-wake");
         assert!(rt.state.cfg_snapshot.voice.wake_on_hey_dive);
@@ -3428,15 +3485,30 @@ mod tests {
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
             rt.frame(0.3);
             rt.click("sw-read-replies");
+            #[cfg(target_os = "linux")]
+            if !crate::tts::installed() {
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+                assert!(rt.state.toast.as_deref().unwrap().contains("Kokoro"));
+                // Simulate loading a saved speech setting without installing model files.
+                rt.state.cfg_snapshot.voice.feedback_mode = Conversational;
+            }
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+            #[cfg(target_os = "linux")]
+            {
+                assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
+                rt.frame(0.3);
+                rt.click("sw-codex-task-replies");
+                assert!(rt.state.cfg_snapshot.voice.codex_task_replies);
+            }
             rt.frame(0.3);
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+            assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
         }
     }
 
@@ -3467,7 +3539,17 @@ mod tests {
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
         // Clicking Cohere switches right back to main.
-        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
+        let cohere_key = format!("speech-{}", SpeechModel::Cohere2Nano.file_name());
+        let mut clicked = false;
+        for _ in 0..12 {
+            if rt.try_click(&cohere_key).is_ok() {
+                clicked = true;
+                break;
+            }
+            rt.wheel(800., 550., -180.);
+            rt.frame(0.016);
+        }
+        assert!(clicked, "Cohere chip must be reachable by scrolling the Voice settings");
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
@@ -3498,7 +3580,16 @@ mod tests {
                 "Qwen3-ASR chip overflows window {size:?}: {:?}",
                 chip.rect
             );
-            rt.click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)");
+            let mut clicked = false;
+            for _ in 0..16 {
+                if rt.try_click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)").is_ok() {
+                    clicked = true;
+                    break;
+                }
+                rt.wheel(size.0 * 0.7, size.1 * 0.6, -180.);
+                rt.frame(0.016);
+            }
+            assert!(clicked, "Qwen3-ASR chip must be reachable by scrolling at {size:?}");
             assert_eq!(rt.state.speech_model, SpeechModel::Qwen3Asr);
         }
     }
