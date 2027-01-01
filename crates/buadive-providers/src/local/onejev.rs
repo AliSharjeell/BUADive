@@ -328,6 +328,12 @@ struct RunningOneJevServer {
     has_vision: bool,
     media_marker: String,
     backend: Option<ServerBackend>,
+    /// Answering and set up. Until then a caller finishes starting it, so none meets it loading.
+    ready: bool,
+    /// Its startup log so far, for classifying the backend.
+    startup: Arc<Mutex<Option<String>>>,
+    image_max_tokens: String,
+    driver: bool,
 }
 
 /// Compute backend the local `llama-server` actually loaded onto (parsed from its startup log).
@@ -497,6 +503,9 @@ impl OneJevClient {
         let mut guard = self.server.lock().await;
         if let Some(ref mut srv) = *guard {
             if srv.model_path == model_path && srv.child.try_wait().ok().flatten().is_none() {
+                if !srv.ready {
+                    self.finish_start(srv).await?;
+                }
                 return Ok((srv.port, srv.has_vision, srv.media_marker.clone()));
             }
             let _ = srv.child.kill().await;
@@ -584,23 +593,33 @@ impl OneJevClient {
                 }
             });
         }
-        *guard = Some(RunningOneJevServer {
+        // Kept from the start, so a caller that gives up doesn't kill a server still loading.
+        let srv = guard.insert(RunningOneJevServer {
             child,
             port,
             model_path,
             has_vision,
             media_marker: "<__media__>".into(),
             backend: None,
+            ready: false,
+            startup,
+            image_max_tokens: max_img_tokens_log,
+            driver,
         });
-        drop(guard);
+        self.finish_start(srv).await?;
+        Ok((port, has_vision, srv.media_marker.clone()))
+    }
 
+    /// Waits until a started server answers, then sets it up.
+    async fn finish_start(&self, srv: &mut RunningOneJevServer) -> Result<()> {
+        let port = srv.port;
         let props_url = format!("http://127.0.0.1:{port}/props");
         let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             if let Ok(r) = self.http.get(&props_url).send().await {
                 if r.status().is_success() {
                     let props: Value = r.json().await.unwrap_or(Value::Null);
-                    let marker = props
+                    srv.media_marker = props
                         .get("media_marker")
                         .and_then(|v| v.as_str())
                         .unwrap_or("<__media__>")
@@ -610,20 +629,17 @@ impl OneJevClient {
                         .ok()
                         .and_then(|v| v.trim().parse().ok())
                         .unwrap_or(99);
-                    let log = startup.lock().await.take().unwrap_or_default();
-                    let backend = parse_backend_log(&log, requested_ngl, &max_img_tokens_log);
+                    let log = srv.startup.lock().await.take().unwrap_or_default();
+                    let backend = parse_backend_log(&log, requested_ngl, &srv.image_max_tokens);
                     if backend.cpu_fallback {
                         tracing::warn!(?backend, "llama-server runs on CPU although GPU offload was requested; Live Eyes will be slow");
                     } else {
                         tracing::info!(?backend, "llama-server backend");
                     }
-                    if let Some(ref mut srv) = *self.server.lock().await {
-                        srv.media_marker = marker.clone();
-                        srv.backend = Some(backend);
-                    }
+                    srv.backend = Some(backend);
                     // The server applies a loaded adapter to every request unless told otherwise
                     // (`--lora-init-without-apply` doesn't stop it).
-                    if driver {
+                    if srv.driver {
                         self.http
                             .post(format!("http://127.0.0.1:{port}/lora-adapters"))
                             .json(&json!([{"id": 0, "scale": 0.0}]))
@@ -632,8 +648,12 @@ impl OneJevClient {
                             .and_then(|r| r.error_for_status())
                             .context("could not switch the driver adapter off")?;
                     }
-                    return Ok((port, has_vision, marker));
+                    srv.ready = true;
+                    return Ok(());
                 }
+            }
+            if srv.child.try_wait().ok().flatten().is_some() {
+                return Err(anyhow!("local OneJev-0.8B llama-server exited while starting"));
             }
             tokio::time::sleep(Duration::from_millis(75)).await;
         }
@@ -985,6 +1005,12 @@ impl OneJevClient {
             .await?;
         Ok(extract_located_point(&reply.decision, target_rect)
             .map(|pt| (pt, reply.elapsed_ms)))
+    }
+
+    /// Starts the server if needed and waits until it answers, so a timed request doesn't pay
+    /// for loading the model.
+    pub async fn ready(&self) -> Result<()> {
+        self.ensure_running().await.map(|_| ())
     }
 
     /// Pre-warms the shared server and pins the DOM system prompt into KV cache slot 0
