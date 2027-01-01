@@ -150,11 +150,12 @@ pub fn diagnose_provider_error(
     }
 
     let low = raw.to_ascii_lowercase();
-    if [
+    // Only the status code itself: token counts and request ids can contain the same digits.
+    let has_401 = low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "401");
+    if has_401 || [
         "unauthorized",
         "sign in",
         "not authenticated",
-        "401",
         "invalid api key",
         "invalid_api_key",
         "api key not valid",
@@ -588,6 +589,26 @@ async fn probe_host(host: String, timeout: Duration) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digits_401_inside_another_number_are_not_a_sign_in_error() {
+        let net = NetworkSnapshot {
+            status: NetworkStatus::Healthy { rtt_ms: 30 },
+            ..Default::default()
+        };
+        let diagnose = |raw: &str| diagnose_provider_error(raw, "test-model", "OpenAI", &net);
+
+        let (kind, msg) = diagnose("HTTP 400 Bad Request: maximum context length is 128000 tokens, but you requested 140125 tokens");
+        assert_eq!(kind, FailureDiagnosis::InvalidModel);
+        assert!(msg.contains("maximum context length"), "{msg}");
+        // A dropped connection must stay retryable.
+        let (kind, _) = diagnose("error sending request: connection reset (request id 7f4013b2)");
+        assert_eq!(kind, FailureDiagnosis::TransportError);
+
+        for raw in ["HTTP 401", "server error (401): denied", "status=401", "401"] {
+            assert_eq!(diagnose(raw).0, FailureDiagnosis::AuthRequired, "{raw}");
+        }
+    }
 
     #[test]
     fn distinguishes_healthy_degraded_and_offline_networks() {
