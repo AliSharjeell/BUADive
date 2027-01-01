@@ -49,6 +49,7 @@ Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “an
 | “Show me where Report.pdf is” | Outlines it on screen |
 | “What does this mean?” | Explains whatever your mouse is pointing at |
 | “Draw a house with a red roof” | Draws it, checks the result and fixes mistakes |
+| “Explain how DNS works with a diagram” | Draws it over your screen and explains it |
 | “After that, open Maps” | Queues it behind the current task |
 | “Scratch that” | Drops the current task and goes back to the previous one |
 

@@ -45,6 +45,10 @@ A drawing request is not finished while nothing has marked the canvas: the harne
 refuses that `done` twice at most. Excalidraw goes back to the selection tool after
 each shape, so `shapes.rs` chooses the shape tool again before every drag.
 
+"Explain it with a diagram" or "draw it on my screen" (`screen_diagram_request`) is
+drawn over the screen with `annotate_screen` instead of in an app: the prompt gets a
+short diagram guide, and that tool counts as drawing.
+
 Games, video and canvas pages have no controls to read. The harness finds the picture
 (`media_region`), sends frames of just that region, and caps waits at 3 seconds,
 because a game does not wait for the model.
