@@ -106,6 +106,7 @@ impl ProviderCapabilities {
             ProviderKind::Antigravity
             | ProviderKind::Cursor
             | ProviderKind::Kiro
+            | ProviderKind::Qoder
             | ProviderKind::OpenCode => Self {
                 supports_streaming_actions: true,
                 supports_sidecar_compaction: true,
