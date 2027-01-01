@@ -510,6 +510,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Urdu", "Urduca"),
     ("Urdu (Pakistan), runs locally", "Urduca (Pakistan), bilgisayarda çalışır"),
     ("Use /login or /logout in Pi, then close the terminal.", "Pi içinde /login veya /logout kullanın, sonra terminali kapatın."),
+    ("Use /logout in Qoder, then close the terminal.", "Qoder içinde /logout kullanın, sonra terminali kapatın."),
     ("Use Ctrl, Alt, or Shift + Space, letter, digit, or F1–F11", "Ctrl, Alt veya Shift + Boşluk, harf, rakam ya da F1–F11 kullanın"),
     ("Use Vietnamese for speech recognition. Turn off to detect the language automatically.", "Konuşma tanımada Vietnamca kullanır. Dilin kendiliğinden algılanması için kapatın."),
     ("Use accessible controls and skip mouse gestures. Apps can still take keyboard focus.", "Erişilebilir denetimleri kullanır, fare hareketlerini atlar. Uygulamalar yine klavye odağını alabilir."),
