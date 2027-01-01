@@ -192,7 +192,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     ));
     #[cfg(target_os = "linux")]
     let voice_card = if s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent {
-        voice_card.child(speech_pace(s, k, true)).child(toggle_row(
+        voice_card.child(toggle_row(
             tr(lang, "Answer during tasks with Codex"),
             tr(lang, "Extra Codex requests use tokens and send recent activity and, for questions, a task screenshot. Takes effect on the next task."),
             s.cfg_snapshot.voice.codex_task_replies,
@@ -202,7 +202,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 s.commit_config(true);
             },
             k,
-        ).key("codex-task-replies-row"))
+        ).key("codex-task-replies-row")).child(speech_pace(s, k, true))
     } else { voice_card };
     #[cfg(target_os = "linux")]
     let voice_card = voice_card.child(toggle_row(
