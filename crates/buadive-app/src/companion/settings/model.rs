@@ -56,7 +56,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
     let mut overlays = Vec::new();
     let page = match s.settings_page {
             1 => col().w_full().gap(16.).child(super::voice::voice_settings(s, k, stack, &mut overlays)).child(super::super::welcome::voice_setup(s,k))
-                .children(super::storage::downloads_card(s, k, |item| matches!(item, Downloaded::Speech(_) | Downloaded::ReplyVoice), stack))
+                .children(super::storage::downloads_card(s, k, |item| matches!(item, Downloaded::Speech(_) | Downloaded::CustomSpeech(_) | Downloaded::ReplyVoice), stack))
                 .child(Button::new(tr(lang, "Review setup")).variant(ButtonVariant::GhostMuted)
                     .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
                     .build(k).key("review-setup")),

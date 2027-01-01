@@ -323,6 +323,68 @@ impl NotchMode {
     }
 }
 
+/// A speech model the user added from a Hugging Face link. Its path, metadata and language live in
+/// config so the entry survives restarts and shows up in Settings next to the built-in presets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomSpeechModel {
+    pub id: String,
+    pub display_name: String,
+    pub repo: String,
+    pub revision: String,
+    pub file: String,
+    pub path: String,
+    pub size: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub variant: String,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Source language code passed to the engine; `None` uses auto-detection or the model default.
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub supports_language_detect: bool,
+    #[serde(default)]
+    pub supports_streaming: bool,
+    #[serde(default)]
+    pub max_audio_ms: i64,
+    #[serde(default)]
+    pub added_at: u64,
+}
+
+impl CustomSpeechModel {
+    pub fn is_installed(&self) -> bool {
+        std::path::Path::new(&self.path).is_file()
+    }
+
+    /// Language passed to the engine: an explicit pick, or the first language the model lists
+    /// when it cannot detect the spoken language itself.
+    pub fn resolved_language(&self) -> Option<&str> {
+        if let Some(language) = self.language.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+            return Some(language);
+        }
+        if !self.supports_language_detect {
+            return self.languages.first().map(String::as_str);
+        }
+        None
+    }
+
+    /// The model lists several languages but cannot detect one, so the UI should ask for a pick.
+    pub fn needs_language_choice(&self) -> bool {
+        !self.supports_language_detect
+            && self.languages.len() > 1
+            && self.language.as_deref().is_none_or(|l| l.trim().is_empty())
+    }
+}
+
+fn same_speech_model_path(a: &str, b: &str) -> bool {
+    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    !a.trim().is_empty() && norm(a) == norm(b)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
     pub enabled: bool,
@@ -387,6 +449,49 @@ pub struct VoiceConfig {
     /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
     #[serde(default = "default_voice_idle_unload_secs")]
     pub idle_unload_secs: u64,
+    /// Speech models added from Hugging Face links. `stt_model_path` selects the active one.
+    #[serde(default)]
+    pub custom_speech_models: Vec<CustomSpeechModel>,
+}
+
+impl VoiceConfig {
+    pub fn active_custom_speech_model(&self) -> Option<&CustomSpeechModel> {
+        self.custom_speech_models
+            .iter()
+            .find(|m| same_speech_model_path(&m.path, &self.stt_model_path))
+    }
+
+    pub fn active_custom_speech_model_mut(&mut self) -> Option<&mut CustomSpeechModel> {
+        let path = self.stt_model_path.clone();
+        self.custom_speech_models
+            .iter_mut()
+            .find(|m| same_speech_model_path(&m.path, &path))
+    }
+
+    pub fn custom_speech_model(&self, id: &str) -> Option<&CustomSpeechModel> {
+        self.custom_speech_models.iter().find(|m| m.id == id)
+    }
+
+    pub fn custom_speech_model_mut(&mut self, id: &str) -> Option<&mut CustomSpeechModel> {
+        self.custom_speech_models.iter_mut().find(|m| m.id == id)
+    }
+
+    pub fn upsert_custom_speech_model(&mut self, model: CustomSpeechModel) {
+        if let Some(existing) = self
+            .custom_speech_models
+            .iter_mut()
+            .find(|m| m.id == model.id || same_speech_model_path(&m.path, &model.path))
+        {
+            *existing = model;
+        } else {
+            self.custom_speech_models.push(model);
+        }
+    }
+
+    pub fn remove_custom_speech_model(&mut self, id: &str) -> Option<CustomSpeechModel> {
+        let index = self.custom_speech_models.iter().position(|m| m.id == id)?;
+        Some(self.custom_speech_models.remove(index))
+    }
 }
 
 /// Speech library, speech model and voice detector.
@@ -476,6 +581,7 @@ impl Default for VoiceConfig {
             speech_speed: default_speech_percent(),
             speech_volume: default_speech_percent(),
             idle_unload_secs: default_voice_idle_unload_secs(),
+            custom_speech_models: Vec::new(),
         }
     }
 }
@@ -1299,6 +1405,7 @@ impl AppConfig {
                 }
                 cfg.replace_retired_gemini_models();
                 cfg.repair_legacy_voice_paths();
+                cfg.repair_missing_custom_voice_path();
                 return cfg;
             }
         }
@@ -1321,6 +1428,19 @@ impl AppConfig {
         }
         if is_legacy_maintainer(&self.voice.vad_model_path) {
             self.voice.vad_model_path = def_vad;
+        }
+    }
+
+    /// Falls back to the default built-in model when the active custom model's file is gone.
+    /// The custom entry stays in Settings so the user can see it is missing and remove it.
+    pub fn repair_missing_custom_voice_path(&mut self) {
+        let missing = self
+            .voice
+            .active_custom_speech_model()
+            .is_some_and(|model| !model.is_installed());
+        if missing {
+            let [_, def_model, _] = default_voice_paths();
+            self.voice.stt_model_path = def_model;
         }
     }
 
@@ -1741,6 +1861,72 @@ mod tests {
         assert!(cfg.notch_locked);
         assert!(cfg.hide_notch);
         assert!(!cfg.close_to_tray, "the two settings are independent");
+    }
+
+    #[test]
+    fn custom_speech_models_roundtrip_and_resolve_language() {
+        let mut old = serde_json::to_value(VoiceConfig::default()).unwrap();
+        old.as_object_mut().unwrap().remove("custom_speech_models");
+        let voice: VoiceConfig = serde_json::from_value(old).unwrap();
+        assert!(voice.custom_speech_models.is_empty());
+
+        let model = CustomSpeechModel {
+            id: "whisper-tiny".into(),
+            display_name: "Whisper Tiny".into(),
+            repo: "handy-computer/whisper-tiny-gguf".into(),
+            revision: "abc123".into(),
+            file: "whisper-tiny-Q8_0.gguf".into(),
+            path: r"C:\Models\custom-models\whisper-tiny\whisper-tiny-Q8_0.gguf".into(),
+            size: 46_000_000,
+            sha256: Some("deadbeef".into()),
+            arch: "whisper".into(),
+            variant: "tiny".into(),
+            languages: vec!["en".into()],
+            language: None,
+            supports_language_detect: false,
+            supports_streaming: false,
+            max_audio_ms: 0,
+            added_at: 1,
+        };
+        let mut voice = VoiceConfig::default();
+        voice.upsert_custom_speech_model(model.clone());
+        voice.stt_model_path = model.path.clone();
+        let active = voice.active_custom_speech_model().unwrap();
+        assert_eq!(active.id, "whisper-tiny");
+        assert_eq!(active.resolved_language(), Some("en"));
+        assert!(!active.needs_language_choice());
+
+        let mut multilingual = model.clone();
+        multilingual.id = "multilingual".into();
+        multilingual.path = r"C:\Models\custom-models\multi\multi.gguf".into();
+        multilingual.languages = vec!["en".into(), "fr".into(), "de".into()];
+        assert!(multilingual.needs_language_choice());
+        assert_eq!(multilingual.resolved_language(), Some("en"));
+        multilingual.language = Some("fr".into());
+        assert!(!multilingual.needs_language_choice());
+        assert_eq!(multilingual.resolved_language(), Some("fr"));
+
+        let mut detecting = model.clone();
+        detecting.languages = vec!["en".into(), "fa".into()];
+        detecting.supports_language_detect = true;
+        assert_eq!(detecting.resolved_language(), None);
+        assert!(!detecting.needs_language_choice());
+        detecting.language = Some("fa".into());
+        assert_eq!(detecting.resolved_language(), Some("fa"));
+
+        let saved = serde_json::to_value(&voice).unwrap();
+        let loaded: VoiceConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.custom_speech_models.len(), 1);
+        assert_eq!(loaded.custom_speech_models[0].sha256.as_deref(), Some("deadbeef"));
+
+        let mut cfg = AppConfig::default();
+        cfg.voice.upsert_custom_speech_model(multilingual);
+        cfg.voice.stt_model_path = r"C:\Models\custom-models\multi\multi.gguf".into();
+        cfg.repair_missing_custom_voice_path();
+        assert_eq!(cfg.voice.stt_model_path, default_voice_paths()[1]);
+        assert_eq!(cfg.voice.custom_speech_models.len(), 1, "missing entry stays visible");
+        assert_eq!(cfg.voice.remove_custom_speech_model("multilingual").unwrap().id, "multilingual");
+        assert!(cfg.voice.custom_speech_models.is_empty());
     }
 
     #[test]

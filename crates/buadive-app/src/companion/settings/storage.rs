@@ -7,27 +7,29 @@ use crate::install::storage::Downloaded;
 pub(super) fn downloads_card(
     s: &CompanionState,
     k: &Kit,
-    shown: impl Fn(Downloaded) -> bool,
+    shown: impl Fn(&Downloaded) -> bool,
     stack: bool,
 ) -> Option<El> {
     let lang = s.lang();
     let items: Vec<(Downloaded, u64)> =
-        s.downloads.iter().copied().filter(|(item, _)| shown(*item)).collect();
+        s.downloads.iter().filter(|(item, _)| shown(item)).cloned().collect();
     if items.is_empty() {
         return None;
     }
     // A download in progress must not have its files pulled out from under it.
     let busy = s.installing.is_some()
+        || s.custom_speech_installing.is_some()
         || s.reflex_installing.is_some()
         || s.onejev_installing.is_some()
         || s.ultra_fast_installing.is_some();
     let mut list = col().w_full().gap(10.);
     for (item, bytes) in items {
-        let (key, name) = describe(lang, item);
+        let (key, name) = describe(s, &item);
         let size = size_label(bytes);
         let line = if stack { col().w_full().gap(6.) } else { row().w_full().items_center().justify_between().gap(12.) };
-        list = list.child(if s.confirm_delete == Some(item) {
-            line.child(field_label(&i18n::confirm_delete(lang, name, &size)).grow(1.).shrink().min_w(0.))
+        list = list.child(if s.confirm_delete.as_ref() == Some(&item) {
+            let confirm_item = item.clone();
+            line.child(field_label(&i18n::confirm_delete(lang, &name, &size)).grow(1.).shrink().min_w(0.))
                 .child(row().gap(6.)
                     .child(Button::new(tr(lang, "Keep"))
                         .variant(ButtonVariant::Neutral).control_size(ControlSize::Small)
@@ -35,16 +37,17 @@ pub(super) fn downloads_card(
                         .build(k).key(format!("keep-{key}")))
                     .child(Button::new(tr(lang, "Delete"))
                         .variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
-                        .on_press(move |s: &mut CompanionState| s.delete_download(item))
+                        .on_press(move |s: &mut CompanionState| s.delete_download(confirm_item.clone()))
                         .build(k).key(format!("confirm-delete-{key}"))))
         } else {
+            let confirm_item = item.clone();
             line.child(col().grow(1.).shrink().min_w(0.).gap(2.)
-                    .child(text(name.to_owned()).font(style_for_text(name, 13., 500.).lh(18.)).color(text_primary()).wrap())
+                    .child(text(name.clone()).font(style_for_text(&name, 13., 500.).lh(18.)).color(text_primary()).wrap())
                     .child(field_label(&size)))
                 .child(Button::new(tr(lang, "Delete"))
                     .variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small)
                     .disabled(busy)
-                    .on_press(move |s: &mut CompanionState| s.confirm_delete = Some(item))
+                    .on_press(move |s: &mut CompanionState| s.confirm_delete = Some(confirm_item.clone()))
                     .build(k).key(format!("delete-{key}")))
         });
     }
@@ -57,13 +60,23 @@ pub(super) fn downloads_card(
 }
 
 /// A stable element key and the name shown for a download.
-fn describe(lang: UiLanguage, item: Downloaded) -> (&'static str, &'static str) {
+fn describe(s: &CompanionState, item: &Downloaded) -> (String, String) {
+    let lang = s.lang();
     match item {
-        Downloaded::Speech(model) => (model.file_name(), i18n::speech_display_name(lang, model)),
-        Downloaded::ReplyVoice => ("reply-voice", tr(lang, "Reply voice (Piper · Lessac, English)")),
-        Downloaded::DiveVision => ("dive-vision", "Dive-Vision 0.8B"),
-        Downloaded::OneJev => ("onejev", "OneJev-0.8B"),
-        Downloaded::Reflex => ("reflex", "Dive Reflex 0.6B"),
+        Downloaded::Speech(model) => (model.file_name().to_string(), i18n::speech_display_name(lang, *model).to_string()),
+        Downloaded::CustomSpeech(id) => {
+            let name = s
+                .cfg_snapshot
+                .voice
+                .custom_speech_model(id)
+                .map(|model| model.display_name.clone())
+                .unwrap_or_else(|| id.clone());
+            (format!("custom-{id}"), name)
+        }
+        Downloaded::ReplyVoice => ("reply-voice".into(), tr(lang, "Reply voice (Piper · Lessac, English)").into()),
+        Downloaded::DiveVision => ("dive-vision".into(), "Dive-Vision 0.8B".into()),
+        Downloaded::OneJev => ("onejev".into(), "OneJev-0.8B".into()),
+        Downloaded::Reflex => ("reflex".into(), "Dive Reflex 0.6B".into()),
     }
 }
 

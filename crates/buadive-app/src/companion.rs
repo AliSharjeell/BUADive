@@ -1,4 +1,5 @@
 mod accounts;
+mod custom_speech;
 mod layout;
 mod providers;
 mod settings;
@@ -225,22 +226,35 @@ impl AppDeps {
 /// shell in `QXcbClipboard::waitForClipboardEvent()` (KDE bug 446581). A single
 /// long-lived owner answers clipboard-manager requests immediately and keeps the
 /// copied text available after the click.
-fn write_clipboard(text: &str) -> Result<(), arboard::Error> {
-    static CLIPBOARD: parking_lot::Mutex<Option<arboard::Clipboard>> = parking_lot::Mutex::new(None);
+static CLIPBOARD: parking_lot::Mutex<Option<arboard::Clipboard>> = parking_lot::Mutex::new(None);
+
+fn with_clipboard<T>(
+    f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+) -> Result<T, arboard::Error> {
     let mut guard = CLIPBOARD.lock();
     if guard.is_none() {
         *guard = Some(arboard::Clipboard::new()?);
     }
     let clipboard = guard.as_mut().expect("clipboard was just initialized");
+    f(clipboard)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_clipboard() -> Result<String, arboard::Error> {
+    with_clipboard(arboard::Clipboard::get_text)
+}
+
+pub(crate) fn write_clipboard(text: &str) -> Result<(), arboard::Error> {
+    with_clipboard(|clipboard| {
     #[cfg(target_os = "linux")]
-    let result = {
-        use arboard::SetExtLinux;
-        // Keep large run data out of Klipper's history (KDE's password-manager hint).
-        clipboard.set().exclude_from_history().text(text.to_owned())
-    };
+        {
+            use arboard::SetExtLinux;
+            // Keep large run data out of Klipper's history (KDE's password-manager hint).
+            clipboard.set().exclude_from_history().text(text.to_owned())
+        }
     #[cfg(not(target_os = "linux"))]
-    let result = clipboard.set_text(text.to_owned());
-    result
+        clipboard.set_text(text.to_owned())
+    })
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -311,6 +325,15 @@ pub struct CompanionState {
     /// Speech model picked in Settings. It becomes active once its file is installed.
     speech_model: SpeechModel,
     speech_installed: bool,
+    /// Custom speech model currently active (by id), when `stt_model_path` points at one.
+    active_custom_speech: Option<String>,
+    custom_speech_edit: TextEdit,
+    custom_speech_checking: bool,
+    custom_speech_listing: Option<crate::install::custom::HfModelListing>,
+    custom_speech_selected: Option<String>,
+    custom_speech_installing: Option<u8>,
+    custom_speech_error: Option<String>,
+    custom_language_picker: SelectState,
 
     text_steerer: IncrementalWordSteerer,
     text_session: u64,
@@ -380,6 +403,12 @@ impl CompanionState {
         let stride = cfg.voice.steer_word_stride;
         let runs = deps.harness.traces.runs();
         let fresh_session = !runs.is_empty();
+        let active_custom = cfg.voice.active_custom_speech_model().cloned();
+        let speech_model = SpeechModel::from_path(&cfg.voice.stt_model_path);
+        let speech_installed = match &active_custom {
+            Some(model) => model.is_installed(),
+            None => speech_model.installed_path().is_some(),
+        };
         Self {
             tab: ActiveTab::Timeline,
             menu_open: false,
@@ -410,8 +439,16 @@ impl CompanionState {
             network_summary: None,
             preview_startup: None,
             active_lens_label: None,
-            speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
-            speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
+            speech_model,
+            speech_installed,
+            active_custom_speech: active_custom.map(|model| model.id),
+            custom_speech_edit: TextEdit::new(""),
+            custom_speech_checking: false,
+            custom_speech_listing: None,
+            custom_speech_selected: None,
+            custom_speech_installing: None,
+            custom_speech_error: None,
+            custom_language_picker: SelectState::new(),
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
@@ -442,7 +479,7 @@ impl CompanionState {
             connection_note: None,
             installing: None,
             setup_error: None,
-            downloads: crate::install::storage::downloaded(),
+            downloads: crate::install::storage::downloaded(&cfg.voice),
             confirm_delete: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
             hebrew_voice: settings::voice::has_hebrew_voice(),
@@ -582,6 +619,14 @@ impl CompanionState {
             active_lens_label: None,
             speech_model: SpeechModel::Cohere2Nano,
             speech_installed: true,
+            active_custom_speech: None,
+            custom_speech_edit: TextEdit::new(""),
+            custom_speech_checking: false,
+            custom_speech_listing: None,
+            custom_speech_selected: None,
+            custom_speech_installing: None,
+            custom_speech_error: None,
+            custom_language_picker: SelectState::new(),
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
@@ -967,8 +1012,10 @@ impl CompanionState {
 
     /// Switch the recognition language. A model that is not on disk yet only offers its download.
     fn choose_speech_model(&mut self, model: SpeechModel) {
-        if self.installing.is_some() || model == self.speech_model { return; }
+        if self.installing.is_some() || self.custom_speech_installing.is_some() { return; }
+        if model == self.speech_model && self.active_custom_speech.is_none() { return; }
         self.speech_model = model;
+        self.active_custom_speech = None;
         self.setup_error = None;
         let path = model.installed_path();
         self.speech_installed = path.is_some();
@@ -981,6 +1028,7 @@ impl CompanionState {
     fn activate_speech_model(&mut self, installed_now: bool) {
         let lang = self.lang();
         let label = self.speech_model.label();
+        self.active_custom_speech = None;
         self.cfg_snapshot.voice.enabled = true;
         self.speech_installed = true;
         self.commit_config(true);
@@ -994,7 +1042,7 @@ impl CompanionState {
 
     fn refresh_downloads(&mut self) {
         if self.deps.is_some() {
-            self.downloads = crate::install::storage::downloaded();
+            self.downloads = crate::install::storage::downloaded(&self.cfg_snapshot.voice);
         }
     }
 
@@ -1002,10 +1050,15 @@ impl CompanionState {
     fn delete_download(&mut self, item: crate::install::storage::Downloaded) {
         use crate::install::storage::Downloaded;
         self.confirm_delete = None;
+        if let Downloaded::CustomSpeech(id) = &item {
+            let id = id.clone();
+            self.detach_custom_speech_model(&id);
+            self.refresh_downloads();
+        }
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
-        match item {
+        match &item {
             // The voice engine holds the model in use open: unload it first.
-            Downloaded::Speech(model) if model == self.speech_model => {
+            Downloaded::Speech(model) if *model == self.speech_model => {
                 let mut off = self.cfg_snapshot.voice.clone();
                 off.enabled = false;
                 deps.voice.reload(off);
@@ -1020,7 +1073,7 @@ impl CompanionState {
                 buadive_providers::shared_onejev().shutdown().await;
                 deps.harness.local_reflex.shutdown().await;
             }
-            let result = delete_when_released(item).await;
+            let result = delete_when_released(item.clone()).await;
             handle.update(move |s, _| s.finish_delete(item, result));
         });
     }
@@ -1055,6 +1108,7 @@ impl CompanionState {
                 }
                 self.commit_config(true);
             }
+            Downloaded::CustomSpeech(_) => {}
             _ => {}
         }
         self.refresh_downloads();
@@ -1989,7 +2043,8 @@ fn style_for_text(label: &str, size: f32, weight: f32) -> TextStyle {
 async fn delete_when_released(item: crate::install::storage::Downloaded) -> anyhow::Result<()> {
     let mut attempt = 0;
     loop {
-        let result = tokio::task::spawn_blocking(move || crate::install::storage::delete(item)).await?;
+        let item = item.clone();
+        let result = tokio::task::spawn_blocking(move || crate::install::storage::delete(&item)).await?;
         attempt += 1;
         if result.is_ok() || attempt == 20 {
             return result;
@@ -3639,6 +3694,95 @@ mod tests {
             rt.click_by_role("button", name);
             assert_eq!(rt.state.speech_model, SpeechModel::Qwen3Asr);
         }
+    }
+
+    #[test]
+    fn custom_speech_models_can_be_picked_and_removed_from_voice_settings() {
+        let path = std::env::temp_dir().join(format!(
+            "buadive-custom-ui-{}.gguf",
+            buadive_core::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"GGUF").unwrap();
+        let make_state = || {
+            let mut state = CompanionState::preview_demo();
+            state.tab = ActiveTab::Models;
+            state.settings_page = 1;
+            let model = buadive_core::CustomSpeechModel {
+                id: "whisper-tiny-abc".into(),
+                display_name: "Whisper Tiny".into(),
+                repo: "handy-computer/whisper-tiny-gguf".into(),
+                revision: "abc1234567890".into(),
+                file: "whisper-tiny-Q8_0.gguf".into(),
+                path: path.to_string_lossy().into_owned(),
+                size: 46 * 1024 * 1024,
+                sha256: None,
+                arch: "whisper".into(),
+                variant: "tiny".into(),
+                languages: vec!["en".into(), "fr".into(), "fa".into()],
+                language: None,
+                supports_language_detect: true,
+                supports_streaming: false,
+                max_audio_ms: 0,
+                added_at: 1,
+            };
+            state.cfg_snapshot.voice.custom_speech_models.push(model.clone());
+            state.cfg_snapshot.voice.stt_model_path = model.path.clone();
+            state.active_custom_speech = Some(model.id.clone());
+            state.custom_speech_listing = Some(crate::install::custom::HfModelListing {
+                repo: model.repo.clone(),
+                revision: model.revision.clone(),
+                name: "handy-computer/whisper-tiny-gguf".into(),
+                gated: false,
+                files: vec![
+                    crate::install::custom::HfModelFile {
+                        path: "whisper-tiny-Q4_K_M.gguf".into(),
+                        size: 30 * 1024 * 1024,
+                        sha256: None,
+                        label: "Q4_K_M".into(),
+                        recommended: false,
+                    },
+                    crate::install::custom::HfModelFile {
+                        path: "whisper-tiny-Q8_0.gguf".into(),
+                        size: 46 * 1024 * 1024,
+                        sha256: None,
+                        label: "Q8_0".into(),
+                        recommended: true,
+                    },
+                ],
+            });
+            state.custom_speech_selected = Some("whisper-tiny-Q8_0.gguf".into());
+            state
+        };
+        for size in [(1140., 1800.), (390., 2800.)] {
+            let mut rt = preview_runtime(make_state(), size, 1.);
+            rt.frame(0.);
+            assert!(rt.find("custom-speech-link").is_some());
+            assert!(rt.find("btn-check-custom-speech").is_some());
+            assert!(rt.find("btn-download-custom-speech").is_some());
+            assert!(rt.find("custom-speech-file-0").is_some());
+            assert!(rt.find("custom-model-whisper-tiny-abc").is_some());
+            assert!(rt.find("custom-language-picker-trigger").is_some());
+
+            rt.click("custom-speech-file-0");
+            assert_eq!(
+                rt.state.custom_speech_selected.as_deref(),
+                Some("whisper-tiny-Q4_K_M.gguf")
+            );
+
+            rt.click_by_role("combobox", "Speech language");
+            rt.frame(0.25);
+            rt.click_by_role("option", "French (fr)");
+            rt.frame(0.1);
+            assert_eq!(
+                rt.state.cfg_snapshot.voice.custom_speech_models[0].language.as_deref(),
+                Some("fr")
+            );
+
+            rt.click("remove-custom-whisper-tiny-abc");
+            assert!(rt.state.cfg_snapshot.voice.custom_speech_models.is_empty());
+            assert!(rt.state.active_custom_speech.is_none());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
