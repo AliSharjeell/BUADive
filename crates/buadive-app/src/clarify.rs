@@ -113,7 +113,9 @@ mod native {
                 return None;
             }
             let i = (y / ROW) as usize;
-            (i < self.labels.len() && y % ROW >= 4 && y % ROW <= 42 && self.visible(i)).then_some(i)
+            let label = self.labels.get(i)?;
+            (x as f32 <= PAD as f32 + choice_width(label)
+                && y % ROW >= 4 && y % ROW <= 42 && self.visible(i)).then_some(i)
         }
         fn animating(&self) -> bool {
             self.elapsed() < self.choice_delay(self.labels.len()) + SLIDE_MS
@@ -138,23 +140,15 @@ mod native {
                     .join(" ");
                 shown = shown.saturating_sub(count);
                 let baseline = PAD + 22 + i as i32 * LINE;
-                // Transparent text only, with dark outline for contrast over any app.
-                for dx in -2..=2 {
-                    for dy in -2..=2 {
-                        if dx != 0 || dy != 0 {
-                            draw_text(
-                                &mut q,
-                                font,
-                                &partial,
-                                22.,
-                                PAD + dx,
-                                baseline + dy,
-                                (8, 6, 9),
-                            );
-                        }
-                    }
+                // Keep a separate, compact, black backing under the revealed words.
+                let width = (measure_text(&partial, 22., Some(font)) + 16.)
+                    .clamp(20., (W - 4) as f32);
+                if let Some(path) = rounded_rect(2., (baseline - 24) as f32, width, 29., 6.) {
+                    let mut fill = Paint::default();
+                    fill.set_color_rgba8(0, 0, 0, 235);
+                    q.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
                 }
-                draw_text(&mut q, font, &partial, 22., PAD, baseline, (255, 83, 104));
+                outlined_text(&mut q, font, &partial, 22., PAD, baseline);
             }
             buadive_cursor::present_question_layer(self.question.0 as isize, self.x, self.y, &q);
 
@@ -171,7 +165,7 @@ mod native {
                 let top = (i as i32 * ROW + 4) as f32 + 8. * (1. - ease);
                 let (x, w) = (
                     PAD as f32,
-                    (measure_text(label, 16., Some(font)) + 40.).clamp(120., (W - 2 * PAD) as f32),
+                    choice_width(label),
                 );
                 let Some(path) = rounded_rect(x, top, w, 38., 14.) else {
                     continue;
@@ -179,19 +173,19 @@ mod native {
                 let mut fill = Paint::default();
                 let hovered = self.hover == Some(i);
                 fill.set_color_rgba8(
-                    if hovered { 55 } else { 23 },
-                    if hovered { 22 } else { 17 },
-                    if hovered { 30 } else { 23 },
+                    if hovered { 24 } else { 0 },
+                    if hovered { 29 } else { 0 },
+                    if hovered { 36 } else { 0 },
                     (235. * ease) as u8,
                 );
                 p.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
                 let mut border = Paint::default();
-                border.set_color_rgba8(247, 59, 84, (240. * ease) as u8);
+                border.set_color_rgba8(65, 81, 103, (110. * ease) as u8);
                 p.stroke_path(
                     &path,
                     &border,
                     &Stroke {
-                        width: 1.6,
+                        width: 1.0,
                         ..Default::default()
                     },
                     Transform::identity(),
@@ -199,14 +193,13 @@ mod native {
                 );
                 let visible_label = if t < 0.25 { "" } else { label.as_str() };
                 let label_text = truncate(visible_label, 16., w - 26.);
-                draw_text(
+                outlined_text(
                     &mut p,
                     font,
                     &label_text,
                     16.,
                     (x + 13.) as i32,
                     (top + 24.) as i32,
-                    (255, 132, 143),
                 );
             }
             buadive_cursor::present_question_layer(
@@ -216,6 +209,25 @@ mod native {
                 &p,
             );
         }
+    }
+
+    fn choice_width(label: &str) -> f32 {
+        (measure_text(label, 16., inter(true)) + 40.).clamp(120., (W - 2 * PAD) as f32)
+    }
+
+    fn outlined_text(
+        pixmap: &mut Pixmap,
+        font: &fontdue::Font,
+        text: &str,
+        size: f32,
+        x: i32,
+        baseline: i32,
+    ) {
+        // A one-pixel, muted blue fringe around white lettering.
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            draw_text(pixmap, font, text, size, x + dx, baseline + dy, (51, 91, 145));
+        }
+        draw_text(pixmap, font, text, size, x, baseline, (245, 247, 250));
     }
 
     fn truncate(text: &str, size: f32, max: f32) -> String {
