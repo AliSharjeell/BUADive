@@ -294,7 +294,8 @@ impl ToolExecutor {
         self.execute_observed(tool, args, last_snap, cfg, true, None).await
     }
 
-    pub(crate) async fn execute_observed(
+    /// `execute`, ended early when `cancel_hub` is cancelled.
+    pub async fn execute_observed(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
@@ -377,7 +378,15 @@ impl ToolExecutor {
             if let Some(delay) = args.get("delay_ms").and_then(|v| v.as_u64()) {
                 let clamped = delay.min(1500);
                 if clamped > 0 {
-                    tokio::time::sleep(Duration::from_millis(clamped)).await;
+                    let pause = tokio::time::sleep(Duration::from_millis(clamped));
+                    match &cancel_hub {
+                        Some(hub) => tokio::select! {
+                            _ = hub.cancelled() => {}
+                            _ = pause => {}
+                        },
+                        None => pause.await,
+                    }
+                    check_cancel()?;
                 }
             }
         }
