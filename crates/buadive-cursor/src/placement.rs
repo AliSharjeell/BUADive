@@ -162,7 +162,7 @@ pub fn question_spot(width: i32, height: i32, preferred: Option<(i32, i32)>) -> 
         .or_else(|| crate::panel::monitor_at(0,0))?;
     let (cols,rows) = ((right-left)/CELL,(bottom-top)/CELL);
     let (w,h) = (((width+CELL-1)/CELL) as usize,((height+CELL-1)/CELL) as usize);
-    let map=crate::panel::capture_scaled_bgra(None,left,top,right-left,bottom-top,cols,rows)
+    let map=crate::screenshot::capture_scaled_bgra(None,left,top,right-left,bottom-top,cols,rows)
         .ok().and_then(|bgra| ScreenMap::new(&bgra,cols as usize,rows as usize));
     let center = left+(right-left)/2;
     let safe = |x:i32,y:i32| {
