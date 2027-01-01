@@ -31,7 +31,10 @@ impl ClarificationRequest {
         let mut req: Self = serde_json::from_value(args.clone())
             .map_err(|e| format!("Invalid ask_user arguments: {e}"))?;
         req.question = req.question.trim().to_owned();
-        if req.question.is_empty() || req.question.chars().count() > 400 || req.question.contains('\0') {
+        if req.question.is_empty()
+            || req.question.chars().count() > 400
+            || req.question.contains('\0')
+        {
             return Err("Question must be 1-400 characters".into());
         }
         if req.options.len() > 4 {
@@ -44,7 +47,10 @@ impl ClarificationRequest {
             }
         }
         for (i, option) in req.options.iter().enumerate() {
-            if req.options[..i].iter().any(|previous| previous.eq_ignore_ascii_case(option)) {
+            if req.options[..i]
+                .iter()
+                .any(|previous| previous.eq_ignore_ascii_case(option))
+            {
                 return Err("Choices must be distinct".into());
             }
         }
@@ -56,7 +62,8 @@ impl ClarificationRequest {
 
     pub fn answer(&self, raw: &str) -> Option<String> {
         let value = raw.trim();
-        (!value.is_empty() && value.chars().count() <= 4000 && !value.contains('\0')).then(|| value.to_owned())
+        (!value.is_empty() && value.chars().count() <= 4000 && !value.contains('\0'))
+            .then(|| value.to_owned())
     }
 }
 
@@ -67,10 +74,16 @@ mod tests {
 
     #[test]
     fn question_accepts_choices_or_free_text() {
-        let req = ClarificationRequest::parse(&json!({"question":"Which vault?", "options":["Wax","Main"]})).unwrap();
+        let req = ClarificationRequest::parse(
+            &json!({"question":"Which vault?", "options":["Wax","Main"]}),
+        )
+        .unwrap();
         assert_eq!(req.options.len(), 2);
         assert_eq!(req.answer(" Wax "), Some("Wax".into()));
-        assert_eq!(req.answer("A different vault"), Some("A different vault".into()));
+        assert_eq!(
+            req.answer("A different vault"),
+            Some("A different vault".into())
+        );
         assert_eq!(req.answer(" "), None);
         assert!(ClarificationRequest::parse(&json!({"question":"What should I write?"})).is_ok());
     }
@@ -91,7 +104,10 @@ mod tests {
 
     #[test]
     fn manual_takeover_is_not_permission() {
-        let req = ClarificationRequest::parse(&json!({"question":"Please complete the CAPTCHA yourself.", "mode":"manual_takeover"})).unwrap();
+        let req = ClarificationRequest::parse(
+            &json!({"question":"Please complete the CAPTCHA yourself.", "mode":"manual_takeover"}),
+        )
+        .unwrap();
         assert_eq!(req.mode, ClarificationMode::ManualTakeover);
         assert!(req.options.is_empty());
     }
