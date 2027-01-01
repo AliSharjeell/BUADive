@@ -144,6 +144,11 @@ def windows():
                     continue
                 if state.contains(S.DEFUNCT):
                     continue
+                rect = bounds(win)
+                # Window managers keep tiny untitled helper windows (xfwm4 has a 5x5 one
+                # off-screen). One of them must never be listed or taken as the active window.
+                if not title and 0 < rect["right"] - rect["left"] <= 8 and 0 < rect["bottom"] - rect["top"] <= 8:
+                    continue
                 handle = window_handle(pid, win)
                 if handle is None:
                     continue
@@ -154,7 +159,7 @@ def windows():
                         title=title,
                         process_name=process,
                         class_name=optional(win.get_role_name) or "",
-                        rect=bounds(win),
+                        rect=rect,
                         is_minimized=state.contains(S.ICONIFIED),
                         is_maximized=False,
                         is_foreground=state.contains(S.ACTIVE),
