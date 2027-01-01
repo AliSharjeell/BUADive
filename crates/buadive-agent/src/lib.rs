@@ -16,6 +16,7 @@ mod jev_navigation;
 mod dive4_tests;
 pub mod arena;
 mod consent;
+pub mod clarification;
 pub mod controller;
 pub mod draft_stream;
 pub mod executor;
