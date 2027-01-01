@@ -1831,7 +1831,7 @@ impl ToolExecutor {
                 summary = format!("Played {:.0}s", report.elapsed.as_secs_f64());
                 output = report.to_string();
                 // The game as play left it, so the model judges it without another step.
-                let resolution = if area.is_some_and(|a| a.img_height > 480) { ScreenResolution::P720 } else { ScreenResolution::P480 };
+                let resolution = if area.is_some_and(|a| a.img_width.max(a.img_height) > 854) { ScreenResolution::P720 } else { ScreenResolution::P480 };
                 let region = area.map(|a| ScreenshotScope::Region { left: a.orig_left, top: a.orig_top, width: a.orig_width, height: a.orig_height });
                 if let Some(Ok(shot)) = region.map(|region| capture_screenshot(resolution, region, &[])) {
                     *self.last_shot.lock() = Some(ShotTransform {

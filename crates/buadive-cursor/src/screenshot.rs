@@ -151,10 +151,13 @@ fn progress_frame(
     crate::LumaFrame::from_luma(hwnd.unwrap_or(0), bounds, luma)
 }
 
+/// Fits into the box, stood on its side for a tall picture: a phone window at 480p is then
+/// about 400 pixels wide instead of 227, for the same number of pixels as a wide one.
 fn fit_dimensions(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if orig_w == 0 || orig_h == 0 {
         return (1, 1);
     }
+    let (max_w, max_h) = if orig_h > orig_w { (max_w.min(max_h), max_w.max(max_h)) } else { (max_w, max_h) };
     if orig_w <= max_w && orig_h <= max_h {
         return (orig_w, orig_h);
     }
@@ -480,6 +483,9 @@ mod tests {
 
         let (w, h) = fit_dimensions(3862, 2110, 256, 144);
         assert!(w <= 256 && h <= 144 && w >= 240);
+        // A tall window keeps the long side for its height.
+        assert_eq!(fit_dimensions(976, 2066, 854, 480), (403, 854));
+        assert_eq!(fit_dimensions(400, 800, 854, 480), (400, 800));
     }
 }
 
