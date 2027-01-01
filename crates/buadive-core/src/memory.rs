@@ -275,7 +275,7 @@ impl MemoryStore {
         };
         let mut kept = Vec::new();
         let mut used = 0usize;
-        for (heading, body) in split_markdown_blocks(&scratch).into_iter().rev() {
+        for (heading, body) in split_markdown_blocks(&scratch, false).into_iter().rev() {
             if !heading.starts_with("## ") || updated_epoch(&body).is_none_or(|at| at < since) {
                 continue;
             }
@@ -340,7 +340,7 @@ impl MemoryStore {
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            let blocks = split_markdown_blocks(&content);
+            let blocks = split_markdown_blocks(&content, file == "session-log.md");
             let count = blocks.len().max(1) as f64;
             for (idx, (heading, body)) in blocks.into_iter().enumerate() {
                 let text = format!("{}\n{}", heading, body).trim().to_string();
@@ -593,7 +593,7 @@ impl MemoryStore {
         let now = Local::now().timestamp();
 
         if let Ok(scratch) = fs::read_to_string(self.root.join("scratchpad.md")) {
-            let blocks = split_markdown_blocks(&scratch);
+            let blocks = split_markdown_blocks(&scratch, false);
             let mut active: Vec<String> = blocks
                 .into_iter()
                 .filter(|(h, b)| !h.starts_with("# BUADive") && !b.trim().is_empty())
@@ -613,7 +613,7 @@ impl MemoryStore {
         }
 
         if let Ok(mem) = fs::read_to_string(self.root.join("memory.md")) {
-            let blocks = split_markdown_blocks(&mem);
+            let blocks = split_markdown_blocks(&mem, false);
             let mut saved: Vec<String> = blocks
                 .into_iter()
                 .filter(|(h, b)| h.starts_with("## ") && !b.trim().is_empty())
@@ -947,7 +947,7 @@ fn upsert_markdown_section(existing: &str, key: &str, new_body: &str) -> String 
     out.join("\n")
 }
 
-fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
+fn split_markdown_blocks(content: &str, session_log: bool) -> Vec<(String, String)> {
     let mut blocks = Vec::new();
     let mut cur_heading = String::new();
     let mut cur_body = String::new();
@@ -959,7 +959,7 @@ fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
             }
             cur_heading = line.trim().to_string();
             cur_body.clear();
-        } else if line.strip_prefix("- [").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) {
+        } else if session_log && line.strip_prefix("- [").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) {
             // Session log lines are each their own searchable unit
             if !cur_heading.is_empty() || !cur_body.trim().is_empty() {
                 blocks.push((cur_heading.clone(), cur_body.clone()));
@@ -981,6 +981,41 @@ fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_keeps_link_bullets_with_their_note_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_owned());
+        let idea = "Orbiting project cards";
+        let source = "- [2026 portfolio](https://ada.example/work)";
+        store.save("note", "Portfolio", &format!("{idea}\n{source}")).unwrap();
+        store.append_session_turn("First task", "Alpha result");
+        store.append_session_turn("Second task", "Beta result");
+
+        let reopened = MemoryStore::in_dir(dir.path().to_owned());
+        for query in ["orbiting", "ada.example"] {
+            let hits = reopened.search(query, 5).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].heading.contains("Portfolio"));
+            assert!(hits[0].snippet.contains(idea));
+            assert!(hits[0].snippet.contains(source));
+        }
+        let turns = reopened.search("result", 5).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert!(turns.iter().all(|hit| hit.heading == "session-log"));
+    }
+
+    #[test]
+    fn a_link_late_in_a_long_note_stays_visible_when_searching_its_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_owned());
+        let link = "- [2026 portfolio](https://ada.example/work)";
+        let body = format!("{}\n{link}", "案例".repeat(220));
+        store.save("note", "Long note", &body).unwrap();
+        let hit = store.search("ada.example", 1).unwrap().remove(0);
+        assert!(hit.heading.contains("Long note"));
+        assert!(hit.snippet.contains(link));
+    }
 
     #[test]
     fn unicode_memory_and_tab_search_preserve_display_case() {
