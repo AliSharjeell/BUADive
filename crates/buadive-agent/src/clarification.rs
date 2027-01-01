@@ -2,7 +2,7 @@ use serde::Deserialize;
 
 pub const TOOL: &str = "ask_user";
 pub const PROMPT: &str = r#"[USER CLARIFICATION]
-If the user intent is materially ambiguous, essential information is missing, or there are multiple plausible targets, ask ONE focused question instead of guessing. Return this as the only step: {"steps":[{"tool":"ask_user","args":{"question":"Which target?","options":["A","B"]}}]}. Supply zero to four concise choices; the person can always type or dictate a custom answer. For a CAPTCHA, login challenge, or other action requiring direct human interaction, use {"steps":[{"tool":"ask_user","args":{"question":"Please complete the challenge yourself, then click Continue.","mode":"manual_takeover"}}]}. Never request passwords or codes in the question card. Pause until the user answers; after an answer inspect fresh evidence and plan again. Clarification is not action permission. Do not mix ask_user with desktop actions or done. Do not ask for routine reversible steps where the user intent is clear.
+If the user intent is materially ambiguous, essential information is missing, or there are multiple plausible targets, ask ONE focused question instead of guessing. Return this as the only step: {"steps":[{"tool":"ask_user","args":{"question":"Which target?","options":["A","B"]}}]}. Supply zero to four concise choices; the person can always type or dictate a custom answer using the normal BUA notch. Include an optional position object with x and y in absolute screen pixels for the top-left of the floating question, based on the CURRENT visual/DOM evidence and an uncrowded area. Example: "position":{"x":40,"y":100}. If uncertain, omit position and the app finds the least busy area. Never place over the control the user must operate. For a CAPTCHA, login challenge, or other action requiring direct human interaction, use {"steps":[{"tool":"ask_user","args":{"question":"Please complete the challenge yourself, then click Continue.","mode":"manual_takeover"}}]}. Never request passwords or codes in the question card. Pause until the user answers; after an answer inspect fresh evidence and plan again. Clarification is not action permission. Do not mix ask_user with desktop actions or done. Do not ask for routine reversible steps where the user intent is clear.
 "#;
 use serde_json::Value;
 
@@ -16,7 +16,13 @@ pub struct ClarificationRequest {
     pub options: Vec<String>,
     #[serde(default)]
     pub mode: ClarificationMode,
+    #[serde(default)]
+    pub position: Option<ClarificationPosition>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClarificationPosition { pub x: i32, pub y: i32 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -484,6 +484,7 @@ struct PendingAnswer {
     id: uuid::Uuid,
     generation: u64,
     origin: Option<(u64, Option<u64>)>,
+    accept_input: bool,
     sender: Option<std::sync::mpsc::Sender<String>>,
 }
 
@@ -568,13 +569,13 @@ impl SteeringHub {
         self
     }
 
-    pub fn begin_clarification(&self, generation: u64, origin: Option<(u64, Option<u64>)>) -> Option<ClarificationInbox> {
+    pub fn begin_clarification(&self, generation: u64, origin: Option<(u64, Option<u64>)>, accept_input: bool) -> Option<ClarificationInbox> {
         if self.is_cancelled() || self.intent_generation() != generation { return None; }
         let mut slot = self.answer_slot.lock();
         if slot.is_some() { return None; }
         let id = uuid::Uuid::new_v4();
         let (sender, receiver) = std::sync::mpsc::channel();
-        *slot = Some(PendingAnswer { id, generation, origin, sender: Some(sender) });
+        *slot = Some(PendingAnswer { id, generation, origin, accept_input, sender: Some(sender) });
         Some(ClarificationInbox { slot: self.answer_slot.clone(), id, receiver })
     }
 
@@ -590,7 +591,7 @@ impl SteeringHub {
             if let Some(answer) = slot.as_mut() {
                 // Consume only one final utterance belonging to this question, never
                 // the originating request or partial/repeated speech.
-                if answer.generation == self.intent_generation() && event.is_final
+                if answer.accept_input && answer.generation == self.intent_generation() && event.is_final
                     && !event.text.trim().is_empty()
                     && !(event.session.is_some() && answer.origin == event.session.map(|session| (session, event.utterance)))
                 {
@@ -856,7 +857,7 @@ mod clarification_route_tests {
     fn answer_is_scoped_and_not_broadcast_as_a_new_task() {
         let hub = SteeringHub::new();
         let mut normal = hub.subscribe();
-        let q = hub.begin_clarification(hub.intent_generation(), Some((1, None))).unwrap();
+        let q = hub.begin_clarification(hub.intent_generation(), Some((1, None)), true).unwrap();
         hub.send(SteerEvent::text_final("old request".into(), 2).in_session(1));
         assert!(q.try_answer().is_none());
         hub.send(SteerEvent::text_final("Wax vault".into(), 2).in_session(2));

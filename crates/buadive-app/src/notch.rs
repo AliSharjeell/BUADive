@@ -31,6 +31,8 @@ pub use platform::attach;
 #[cfg(target_os = "linux")]
 pub use platform::control;
 pub use platform::{rebind, registered, release_shortcut, wake};
+#[cfg(windows)]
+pub use platform::{open_question_input, close_question_input};
 use platform::{ensure_timer, escape_down, hide, present, run_notch_window, Window};
 
 /// Sleek, compact MacBook-Pro–style Dynamic Notch dimensions (logical px, DPI-scaled cleanly).
@@ -793,7 +795,7 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             drop(guard);
             platform::deactivate_focus(hwnd);
             if !text.is_empty() {
-                if let Some(commands) = buadive_core::app_command::parse(&text) {
+                if let Some(commands) = (!hub.awaiting_clarification()).then(|| buadive_core::app_command::parse(&text)).flatten() {
                     hub.send_app_commands(&commands);
                 } else {
                     let words = text.split_whitespace().count();
@@ -1083,6 +1085,7 @@ fn flash_strength(since_start: f32, since_last: f32) -> f32 {
 }
 
 fn notch_hidden(st: &NotchWindowState) -> bool {
+    if st.shared.hub.awaiting_clarification() && st.typing_active { return false; }
     let cfg = st.shared.config.read();
     cfg.hide_notch || (cfg.speech_only_notch && !(st.shared.voice.is_listening()
         && (cfg.hotkeys.hold_to_talk || st.shared.voice.ui_state().last_voice_frame

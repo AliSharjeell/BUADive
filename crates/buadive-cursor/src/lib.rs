@@ -2,7 +2,7 @@ pub mod annotate;
 pub mod bubbles;
 pub mod apps;
 #[cfg(unix)]
-mod caption;
+pub mod caption;
 pub mod clipboard;
 pub mod cv_watch;
 pub mod input;
