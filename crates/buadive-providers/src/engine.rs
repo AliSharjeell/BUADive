@@ -323,7 +323,7 @@ impl ProviderEngine {
                     codex_fast,
                     new_session: true,
                     system_prompt: "No tools. Respond only to this connection check.".into(),
-                    prompt: r#"Connection check only. No actions. Return exactly {"done":"READY"}."#
+                    prompt: r#"Connection check only. No actions. Return exactly this JSON: {"done":"READY"}."#
                         .into(),
                     images: vec![],
                 };

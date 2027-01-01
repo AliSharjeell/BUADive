@@ -1469,6 +1469,31 @@ impl Drop for PartialCapture<'_> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn addressed_poster_question_survives_the_active_microphone_filter() {
+    let hub = SteeringHub::new();
+    hub.set_task_active(true);
+    let rx = hub.subscribe();
+    let (tx, answer) = std::sync::mpsc::channel();
+    hub.set_question_handler(Some(std::sync::Arc::new(move |ev| {
+        if !buadive_core::steer::task_question(&ev.text) { return false; }
+        if ev.is_final { tx.send(ev.text.clone()).unwrap(); }
+        true
+    })));
+    let mut partials = PartialCapture { hub: &hub, event: None, prepared: false };
+    let mut steerer = IncrementalWordSteerer::new(3);
+    let question = "Hey Dive, what color is the headline?";
+    assert!(crate::audience::accept_final(question, true));
+    assert!(!crate::audience::accept_final("What color is the headline?", true));
+    partials.send_partial(SteerEvent::voice_partial("Hey Dive, what color", "color", 4), hub.cancel_epoch());
+    let event = final_event(steerer.finalize_utterance(question).unwrap());
+    partials.send_final(event, hub.cancel_epoch());
+    assert_eq!(answer.try_recv().unwrap(), question);
+    assert!(answer.try_recv().is_err());
+    assert!(rx.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn idle_microphone_shows_the_request_then_dispatches_one_navigation() {
     let hub = SteeringHub::new().with_early_navigation(|head| head == "open youtube");
     let mut rx = hub.subscribe();

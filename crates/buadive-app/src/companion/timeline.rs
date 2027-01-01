@@ -300,6 +300,12 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
 
     let mut feed = col().w_full().px(inset).pb(18.).gap(if s.details { 12. } else { 14. });
     if run.events.is_empty() && !is_live {
+        for (i, line) in run.dialogue.iter().enumerate() {
+            let label = if line.from_user { tr(lang, "You") } else { "BUA Dive" };
+            feed = feed.child(col().key(format!("restored-chat-{i}")).w_full().gap(5.)
+                .child(text(label).font(ui_style(lang, 12., 500.)).color(text_dim()))
+                .child(text(line.text.clone()).w_full().wrap().font(ui_style(lang, 14.5, 430.).lh(21.)).color(text_primary())));
+        }
         if let Some(summary) = run.summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let fill = if run.success == Some(false) {
                 Color::srgb(0x2A1717)
@@ -387,6 +393,8 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
             }
             let (label, body, mine) = match ev.kind {
                 TraceEventKind::RunStarted => (tr(lang, "You"), ev.content.trim_start_matches("Goal: "), true),
+                TraceEventKind::ChatQuestion => (tr(lang, "You"), ev.content.as_str(), true),
+                TraceEventKind::AssistantReply => ("BUA Dive", ev.content.as_str(), false),
                 TraceEventKind::WordSteer => (tr(lang, "You"), ev.content.split(" | New:").next()
                     .unwrap_or_default().trim_start_matches("Full: ").trim_matches('"'), true),
                 TraceEventKind::ContextHandoff => (tr(lang, "Handoff"), ev.content.as_str(), false),
@@ -444,10 +452,11 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
         }
         let (tone, tag_en) = match ev.kind {
             TraceEventKind::RunStarted => (Color::srgb(0x7CB7FF), "Prompt"),
+            TraceEventKind::AssistantReply => (text_primary(), "BUA Dive"),
             TraceEventKind::ContextHandoff => (text_primary(), "Handoff"),
             TraceEventKind::ReadinessCheck => (text_muted(), "Ready"),
             TraceEventKind::LocalDecision => (text_primary(), "Local"),
-            TraceEventKind::WordSteer | TraceEventKind::UserUtterance => (Color::srgb(0x7CB7FF), "Voice or text"),
+            TraceEventKind::WordSteer | TraceEventKind::ChatQuestion | TraceEventKind::UserUtterance => (Color::srgb(0x7CB7FF), "Voice or text"),
             TraceEventKind::DomChangeSteer => (text_primary(), "Screen change"),
             TraceEventKind::DomSnapshot => (text_muted(), "Screen snapshot"),
             TraceEventKind::ModelThought => (text_dim(), "Thought"),
@@ -464,7 +473,7 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
         let tag = tr(lang, tag_en);
         let mine = matches!(
             ev.kind,
-            TraceEventKind::RunStarted | TraceEventKind::WordSteer | TraceEventKind::UserUtterance
+            TraceEventKind::RunStarted | TraceEventKind::WordSteer | TraceEventKind::ChatQuestion | TraceEventKind::UserUtterance
         );
         let event_id = ev.id.clone();
         let copy_lbl = i18n::step_copy_label(lang, ev.step, tag);

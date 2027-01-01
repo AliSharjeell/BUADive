@@ -363,6 +363,9 @@ pub struct VoiceConfig {
     /// macOS action announcements. Older profiles inherit their combined speech switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrate_task_execution: Option<bool>,
+    /// Separate permission for extra Codex requests using task context and screenshots.
+    #[serde(default)]
+    pub codex_task_replies: bool,
     /// Speech synthesis provider. The ElevenLabs API is only called when replies are enabled.
     #[serde(default)]
     pub speech_output: SpeechOutput,
@@ -455,6 +458,7 @@ impl Default for VoiceConfig {
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
             narrate_task_execution: None,
+            codex_task_replies: false,
             speech_output: SpeechOutput::Piper,
             elevenlabs_api_key: String::new(),
             elevenlabs_voice_id: String::new(),

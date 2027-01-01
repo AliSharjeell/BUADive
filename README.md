@@ -49,6 +49,7 @@ Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “an
 | “Show me where Report.pdf is” | Outlines it on screen |
 | “What does this mean?” | Explains whatever your mouse is pointing at |
 | “Draw a house with a red roof” | Draws it, checks the result and fixes mistakes |
+| “Explain how DNS works with a diagram” | Draws it over your screen and explains it |
 | “After that, open Maps” | Queues it behind the current task |
 | “Scratch that” | Drops the current task and goes back to the previous one |
 
@@ -81,6 +82,8 @@ Download `BUA-Dive-Linux-x86_64` or `BUA-Dive-Linux-aarch64` from [Releases](htt
 ```
 
 The [Linux guide](docs/linux.md) lists the GTK and AT-SPI packages you need and covers X11, Wayland and compositor shortcuts. To build from source instead, run `cargo build --release --locked -p buadive-app` and then the install script without a path.
+
+For spoken replies, install eSpeak NG with English data and add the [Kokoro voice files](docs/linux.md#read-replies-aloud) separately. The Linux installer does not include them.
 
 ## Connect a model
 
@@ -149,7 +152,7 @@ Open **Settings → Voice → Voice and pointer**. Point at a button, label or w
 - **Interrupt and come back:** say “Open Calculator” while it is drawing. It does that, checks the screen, then finishes the drawing.
 - **Control the app:** “stop listening”, “hide the notch”, “show the notch”, “open BUA Dive”.
 - **Dive Lens:** **Alt+Shift+L** pins the spot under your pointer, so you can ask about it or act on it.
-- **Read replies aloud** (off by default): a local Piper voice on Windows x64, built-in voices on macOS. On Windows, replies in Hebrew, Arabic or Russian use a voice installed under **Windows Settings → Time & language → Speech**. Say “quiet” (or “שקט”) to stop it.
+- **Read replies aloud** (off by default): a local Piper voice on Windows x64, built-in voices on macOS, Kokoro on Linux. On Windows, replies in Hebrew, Arabic or Russian use a voice installed under **Windows Settings → Time & language → Speech**. Say “quiet” (or “שקט”) to stop it.
 - **ElevenLabs replies** (Windows x64): choose ElevenLabs under **Settings → Voice**, add an API key and a Voice Design voice ID, then turn on **Read replies aloud**. On a free account, saved Voice Library voices return HTTP 402 when used through the API. BUA Dive sends each completed reply to ElevenLabs, which uses your credits; the API key stays in the OS credential store. Hebrew replies still use the Windows voice, because ElevenLabs Flash does not read Hebrew.
 - **Filter other voices** (experimental): record your voice and it tries to ignore everyone else. It is not a security check.
 

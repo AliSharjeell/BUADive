@@ -425,6 +425,60 @@ impl SteerEvent {
     }
 }
 
+// Do not divert requests phrased as questions ("Can you open Writer?").
+pub fn task_question(text: &str) -> bool {
+    if pointing_question(text) {
+        return false;
+    }
+    let lower = text.trim().to_ascii_lowercase();
+    let request = ["hey dive", "hey bua dive", "hey skydive", "bua dive", "skydive", "dive"]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(prefix)?.strip_prefix([' ', ',', ':', '!']))
+        .unwrap_or(&lower)
+        .trim_start();
+    let s = request.strip_prefix("also ").unwrap_or(request);
+    let interrogative = [
+        "what ",
+        "what's ",
+        "which ",
+        "why ",
+        "where ",
+        "how many ",
+        "how much ",
+        "how does ",
+        "how is ",
+        "how's ",
+        "is it ",
+        "is the ",
+        "does the ",
+        "are the ",
+        "can you tell me ",
+        "do you see ",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p));
+    if !interrogative {
+        return false;
+    }
+    ![
+        " then ",
+        " and open ",
+        " and make ",
+        " and change ",
+        " and save ",
+        " and write ",
+        " and add ",
+        " and delete ",
+        " and send ",
+        " and replace ",
+        " and switch ",
+        " and move ",
+    ]
+    .iter()
+    .any(|p| s.contains(p))
+        && !s.trim_end_matches('?').contains("? ")
+}
+
 /// A complete pointing question can consist entirely of words the recognizer
 /// normally ignores individually ("what", "does", "this", "mean").
 pub fn pointing_question(request: &str) -> bool {
@@ -483,10 +537,13 @@ const TAKEOVER_SUSPENDED: u8 = 2;
 
 type PointReader = dyn Fn(&str) -> Option<(i32, i32, isize)> + Send + Sync;
 
+type QuestionHandler = Arc<dyn Fn(&SteerEvent) -> bool + Send + Sync>;
+
 /// Coordinates real-time mid-flight steers and instant emergency abort across UI, Voice, UIA, and Agent.
 #[derive(Clone)]
 pub struct SteeringHub {
     point_reader: Option<Arc<PointReader>>,
+    question_handler: Arc<parking_lot::RwLock<Option<QuestionHandler>>>,
     tx: broadcast::Sender<SteerEvent>,
     app_tx: broadcast::Sender<AppCommand>,
     cancel_flag: Arc<AtomicBool>,
@@ -516,6 +573,7 @@ impl SteeringHub {
         let (app_tx, _) = broadcast::channel(16);
         Self {
             point_reader: None,
+            question_handler: Default::default(),
             tx,
             app_tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -543,7 +601,23 @@ impl SteeringHub {
         self
     }
 
+    /// An active conversation may consume questions without invalidating the current plan.
+    pub fn set_question_handler(&self, handler: Option<QuestionHandler>) {
+        *self.question_handler.write() = handler;
+    }
+
+    /// A repeated final may close a question without replaying an already dispatched command.
+    pub fn try_question(&self, event: &SteerEvent) -> bool {
+        event.is_user_intent()
+            && matches!(event.signal, SteerSignal::Speech | SteerSignal::UtteranceEnd)
+            && !self.is_cancelled()
+            && self.question_handler.read().as_ref().is_some_and(|ask| ask(event))
+    }
+
     pub fn send(&self, mut event: SteerEvent) {
+        if self.try_question(&event) {
+            return;
+        }
         if event.is_user_intent() && event.text_changed && event.pointer.is_none() {
             event.pointer = self.point_reader.as_ref().and_then(|read| read(&event.text));
         }
@@ -905,4 +979,25 @@ async fn late_planner_completion_cannot_finish_a_suspended_or_resumed_task() {
     assert!(hub.try_accept_planner_completion(current_generation, false));
     assert!(hub.try_accept_planner_completion(current_generation, true));
     assert!(!hub.request_takeover());
+}
+
+#[test]
+fn chat_does_not_steer_or_suppress_stop_and_commands() {
+    let hub = SteeringHub::new();
+    let mut rx = hub.subscribe();
+    let generation = hub.intent_generation();
+    hub.set_question_handler(Some(Arc::new(|ev| ev.text.starts_with("What"))));
+    hub.send(SteerEvent::text_partial("What colour is", "is", 3));
+    hub.send(SteerEvent::text_final("What colour is it?", 4));
+    assert!(rx.is_empty());
+    assert_eq!(hub.intent_generation(), generation);
+    assert!(!hub.is_paused());
+    hub.send(SteerEvent::text_final("Open Writer", 2));
+    assert_eq!(rx.try_recv().unwrap().text, "Open Writer");
+    hub.request_cancel();
+    assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::Stop);
+    hub.set_question_handler(None);
+    hub.reset_for_run();
+    hub.send(SteerEvent::text_final("What changed?", 2));
+    assert_eq!(rx.try_recv().unwrap().text, "What changed?");
 }
