@@ -134,6 +134,8 @@ fn caption(frame: u32, motion: &mut NotchMotion) -> Pixmap {
         listening: false,
         typing_active: false,
         draft: "",
+        caret: 0,
+        selection: None,
     };
     paint_notch(
         *motion,

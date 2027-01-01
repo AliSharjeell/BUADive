@@ -24,8 +24,8 @@ use buadive_agent::{
     AgentHarness, TestMode, ToolExecutor,
 };
 use buadive_core::{
-    AppConfig, NetworkMonitor, ProviderKind, ReasoningEffort, SteerEvent, SteerSignal, SteeringHub,
-    TraceStore,
+    AppConfig, NetworkMonitor, ProviderKind, ReasoningEffort, SpeechModel, SteerEvent, SteerSignal,
+    SteeringHub, TraceStore,
 };
 use buadive_cursor::{AppCatalog, CursorAnimator};
 use buadive_providers::{probe_all_providers, ProviderEngine};
@@ -113,6 +113,9 @@ enum Commands {
         wav: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Source language code for the model (for example en, fr, fa); omit for auto-detect
+        #[arg(long)]
+        language: Option<String>,
     },
     /// Benchmark local sub-1B CPU reflex model (`Dive-Reflex-0.6B`) against the live foreground window
     TestReflex {
@@ -290,7 +293,7 @@ fn main() -> Result<()> {
         )),
         Commands::UiaDump { max_nodes, text } => rt.block_on(run_uia_dump(max_nodes, text)),
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
-        Commands::TestStt { wav, model } => run_test_stt(wav, model),
+        Commands::TestStt { wav, model, language } => run_test_stt(wav, model, language),
         Commands::TestReflex { goal, partial } => rt.block_on(run_test_reflex(goal, partial)),
         Commands::TestOnejev { goal, install, vision } => {
             rt.block_on(run_test_onejev(goal, install, vision))
@@ -1015,7 +1018,11 @@ async fn run_providers_probe(discover: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Result<()> {
+fn run_test_stt(
+    wav_path: Option<String>,
+    model_override: Option<String>,
+    language: Option<String>,
+) -> Result<()> {
     let mut cfg = AppConfig::load();
     if let Some(m) = model_override {
         cfg.voice.stt_model_path = m;
@@ -1023,12 +1030,61 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     println!("Speech library:         {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
-    let mut eng = TranscribeEngine::load_for_voice(&cfg.voice)?;
+    let file_name = Path::new(&cfg.voice.stt_model_path)
+        .file_name()
+        .and_then(|name| name.to_str());
+    let builtin_name = SpeechModel::ALL
+        .iter()
+        .any(|model| Some(model.file_name()) == file_name);
+    let use_custom = language.is_some()
+        || (!builtin_name && cfg.voice.active_custom_speech_model().is_none());
+    let mut eng = if use_custom {
+        TranscribeEngine::load_custom(
+            Path::new(&cfg.voice.transcribe_dll_path),
+            Path::new(&cfg.voice.vad_model_path),
+            Path::new(&cfg.voice.stt_model_path),
+            cfg.voice.n_threads,
+            cfg.voice.use_vulkan,
+            language.as_deref(),
+        )?
+    } else {
+        TranscribeEngine::load_for_voice(&cfg.voice)?
+    };
     println!(
         "Loaded {} ({}) in {}ms!",
         eng.model_label(),
         eng.engine(),
         started.elapsed().as_millis()
+    );
+    if let Some(info) = eng.model_info() {
+        println!(
+            "Architecture:           {} ({})",
+            if info.arch.is_empty() { "unknown" } else { info.arch.as_str() },
+            if info.variant.is_empty() { "default" } else { info.variant.as_str() }
+        );
+        let languages = if info.languages.is_empty() {
+            "unknown".to_string()
+        } else {
+            let preview: Vec<&str> = info.languages.iter().take(12).map(String::as_str).collect();
+            let more = if info.languages.len() > preview.len() { ", …" } else { "" };
+            format!("{} ({}{})", info.languages.len(), preview.join(", "), more)
+        };
+        println!("Languages:              {languages}");
+        println!(
+            "Streaming:              {}",
+            if info.supports_streaming { "native" } else { "windowed partials" }
+        );
+        println!(
+            "Language detect:        {}",
+            if info.supports_language_detect { "yes" } else { "no" }
+        );
+        if info.max_audio_ms > 0 {
+            println!("Max audio:              {} ms", info.max_audio_ms);
+        }
+    }
+    println!(
+        "Active language:        {}",
+        eng.active_language().unwrap_or_else(|| "auto".to_string())
     );
 
     if let Some(path) = wav_path {

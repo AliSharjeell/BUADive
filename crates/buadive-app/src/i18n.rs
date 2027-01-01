@@ -609,6 +609,11 @@ pub fn installing_percent(lang: UiLanguage, percent: u8) -> String {
     t(lang, "Installing {percent}%", &[("percent", percent.as_str())])
 }
 
+pub fn custom_downloading(lang: UiLanguage, percent: u8) -> String {
+    let percent = percent.to_string();
+    t(lang, "Downloading… {percent}%", &[("percent", percent.as_str())])
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn could_not_install_voice(lang: UiLanguage, message: &str) -> String {
     t(

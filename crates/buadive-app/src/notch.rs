@@ -16,6 +16,10 @@ use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
     Stroke, Transform,
 };
+mod draft_input;
+use draft_input::DraftInput;
+#[cfg(windows)]
+use draft_input::{DraftAction, DraftKey};
 #[cfg(windows)]
 #[path = "notch/windows.rs"]
 mod platform;
@@ -125,6 +129,8 @@ struct NotchRows<'a> {
     listening: bool,
     typing_active: bool,
     draft: &'a str,
+    caret: usize,
+    selection: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -268,7 +274,7 @@ struct NotchWindowState {
     timer_running: bool,
     stop_flash_until: Option<Instant>,
     typing_active: bool,
-    draft: String,
+    draft: DraftInput,
     text_session: u64,
     /// When the reply last written on the screen was published.
     #[cfg(unix)]
@@ -331,7 +337,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         timer_running: false,
         stop_flash_until: None,
         typing_active: false,
-        draft: String::new(),
+        draft: DraftInput::default(),
         text_session: buadive_voice::next_session(),
         #[cfg(unix)]
         caption: None,
@@ -783,7 +789,7 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
     }
     match ch {
         '\r' | '\n' => {
-            let text = st.draft.trim().to_string();
+            let text = st.draft.text().trim().to_string();
             st.draft.clear();
             st.typing_active = false;
             let hub = st.shared.hub.clone();
@@ -802,12 +808,6 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             }
             render_and_present(hwnd);
         }
-        '\x08' => {
-            st.draft.pop();
-            st.last_tick = Instant::now();
-            drop(guard);
-            render_and_present(hwnd);
-        }
         '\x1b' => {
             if !st.draft.is_empty() {
                 st.draft.clear();
@@ -824,13 +824,74 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             render_and_present(hwnd);
         }
         c if !c.is_control() => {
-            st.draft.push(c);
+            st.draft.insert_text(&c.to_string());
             st.last_tick = Instant::now();
             drop(guard);
             render_and_present(hwnd);
         }
         _ => {}
     }
+}
+
+#[cfg(windows)]
+fn handle_notch_key(hwnd: Window, key: DraftKey, by_word: bool, extend: bool) -> bool {
+    let action = {
+        let mut guard = state_slot().lock();
+        let Some(st) = guard.as_mut() else { return false };
+        if !st.typing_active {
+            return false;
+        }
+        let action = st.draft.handle_key(key, by_word, extend);
+        if matches!(action, DraftAction::Handled) {
+            st.last_tick = Instant::now();
+            drop(guard);
+            render_and_present(hwnd);
+            return true;
+        }
+        action
+    };
+
+    match action {
+        DraftAction::Handled => {}
+        DraftAction::Copy(text) => {
+            if let Err(error) = crate::companion::write_clipboard(&text) {
+                tracing::warn!("Could not copy notch text to the clipboard: {error}");
+            }
+        }
+        DraftAction::Cut(text) => match crate::companion::write_clipboard(&text) {
+            Ok(()) => {
+                let changed = state_slot().lock().as_mut().is_some_and(|st| {
+                    if !st.typing_active || !st.draft.delete_selection_if(&text) {
+                        return false;
+                    }
+                    st.last_tick = Instant::now();
+                    true
+                });
+                if changed {
+                    render_and_present(hwnd);
+                }
+            }
+            Err(error) => tracing::warn!("Could not cut notch text to the clipboard: {error}"),
+        },
+        DraftAction::Paste => match crate::companion::read_clipboard() {
+            Ok(text) if !text.is_empty() => {
+                let changed = state_slot().lock().as_mut().is_some_and(|st| {
+                    if !st.typing_active {
+                        return false;
+                    }
+                    st.draft.insert_text(&text);
+                    st.last_tick = Instant::now();
+                    true
+                });
+                if changed {
+                    render_and_present(hwnd);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!("Could not paste text into the notch: {error}"),
+        },
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -1016,7 +1077,9 @@ fn tick_notch_animation(hwnd: Window) {
             running: live.running,
             listening,
             typing_active: st.typing_active,
-            draft: &st.draft,
+            draft: st.draft.text(),
+            caret: st.draft.caret(),
+            selection: st.draft.selection(),
         };
         let target_extra = if !st.expanded {
             0.0
@@ -1174,7 +1237,9 @@ fn render_and_present(hwnd: Window) {
         running: live.running,
         listening,
         typing_active: st.typing_active,
-        draft: &st.draft,
+        draft: st.draft.text(),
+        caret: st.draft.caret(),
+        selection: st.draft.selection(),
     };
     let flashing = st.stop_flash_until.is_some_and(|until| Instant::now() < until);
     if let Some(frame) = paint_notch(
@@ -1588,17 +1653,62 @@ fn paint_compact_notch(
 
     if rows.typing_active || !rows.draft.is_empty() {
         if let Some(fr) = face_reg {
-            let (shown, col) = if rows.draft.is_empty() {
-                (tr(rows.lang, "Control computer").to_string(), scale_rgb((146, 160, 182), alpha_f))
+            let (shown, col, visible_start) = if rows.draft.is_empty() {
+                (
+                    tr(rows.lang, "Control computer").to_string(),
+                    scale_rgb((146, 160, 182), alpha_f),
+                    0,
+                )
             } else {
-                (truncate_tail(rows.draft, fr, primary_px, max_text_w - 4.0 * scale), scale_rgb((244, 246, 250), alpha_f))
+                let (shown, start) = visible_edit_window(
+                    rows.draft,
+                    rows.caret,
+                    fr,
+                    primary_px,
+                    max_text_w - 4.0 * scale,
+                );
+                let end = start + shown.len();
+                if rows.typing_active {
+                    if let Some((selection_start, selection_end)) = rows.selection {
+                        let selection_start = selection_start.max(start);
+                        let selection_end = selection_end.min(end);
+                        if selection_start < selection_end {
+                            let before = buadive_cursor::typography::measure_text(
+                                &rows.draft[start..selection_start],
+                                primary_px,
+                                Some(fr),
+                            ) / scale;
+                            let width = buadive_cursor::typography::measure_text(
+                                &rows.draft[selection_start..selection_end],
+                                primary_px,
+                                Some(fr),
+                            ) / scale;
+                            paint.set_color(Color::from_rgba8(67, 117, 184, alpha));
+                            if let Some(highlight) = rounded_rect(
+                                text_x + before,
+                                cy - 8.0,
+                                width.max(1.0),
+                                16.0,
+                                3.0,
+                            ) {
+                                frame.fill_path(&highlight, &paint, FillRule::Winding, transform, None);
+                            }
+                        }
+                    }
+                }
+                (shown, scale_rgb((244, 246, 250), alpha_f), start)
             };
             draw_text(&mut frame, fr, &shown, primary_px, (text_x * scale) as i32, baseline, col);
             if rows.typing_active && ((rows.seconds * 2.0) as u32).is_multiple_of(2) {
+                let caret = rows.caret.clamp(visible_start, visible_start + shown.len());
                 let caret_offset = if rows.draft.is_empty() {
                     0.0
                 } else {
-                    buadive_cursor::typography::measure_text(&shown, primary_px, Some(fr)) / scale
+                    buadive_cursor::typography::measure_text(
+                        &rows.draft[visible_start..caret],
+                        primary_px,
+                        Some(fr),
+                    ) / scale
                 };
                 paint.set_color(Color::from_rgba8(146, 199, 249, alpha));
                 if let Some(caret) = rounded_rect(text_x + caret_offset + 1.5, cy - 7.0, 1.5, 14.0, 0.75) {
@@ -2298,6 +2408,8 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
         listening: true,
         typing_active: false,
         draft: "",
+        caret: 0,
+        selection: None,
     };
     let (p, lbl, _) = resolve_compact_phase(&base);
     assert!(p == CompactPhase::Listening && lbl == "Listening");
@@ -2425,6 +2537,40 @@ fn truncate_tail(text: &str, f: &Font, size: f32, max_w: f32) -> String {
     } else {
         format!("…{}", text[start..].trim_start())
     }
+}
+
+fn visible_edit_window(text: &str, caret: usize, font: &Font, size: f32, max_w: f32) -> (String, usize) {
+    let mut caret = caret.min(text.len());
+    while !text.is_char_boundary(caret) {
+        caret -= 1;
+    }
+    if buadive_cursor::typography::measure_text(text, size, Some(font)) <= max_w {
+        return (text.to_string(), 0);
+    }
+
+    let left_limit = if caret == text.len() { max_w } else { max_w * 0.55 };
+    let mut start = caret;
+    let mut left_width = 0.0;
+    for (index, ch) in text[..caret].char_indices().rev() {
+        let advance = char_advance(font, ch, size);
+        if left_width + advance > left_limit {
+            break;
+        }
+        left_width += advance;
+        start = index;
+    }
+
+    let mut end = caret;
+    let mut right_width = 0.0;
+    for (offset, ch) in text[caret..].char_indices() {
+        let advance = char_advance(font, ch, size);
+        if left_width + right_width + advance > max_w {
+            break;
+        }
+        right_width += advance;
+        end = caret + offset + ch.len_utf8();
+    }
+    (text[start..end].to_string(), start)
 }
 
 fn truncate_head(text: &str, f: &Font, size: f32, max_w: f32) -> String {
@@ -2627,6 +2773,8 @@ pub fn preview(path: &str) -> Result<()> {
         listening: true,
         typing_active: false,
         draft: "",
+        caret: 0,
+        selection: None,
     };
     let floating = AppConfig::load().floating_notch;
     let preview_motion = |compact, extra| {
@@ -2696,7 +2844,8 @@ pub fn preview(path: &str) -> Result<()> {
         }, compact_output_target_h(answer, true, regular, 1.5)),
         ("typing", NotchRows {
             compact: true, typing_active: true, listening: false,
-            speech: "", output: "", draft: "Open my calendar", ..rows
+            speech: "", output: "", draft: "Open my calendar",
+            caret: "Open my calendar".len(), ..rows
         }, 0.0),
         (
             "compact-speaking",

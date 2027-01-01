@@ -4,13 +4,15 @@
 //! tools as well.
 
 use anyhow::{Context, Result};
-use buadive_core::SpeechModel;
+use buadive_core::{SpeechModel, VoiceConfig};
 use std::path::{Path, PathBuf};
 
 /// Something the app downloads that the user can delete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Downloaded {
     Speech(SpeechModel),
+    /// A speech model added from Hugging Face, by its custom-model id.
+    CustomSpeech(String),
     /// The Piper voice that reads replies aloud (Windows).
     ReplyVoice,
     DiveVision,
@@ -29,14 +31,23 @@ impl Folders {
         Some(Self { base: buadive_core::paths::local_data_root()?.join("BUADive-Computer") })
     }
 
-    fn files(&self, item: Downloaded) -> Vec<PathBuf> {
+    fn files(&self, item: &Downloaded) -> Vec<PathBuf> {
         match item {
-            Downloaded::Speech(model) => self.speech_files(model),
+            Downloaded::Speech(model) => self.speech_files(*model),
+            Downloaded::CustomSpeech(id) => self.custom_speech_files(id),
             Downloaded::ReplyVoice => files_under(&self.base.join("models").join("piper-lessac-2023.11.14-2")),
             Downloaded::DiveVision => pack_files(&self.base.join("vision-pack")),
             Downloaded::OneJev => pack_files(&self.base.join("onejev-pack")),
             Downloaded::Reflex => pack_files(&self.base.join("reflex-pack")),
         }
+    }
+
+    fn custom_speech_files(&self, id: &str) -> Vec<PathBuf> {
+        let safe = !id.is_empty() && !id.contains(['/', '\\']) && id != "." && id != "..";
+        if !safe {
+            return Vec::new();
+        }
+        files_under(&self.base.join("custom-models").join(id))
     }
 
     fn speech_files(&self, model: SpeechModel) -> Vec<PathBuf> {
@@ -62,11 +73,11 @@ impl Folders {
             .collect()
     }
 
-    fn bytes(&self, item: Downloaded) -> u64 {
+    fn bytes(&self, item: &Downloaded) -> u64 {
         self.files(item).iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum()
     }
 
-    fn delete(&self, item: Downloaded) -> Result<()> {
+    fn delete(&self, item: &Downloaded) -> Result<()> {
         let files = self.files(item);
         for file in &files {
             std::fs::remove_file(file).with_context(|| format!("delete {}", file.display()))?;
@@ -126,19 +137,23 @@ const ALL_EXTRAS: [Downloaded; 4] =
     [Downloaded::ReplyVoice, Downloaded::DiveVision, Downloaded::OneJev, Downloaded::Reflex];
 
 /// Everything downloaded right now, with its size on disk.
-pub fn downloaded() -> Vec<(Downloaded, u64)> {
+pub fn downloaded(cfg: &VoiceConfig) -> Vec<(Downloaded, u64)> {
     let Some(folders) = Folders::current() else { return Vec::new() };
     SpeechModel::ALL
         .into_iter()
         .map(Downloaded::Speech)
+        .chain(cfg.custom_speech_models.iter().map(|model| Downloaded::CustomSpeech(model.id.clone())))
         .chain(ALL_EXTRAS)
-        .map(|item| (item, folders.bytes(item)))
+        .map(|item| {
+            let bytes = folders.bytes(&item);
+            (item, bytes)
+        })
         .filter(|(_, bytes)| *bytes > 0)
         .collect()
 }
 
 /// Deletes a download's files. Fails while something still has one open.
-pub fn delete(item: Downloaded) -> Result<()> {
+pub fn delete(item: &Downloaded) -> Result<()> {
     Folders::current().context("Missing local application folder")?.delete(item)
 }
 
@@ -168,12 +183,37 @@ mod tests {
         put(&folders.base.join("models").join(other), 5);
 
         let item = Downloaded::Speech(SpeechModel::Cohere2Nano);
-        assert_eq!(folders.bytes(item), 7);
-        folders.delete(item).unwrap();
-        assert_eq!(folders.bytes(item), 0);
+        assert_eq!(folders.bytes(&item), 7);
+        folders.delete(&item).unwrap();
+        assert_eq!(folders.bytes(&item), 0);
         assert!(folders.base.join("models").join(other).is_file());
         assert!(folders.base.join("voice-0.6").join("silero_vad.onnx").is_file());
         assert!(folders.base.join("models").is_dir());
+        std::fs::remove_dir_all(&folders.base).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_custom_speech_model_removes_only_its_folder() {
+        let folders = scratch();
+        let custom = folders.base.join("custom-models").join("whisper-tiny-abc123");
+        put(&custom.join("whisper-tiny-Q8_0.gguf"), 9);
+        put(&custom.join("whisper-tiny-Q8_0.gguf.part"), 2);
+        let other = folders.base.join("custom-models").join("qwen-xyz");
+        put(&other.join("qwen.gguf"), 4);
+        put(&folders.base.join("voice-0.6").join("silero_vad.onnx"), 1);
+
+        let item = Downloaded::CustomSpeech("whisper-tiny-abc123".into());
+        assert_eq!(folders.bytes(&item), 11);
+        folders.delete(&item).unwrap();
+        assert_eq!(folders.bytes(&item), 0);
+        assert!(!custom.exists());
+        assert!(other.join("qwen.gguf").is_file());
+        assert!(folders.base.join("voice-0.6").join("silero_vad.onnx").is_file());
+
+        let unsafe_item = Downloaded::CustomSpeech("../voice-0.6".into());
+        assert_eq!(folders.bytes(&unsafe_item), 0);
+        folders.delete(&unsafe_item).unwrap();
+        assert!(folders.base.join("voice-0.6").join("silero_vad.onnx").is_file());
         std::fs::remove_dir_all(&folders.base).unwrap();
     }
 
@@ -184,14 +224,15 @@ mod tests {
         put(&pack.join("OneJev-0.8B.Q4_K_M.gguf"), 10);
         put(&pack.join("OneJev-0.8B.mmproj-Q8_0.gguf.part"), 2);
         put(&pack.join("notes.txt"), 1);
-        assert_eq!(folders.bytes(Downloaded::OneJev), 12);
-        folders.delete(Downloaded::OneJev).unwrap();
+        let onejev = Downloaded::OneJev;
+        assert_eq!(folders.bytes(&onejev), 12);
+        folders.delete(&onejev).unwrap();
         assert!(pack.join("notes.txt").is_file());
 
         let voice = folders.base.join("models").join("piper-lessac-2023.11.14-2");
         put(&voice.join("piper").join("piper.exe"), 6);
         put(&voice.join("installed"), 1);
-        folders.delete(Downloaded::ReplyVoice).unwrap();
+        folders.delete(&Downloaded::ReplyVoice).unwrap();
         assert!(!voice.exists());
         assert!(folders.base.join("models").is_dir());
         std::fs::remove_dir_all(&folders.base).unwrap();
