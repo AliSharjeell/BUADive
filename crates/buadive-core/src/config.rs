@@ -286,6 +286,14 @@ impl UiLanguage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechOutput {
+    #[default]
+    Piper,
+    ElevenLabs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotchMode {
     /// Sleek single-row monotone Dynamic Island pill with expandable/hideable output drawer.
@@ -355,6 +363,13 @@ pub struct VoiceConfig {
     /// Separate permission for extra Codex requests using task context and screenshots.
     #[serde(default)]
     pub codex_task_replies: bool,
+    /// Speech synthesis provider. The ElevenLabs API is only called when replies are enabled.
+    #[serde(default)]
+    pub speech_output: SpeechOutput,
+    #[serde(default, skip_serializing)]
+    pub elevenlabs_api_key: String,
+    #[serde(default)]
+    pub elevenlabs_voice_id: String,
     /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
     #[serde(default = "default_voice_idle_unload_secs")]
     pub idle_unload_secs: u64,
@@ -440,6 +455,9 @@ impl Default for VoiceConfig {
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
             codex_task_replies: false,
+            speech_output: SpeechOutput::Piper,
+            elevenlabs_api_key: String::new(),
+            elevenlabs_voice_id: String::new(),
             idle_unload_secs: default_voice_idle_unload_secs(),
         }
     }
@@ -460,6 +478,7 @@ pub enum SpeechModel {
     WhisperBengali,
     WhisperTurkish,
     IndicFlexBengali,
+    WhisperHebrew,
     ParakeetUltra,
     TinyAsrEnglish,
     TinyAsrBengali,
@@ -467,7 +486,7 @@ pub enum SpeechModel {
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Cohere2Nano,
         Self::Cohere2Q6,
         Self::Cohere2Q8,
@@ -479,13 +498,14 @@ impl SpeechModel {
         Self::WhisperBengali,
         Self::WhisperTurkish,
         Self::IndicFlexBengali,
+        Self::WhisperHebrew,
         Self::ParakeetUltra,
         Self::TinyAsrEnglish,
         Self::TinyAsrBengali,
         Self::TinyAsrTurkish,
     ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 14] = [
+    pub const PRIMARY: [Self; 15] = [
         Self::Cohere2Nano,
         Self::Cohere2Q6,
         Self::Cohere2Q8,
@@ -496,6 +516,7 @@ impl SpeechModel {
         Self::WhisperBengali,
         Self::WhisperTurkish,
         Self::IndicFlexBengali,
+        Self::WhisperHebrew,
         Self::ParakeetUltra,
         Self::TinyAsrEnglish,
         Self::TinyAsrBengali,
@@ -540,6 +561,8 @@ impl SpeechModel {
             Self::Cohere2Q6
         } else if name.eq_ignore_ascii_case(Self::Cohere2Q8.file_name()) {
             Self::Cohere2Q8
+        } else if name.contains("ivrit") {
+            Self::WhisperHebrew
         } else if name.contains("cohere") {
             Self::Cohere2Nano
         } else if name.contains("gigaam") {
@@ -566,6 +589,7 @@ impl SpeechModel {
             Self::WhisperUrdu | Self::WhisperSindhi => "Whisper Small",
             Self::IndicFlexBengali => "Indic-Transcribe-Flex",
             Self::WhisperBengali | Self::WhisperTurkish => "Whisper Medium",
+            Self::WhisperHebrew => "ivrit.ai Whisper Turbo",
             Self::ParakeetUltra => "Parakeet Ultra",
             Self::TinyAsrEnglish | Self::TinyAsrBengali | Self::TinyAsrTurkish => "TinyASR",
         }
@@ -581,6 +605,7 @@ impl SpeechModel {
             Self::WhisperSindhi => "Sindhi",
             Self::WhisperBengali | Self::IndicFlexBengali => "Bengali",
             Self::WhisperTurkish => "Turkish",
+            Self::WhisperHebrew => "Hebrew",
             Self::ParakeetUltra => "Romanian + 24 languages",
             Self::TinyAsrEnglish => "English",
             Self::TinyAsrBengali => "Bengali",
@@ -601,6 +626,7 @@ impl SpeechModel {
             Self::IndicFlexBengali => "Indic-Transcribe-Flex Q8 (Bengali)",
             Self::WhisperBengali => "Whisper Medium (Bengali)",
             Self::WhisperTurkish => "Whisper Medium (Türkçe)",
+            Self::WhisperHebrew => "ivrit.ai Whisper Turbo (Hebrew)",
             Self::ParakeetUltra => "Parakeet Ultra (Romanian + 24 languages)",
             Self::TinyAsrEnglish => "TinyASR (English)",
             Self::TinyAsrBengali => "TinyASR (Bengali)",
@@ -621,6 +647,7 @@ impl SpeechModel {
             Self::IndicFlexBengali => "Bengali (Indic Q8)",
             Self::WhisperBengali => "Bengali (BD)",
             Self::WhisperTurkish => "Türkçe (TR)",
+            Self::WhisperHebrew => "Hebrew (IL)",
             Self::ParakeetUltra => "Parakeet (25 lang)",
             Self::TinyAsrEnglish => "TinyASR (EN)",
             Self::TinyAsrBengali => "TinyASR (BN)",
@@ -633,7 +660,7 @@ impl SpeechModel {
             Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
             Self::WhisperUrdu | Self::WhisperSindhi | Self::WhisperBengali => "Q5_K_M",
             Self::Cohere2Q6 => "Q6_K",
-            Self::Cohere2Q8 | Self::IndicFlexBengali | Self::WhisperTurkish | Self::Moonshine | Self::GigaAm => "Q8_0",
+            Self::Cohere2Q8 | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperHebrew | Self::Moonshine | Self::GigaAm => "Q8_0",
             Self::TinyAsrEnglish | Self::TinyAsrBengali | Self::TinyAsrTurkish => "INT4",
         }
     }
@@ -651,6 +678,7 @@ impl SpeechModel {
             Self::IndicFlexBengali => "indic-transcribe-flex-Q8_0.gguf",
             Self::WhisperTurkish => "whisper-medium-Q8_0.gguf",
             Self::WhisperBengali => "bengali-whisper-medium-Q5_K_M.gguf",
+            Self::WhisperHebrew => "ivrit-whisper-large-v3-turbo-Q8_0.gguf",
             Self::ParakeetUltra => "parakeet-ultra-Q4_K_M.gguf",
             Self::TinyAsrEnglish => "tinyasr-en.tzf",
             Self::TinyAsrBengali => "tinyasr-bn.tzf",
@@ -662,7 +690,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::Cohere2Q6 | Self::Cohere2Q8 | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::WhisperBengali | Self::IndicFlexBengali | Self::WhisperTurkish | Self::ParakeetUltra
+            Self::Cohere2Q6 | Self::Cohere2Q8 | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::WhisperBengali | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperHebrew | Self::ParakeetUltra
             | Self::TinyAsrEnglish | Self::TinyAsrBengali | Self::TinyAsrTurkish => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
@@ -820,6 +848,32 @@ pub struct Dive4ExperimentsConfig {
     pub shadow_routing_mode: bool,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayScale {
+    pub size_percent: u16,
+    pub text_percent: u16,
+}
+
+impl Default for OverlayScale {
+    fn default() -> Self {
+        Self { size_percent: 100, text_percent: 100 }
+    }
+}
+
+impl OverlayScale {
+    pub const MAX_SIZE: u16 = 150;
+    pub const MAX_TEXT: u16 = 125;
+
+    pub fn size(self) -> f32 {
+        self.size_percent.clamp(100, Self::MAX_SIZE) as f32 / 100.
+    }
+
+    pub fn text(self) -> f32 {
+        self.text_percent.clamp(100, Self::MAX_TEXT) as f32 / 100.
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -876,6 +930,8 @@ pub struct AppConfig {
     /// Dynamic Notch presentation style (`compact` animated pill or `detailed` 4-row HUD)
     #[serde(default)]
     pub notch_mode: NotchMode,
+    #[serde(default)]
+    pub overlay_scale: OverlayScale,
     /// Interface display language (`"en"` default, `"zh-CN"` for Simplified Chinese).
     #[serde(default)]
     pub ui_language: UiLanguage,
@@ -885,6 +941,13 @@ pub struct AppConfig {
     /// Keep the rounded panel above the bottom of the usable display.
     #[serde(default)]
     pub bottom_notch: bool,
+    /// Centre of the idle notch after the user dragged it, in physical desktop pixels.
+    /// None keeps the notch on the edge chosen by `bottom_notch` and `floating_notch`.
+    #[serde(default)]
+    pub notch_anchor: Option<(i32, i32)>,
+    /// Stop the notch from being dragged.
+    #[serde(default)]
+    pub notch_locked: bool,
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
@@ -968,9 +1031,12 @@ impl Default for AppConfig {
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
+            overlay_scale: OverlayScale::default(),
             ui_language: UiLanguage::English,
             floating_notch: false,
             bottom_notch: false,
+            notch_anchor: None,
+            notch_locked: false,
             hide_notch: false,
             speech_only_notch: false,
             live_word_steer: false,
@@ -1322,6 +1388,23 @@ mod tests {
     }
 
     #[test]
+    fn speech_output_defaults_to_local_and_persists_elevenlabs_settings() {
+        let mut old = serde_json::to_value(VoiceConfig::default()).unwrap();
+        for field in ["speech_output", "elevenlabs_api_key", "elevenlabs_voice_id"] {
+            old.as_object_mut().unwrap().remove(field);
+        }
+        let mut voice: VoiceConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(voice.speech_output, SpeechOutput::Piper);
+        voice.speech_output = SpeechOutput::ElevenLabs;
+        voice.elevenlabs_api_key = "key".into();
+        voice.elevenlabs_voice_id = "voice123".into();
+        let loaded: VoiceConfig = serde_json::from_str(&serde_json::to_string(&voice).unwrap()).unwrap();
+        assert_eq!(loaded.speech_output, SpeechOutput::ElevenLabs);
+        assert_eq!(loaded.elevenlabs_voice_id, "voice123");
+        assert!(loaded.elevenlabs_api_key.is_empty());
+    }
+
+    #[test]
     fn accounts_keep_separate_models_and_api_settings() {
         let mut c = AppConfig::default();
         c.provider = ProviderKind::Codex;
@@ -1481,8 +1564,11 @@ mod tests {
         // while hide_notch and launch_at_startup default to false.
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("overlay_scale").is_some());
         assert!(fields.remove("bottom_notch").is_some());
         assert!(fields.remove("floating_notch").is_some());
+        assert!(fields.remove("notch_anchor").is_some());
+        assert!(fields.remove("notch_locked").is_some());
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("answers_on_screen").is_some());
         assert!(fields.remove("close_to_tray").is_some());
@@ -1490,19 +1576,32 @@ mod tests {
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.floating_notch);
         assert!(!cfg.bottom_notch);
+        assert_eq!(cfg.notch_anchor, None);
+        assert!(!cfg.notch_locked);
         assert!(!cfg.hide_notch);
         assert!(!cfg.answers_on_screen);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);
 
+        assert_eq!(cfg.overlay_scale, OverlayScale::default());
+        assert_eq!(cfg.overlay_scale.size_percent, 100);
+        assert_eq!(cfg.overlay_scale.text_percent, 100);
+        cfg.overlay_scale.size_percent = 140;
+        cfg.overlay_scale.text_percent = 120;
         cfg.bottom_notch = true;
         cfg.floating_notch = true;
+        cfg.notch_anchor = Some((-1200, 840));
+        cfg.notch_locked = true;
         cfg.hide_notch = true;
         cfg.close_to_tray = false;
         let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg.overlay_scale.size(), 1.4);
+        assert_eq!(cfg.overlay_scale.text(), 1.2);
         assert!(cfg.floating_notch);
         assert!(cfg.bottom_notch);
+        assert_eq!(cfg.notch_anchor, Some((-1200, 840)));
+        assert!(cfg.notch_locked);
         assert!(cfg.hide_notch);
         assert!(!cfg.close_to_tray, "the two settings are independent");
     }

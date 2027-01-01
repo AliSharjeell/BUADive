@@ -479,6 +479,7 @@ fn has_actionable_starter(words: &[String]) -> bool {
         && (buadive_core::russian::is_bare_verb(&meaningful[0])
             || buadive_core::arabic::is_bare_verb(&meaningful[0])
             || buadive_core::bengali::is_bare_verb(&meaningful[0])
+            || buadive_core::hebrew::is_bare_verb(&meaningful[0])
             || buadive_core::romanian::is_bare_verb(&meaningful[0])
             || buadive_core::french::is_bare_verb(&meaningful[0])
             || buadive_core::chinese::is_bare_verb(&meaningful[0]))
@@ -615,6 +616,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         && !buadive_core::russian::may_continue(raw)
         && !buadive_core::arabic::may_continue(raw)
         && !buadive_core::bengali::may_continue(raw)
+        && !buadive_core::hebrew::may_continue(raw)
         && !buadive_core::romanian::may_continue(raw)
         && !buadive_core::french::may_continue(raw)
         && !buadive_core::chinese::may_continue(raw)
@@ -677,6 +679,7 @@ fn is_filler_word(clean: &str) -> bool {
     buadive_core::russian::is_filler(clean)
         || buadive_core::arabic::is_filler(clean)
         || buadive_core::bengali::is_filler(clean)
+        || buadive_core::hebrew::is_filler(clean)
         || buadive_core::romanian::is_filler(clean)
         || buadive_core::french::is_filler(clean)
         || buadive_core::chinese::is_filler(clean)
@@ -1127,6 +1130,9 @@ pub fn classify_dormant_wake(transcript: &str, wake_word: &str) -> DormantWakeDe
 
 /// Standby requires an explicit greeting. Never wake on a bare product name.
 pub(crate) fn hey_dive(transcript: &str) -> Option<String> {
+    if let Some(request) = buadive_core::hebrew::hey_dive(transcript) {
+        return Some(request);
+    }
     match parse_dormant_wake(transcript, "dive", true) {
         DormantWakeDecision::None => None,
         DormantWakeDecision::AmbiguousBare => Some(String::new()),
@@ -1360,6 +1366,32 @@ mod tests {
         }
         let mut s = IncrementalWordSteerer::new(3);
         assert_eq!(s.on_partial("انسى المهمة السابقة، ", false), SteerDecision::None);
+    }
+
+    #[test]
+    fn hebrew_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("עצור.", SteerSignal::Stop),
+            ("רגע, לא זה", SteerSignal::Hold),
+            ("ואז תפתח וואטסאפ", SteerSignal::AppendDependency),
+            ("בינתיים תפתח ספוטיפיי", SteerSignal::ParallelPrep),
+            ("כאילו אתה יכול", SteerSignal::PrepareSession),
+            ("תפתח", SteerSignal::PrepareSession),
+            ("תפתח את", SteerSignal::PrepareSession),
+            ("תפתח את המחשבון.", SteerSignal::DirectLocal),
+            ("תגלול למטה.", SteerSignal::DirectLocal),
+            ("תפתח את ההגדרות.", SteerSignal::Speech),
+            ("תצייר בית", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("תשכח מהמשימה הקודמת, ", false), SteerDecision::None);
+        // "Don't ..." waits for the end of the sentence.
+        assert_eq!(s.on_partial("אל תסגור את החלון ", false), SteerDecision::None);
+        // The model still gets the original words.
+        assert!(matches!(s.on_partial("תצייר בית עם גג ", false),
+            SteerDecision::EmitPartial { full, .. } if full == "תצייר בית עם"));
     }
 
     #[test]

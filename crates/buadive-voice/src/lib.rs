@@ -21,6 +21,8 @@ pub use playback::play_kokoro;
 pub mod steerer;
 mod tiny_asr;
 pub mod vad;
+#[cfg(windows)]
+pub mod windows_voice;
 
 pub use capture::{list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
 pub use corrector::{ContextSpeechCorrector, CorrectionContext, CorrectionOutcome};

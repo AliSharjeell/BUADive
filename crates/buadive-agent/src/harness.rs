@@ -8257,14 +8257,16 @@ fn a_drawing_request_cannot_finish_with_an_empty_canvas() {
 pub(crate) fn drawing_request(goal: &str) -> bool {
     goal.split(|c: char| !c.is_alphanumeric()).any(|word|
         matches!(word.to_ascii_lowercase().as_str(), "draw" | "sketch" | "illustrate" | "drawing")
-            || has_prefix(word, &["deseneaz", "desenez", "desena", "schiteaz", "schitez", "picteaz", "pictez"])
+            || has_prefix(word, &["deseneaz", "desenez", "desena", "schiteaz", "schitez", "picteaz", "pictez",
+                "צייר", "ציירי", "תצייר", "לצייר", "שרטט", "תשרטט", "לשרטט"])
             || has_prefix(word, &["dessin", "esquiss", "peins", "peindr"]))
 }
 
 /// "Mai încearcă" (try again) or "vreau o casă 3D", which mean the picture while Paint is in front.
 fn drawing_follow_up(goal: &str) -> bool {
     goal.split(|c: char| !c.is_alphanumeric()).any(|word|
-        has_prefix(word, &["incearc", "vreau", "adaug", "colore", "refa", "corect"])
+        has_prefix(word, &["incearc", "vreau", "adaug", "colore", "refa", "corect",
+            "נסה", "נסי", "תנסה", "תנסי", "תוסיפ", "תוסיף", "תצבע", "תתקנ", "תתקן"])
             || has_prefix(word, &["reessa", "essaie", "essaye", "veux", "voudr", "ajout", "colorie", "corrig"]))
 }
 

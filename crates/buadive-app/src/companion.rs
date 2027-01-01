@@ -14,7 +14,7 @@ use buadive_agent::{
 };
 use buadive_core::trace::CompletedRun;
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SpeechOutput,
     SteerEvent, SteeringHub, TraceEventKind, UiLanguage, Uuid,
 };
 use buadive_providers::{
@@ -293,6 +293,8 @@ pub struct CompanionState {
     gemini_key_edit: TextEdit,
     gemini_fallback_edits: [TextEdit; GEMINI_FALLBACKS],
     freebuff_key_edit: TextEdit,
+    elevenlabs_key_edit: TextEdit,
+    elevenlabs_voice_edit: TextEdit,
     gemini_url_edit: TextEdit,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
@@ -345,6 +347,9 @@ pub struct CompanionState {
     confirm_delete: Option<crate::install::storage::Downloaded>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     speech_pack: SpeechPack,
+    /// Windows can read Hebrew replies aloud
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    hebrew_voice: bool,
     onejev_installing: Option<u8>,
     onejev_error: Option<String>,
     reflex_installing: Option<u8>,
@@ -391,6 +396,8 @@ impl CompanionState {
             gemini_key_edit: gemini_key_field(cfg.api(), 0),
             gemini_fallback_edits: std::array::from_fn(|i| gemini_key_field(cfg.api(), i + 1)),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
+            elevenlabs_key_edit: TextEdit::new(&cfg.voice.elevenlabs_api_key),
+            elevenlabs_voice_edit: TextEdit::new(&cfg.voice.elevenlabs_voice_id),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -437,6 +444,8 @@ impl CompanionState {
             setup_error: None,
             downloads: crate::install::storage::downloaded(),
             confirm_delete: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            hebrew_voice: settings::voice::has_hebrew_voice(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             speech_pack: if crate::install::piper::directory().is_ok_and(|p| crate::install::piper::ready(&p)) {
                 SpeechPack::Ready
@@ -557,6 +566,8 @@ impl CompanionState {
             gemini_key_edit: TextEdit::new(""),
             gemini_fallback_edits: std::array::from_fn(|_| TextEdit::new("")),
             freebuff_key_edit: TextEdit::new(""),
+            elevenlabs_key_edit: TextEdit::new(""),
+            elevenlabs_voice_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -603,6 +614,8 @@ impl CompanionState {
             setup_error: None,
             downloads: Vec::new(),
             confirm_delete: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            hebrew_voice: false,
             #[cfg(all(windows, target_arch = "x86_64"))]
             speech_pack: SpeechPack::Missing,
             onejev_installing: None,
@@ -1514,7 +1527,7 @@ impl CompanionState {
                 if let Some(ref deps) = self.deps {
                     let result = deps.harness.traces.clear();
                     // The saved session was cleared separately from recent activity.
-                    deps.new_session_signal.store(true, Ordering::SeqCst);
+                    self.reset_session();
                     if let Err(e) = result {
                         self.toast = Some(i18n::could_not_clear_recent_activity(lang, e));
                         return;
@@ -1593,7 +1606,27 @@ impl CompanionState {
         true
     }
 
+    // The notch thread can move or lock the panel between companion updates.
+    // Only explicit placement controls should replace those live preferences.
+    fn change_notch_placement(&mut self, change: impl FnOnce(&mut AppConfig)) {
+        if let Some(deps) = &self.deps {
+            let mut cfg = deps.config.write();
+            change(&mut cfg);
+            self.cfg_snapshot.notch_anchor = cfg.notch_anchor;
+            self.cfg_snapshot.notch_locked = cfg.notch_locked;
+            self.cfg_snapshot.bottom_notch = cfg.bottom_notch;
+            self.cfg_snapshot.floating_notch = cfg.floating_notch;
+            self.toast = cfg.save().err().map(|e| i18n::save_error(self.lang(), e));
+            drop(cfg);
+            crate::notch::wake();
+        } else {
+            change(&mut self.cfg_snapshot);
+        }
+    }
+
     fn commit_config(&mut self, save_to_disk: bool) {
+        self.cfg_snapshot.voice.elevenlabs_api_key = self.elevenlabs_key_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.elevenlabs_voice_id = self.elevenlabs_voice_edit.text.trim().to_string();
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         self.cfg_snapshot.normalize_model_variant();
         self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
@@ -1628,15 +1661,15 @@ impl CompanionState {
                 .providers
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
-            *deps.config.write() = self.cfg_snapshot.clone();
-            crate::notch::wake();
-        }
-        // Headless previews exercise real switches without a live profile.
-        if save_to_disk && self.deps.is_some() {
-            match self.cfg_snapshot.save() {
-                Ok(_) => self.toast = None,
-                Err(e) => self.toast = Some(i18n::save_error(self.lang(), e)),
+            let mut cfg = deps.config.write();
+            self.cfg_snapshot.notch_anchor = cfg.notch_anchor;
+            self.cfg_snapshot.notch_locked = cfg.notch_locked;
+            *cfg = self.cfg_snapshot.clone();
+            if save_to_disk {
+                self.toast = cfg.save().err().map(|e| i18n::save_error(self.lang(), e));
             }
+            drop(cfg);
+            crate::notch::wake();
         }
     }
 
@@ -2334,7 +2367,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut last_meter = (0u8, String::new(), false, false);
                 let notch_visibility = || {
                     let cfg = pulse_deps.config.read();
-                    (cfg.hide_notch, cfg.speech_only_notch)
+                    (cfg.hide_notch, cfg.speech_only_notch, cfg.notch_locked, cfg.notch_anchor)
                 };
                 let mut notch_hidden = notch_visibility();
                 loop {
@@ -2360,12 +2393,15 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     if voice_changed { crate::notch::wake(); }
                     voice_state = Some(next);
-                    // Voice can change this setting. Without this, the next save here would undo it.
+                    // Voice, dragging the notch and its tray menu change these settings.
+                    // Without this, the next save here would undo them.
                     let hidden = notch_visibility();
                     if std::mem::replace(&mut notch_hidden, hidden) != hidden {
                         pulse_handle.update(move |s, _| {
                             s.cfg_snapshot.hide_notch = hidden.0;
                             s.cfg_snapshot.speech_only_notch = hidden.1;
+                            s.cfg_snapshot.notch_locked = hidden.2;
+                            s.cfg_snapshot.notch_anchor = hidden.3;
                         });
                     }
                     #[cfg(target_os = "linux")]
@@ -2556,10 +2592,16 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
                 providers::trace_engine::preview_waiting(&mut state);
             }
         }
-        "voice" | "voice-ready" => {
+        "voice" | "voice-ready" | "voice-elevenlabs" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 1;
             state.live_status.running = false;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if screen == "voice-elevenlabs" {
+                state.cfg_snapshot.voice.speech_output = SpeechOutput::ElevenLabs;
+                state.cfg_snapshot.voice.feedback_mode = buadive_core::VoiceFeedbackMode::Conversational;
+                state.elevenlabs_voice_edit = TextEdit::new("demo123456789");
+            }
             if screen == "voice-ready" {
                 state.cfg_snapshot.voice.wake_on_hey_dive = true;
                 state.voice_ui.monitoring = true;
@@ -3354,6 +3396,58 @@ mod tests {
     }
 
     #[test]
+    fn notch_sliders_adjust_size_and_text_independently() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 2;
+        state.cfg_snapshot.overlay_scale.size_percent = 100;
+        state.cfg_snapshot.overlay_scale.text_percent = 100;
+        let mut rt = preview_runtime(state, (1140., 900.), 1.);
+        rt.frame(0.);
+        rt.click("notch-size");
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.text_percent, 100);
+        rt.frame(0.3);
+        rt.click("notch-text");
+        assert!(rt.state.cfg_snapshot.overlay_scale.text_percent > 100);
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn notch_lock_and_reset_change_only_the_notch_position() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 2;
+        state.cfg_snapshot.notch_locked = false;
+        state.cfg_snapshot.notch_anchor = None;
+        let mut rt = preview_runtime(state, (1140., 1400.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("btn-reset-notch").is_none(), "nothing to reset before a drag");
+        rt.click("sw-lock-notch");
+        assert!(rt.state.cfg_snapshot.notch_locked);
+        rt.frame(0.3);
+        rt.click("sw-lock-notch");
+        assert!(!rt.state.cfg_snapshot.notch_locked);
+
+        rt.state.cfg_snapshot.notch_anchor = Some((400, 700));
+        rt.invalidate();
+        rt.frame(0.6);
+        rt.click("btn-reset-notch");
+        assert_eq!(rt.state.cfg_snapshot.notch_anchor, None);
+        assert!(!rt.state.cfg_snapshot.notch_locked);
+
+        // Choosing an edge also puts a dragged notch back on it.
+        rt.state.cfg_snapshot.notch_anchor = Some((400, 700));
+        let bottom = rt.state.cfg_snapshot.bottom_notch;
+        rt.invalidate();
+        rt.frame(0.9);
+        rt.click("sw-bottom-notch");
+        assert_eq!(rt.state.cfg_snapshot.bottom_notch, !bottom);
+        assert_eq!(rt.state.cfg_snapshot.notch_anchor, None);
+    }
+
+    #[test]
     fn wake_and_pointer_settings_are_independent_of_reading_aloud() {
         let mut state = CompanionState::preview_demo();
         state.tab = ActiveTab::Models;
@@ -3375,6 +3469,14 @@ mod tests {
         {
             use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
             assert!(rt.find("install-piper").is_some());
+            assert!(rt.find("sw-read-hebrew").is_none());
+            rt.update(|s, _| s.hebrew_voice = true);
+            rt.frame(0.3);
+            rt.click("sw-read-hebrew");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+            rt.frame(0.3);
+            rt.click("sw-read-hebrew");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
             rt.update(|s, _| s.speech_pack = SpeechPack::Ready);
             rt.frame(0.3);
             rt.click("sw-read-replies");
@@ -3437,7 +3539,17 @@ mod tests {
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
         // Clicking Cohere switches right back to main.
-        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
+        let cohere_key = format!("speech-{}", SpeechModel::Cohere2Nano.file_name());
+        let mut clicked = false;
+        for _ in 0..12 {
+            if rt.try_click(&cohere_key).is_ok() {
+                clicked = true;
+                break;
+            }
+            rt.wheel(800., 550., -180.);
+            rt.frame(0.016);
+        }
+        assert!(clicked, "Cohere chip must be reachable by scrolling the Voice settings");
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
@@ -3468,7 +3580,16 @@ mod tests {
                 "Qwen3-ASR chip overflows window {size:?}: {:?}",
                 chip.rect
             );
-            rt.click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)");
+            let mut clicked = false;
+            for _ in 0..16 {
+                if rt.try_click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)").is_ok() {
+                    clicked = true;
+                    break;
+                }
+                rt.wheel(size.0 * 0.7, size.1 * 0.6, -180.);
+                rt.frame(0.016);
+            }
+            assert!(clicked, "Qwen3-ASR chip must be reachable by scrolling at {size:?}");
             assert_eq!(rt.state.speech_model, SpeechModel::Qwen3Asr);
         }
     }

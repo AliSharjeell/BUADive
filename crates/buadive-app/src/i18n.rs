@@ -84,6 +84,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         }
         SpeechModel::WhisperTurkish => "Turkish (Türkçe), runs locally",
         SpeechModel::WhisperBengali => "Bengali (Bangladesh), runs locally",
+        SpeechModel::WhisperHebrew => "Hebrew, runs locally (845 MB download)",
         SpeechModel::ParakeetUltra => "Romanian + 24 European languages, runs locally",
         SpeechModel::Moonshine => "Legacy English model (retired — Cohere 2 Nano recommended)",
         SpeechModel::TinyAsrEnglish => "English with Telegram's TinyASR, small and fast on any CPU",
@@ -845,6 +846,27 @@ mod tests {
                 has_bengali(translated),
                 "expected Bengali script in translation for {key:?}: {translated:?}"
             );
+        }
+    }
+
+    #[test]
+    fn elevenlabs_settings_are_localized() {
+        let keys = [
+            "API key",
+            "Add an ElevenLabs API key and voice ID first",
+            "ElevenLabs",
+            "ElevenLabs API key",
+            "On-device Piper",
+            "On the free plan, create a voice with ElevenLabs Voice Design and copy its ID from My Voices. Saved Voice Library voices require a paid plan for API use. Reply text is sent to ElevenLabs.",
+            "Speak each completed reply.",
+            "Spoken replies · ElevenLabs Flash v2.5 (0.5 credit per character). Requires internet.",
+            "Voice Design voice ID",
+            "Voice ID",
+        ];
+        for key in keys {
+            assert!(has_han(tr(UiLanguage::ChineseSimplified, key)), "missing Chinese translation for {key:?}");
+            assert!(has_bengali(tr(UiLanguage::Bengali, key)), "missing Bengali translation for {key:?}");
+            assert_ne!(tr(UiLanguage::Turkish, key), key, "missing Turkish translation for {key:?}");
         }
     }
 

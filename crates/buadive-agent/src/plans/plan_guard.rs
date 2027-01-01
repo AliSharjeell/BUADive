@@ -342,7 +342,7 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
         if !matches!(node.role.as_str(), "tab" | "link" | "menu") {
             return false;
         }
-        let low = buadive_core::romanian::fold(node.name.trim());
+        let low = buadive_core::hebrew::plain(&buadive_core::romanian::fold(node.name.trim()));
         const HELD_ACCOUNT_OR_COMMIT: &[&str] = &[
             "sign out",
             "log out",
@@ -380,6 +380,25 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
             "konto wechseln",
             "entfernen",
             "bestätigen",
+            // Hebrew
+            "התנתק",
+            "יציאה מהחשבון",
+            "התחבר",
+            "החלפת חשבון",
+            "החלף חשבון",
+            "שלח",
+            "שליח",
+            "מחק",
+            "מחיק",
+            "הסר",
+            "פרסם",
+            "פרסום",
+            "אישור",
+            "קנה",
+            "רכיש",
+            "שלם",
+            "תשלום",
+            "הזמנה",
         ];
         // French, without accents
         const HELD_FRENCH: &[&str] = &[
