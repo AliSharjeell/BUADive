@@ -167,7 +167,7 @@ The provider always receives your original words. The app itself is available in
 ## Memory
 
 - Your session continues after a restart. **New session** starts fresh, and **Clear memory** deletes it.
-- Notes are plain Markdown in `%APPDATA%\BUADive-Computer\memory` (on a Mac, `~/Library/Application Support/BUADive-Computer/memory`). BUA Dive searches them when a new request relates to an old one.
+- Notes are plain Markdown in `%APPDATA%\BUADive-Computer\memory` (on a Mac, `~/Library/Application Support/BUADive-Computer/memory`). BUA Dive searches them when a new request relates to an old one. Topic filenames keep Unicode letters and accents. Older notes are not renamed; if several titles were saved together in `notes/note.md`, that file is still available through the memory index.
 - Switch provider or model mid-task and the new one gets handoff notes plus the log.
 - On long tasks, Codex and Claude write notes before their context fills up and carry on in a fresh conversation.
 
