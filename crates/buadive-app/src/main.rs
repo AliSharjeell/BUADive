@@ -6,6 +6,7 @@ mod updates;
 mod package;
 mod art;
 mod confirm;
+mod clarify;
 mod connect;
 mod install;
 #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
@@ -520,6 +521,14 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 confirm::ConfirmOutcome::Denied => false,
             }
         });
+    #[cfg(windows)]
+    {
+        let question_voice = voice.clone();
+        let question_hub = hub.clone();
+        harness = harness.with_clarification_handler(move |request| {
+            clarify::ask(request, question_voice.clone(), question_hub.clone())
+        });
+    }
     if let Some(ref w) = watcher {
         harness = harness.with_dom_watch_flag(w.active_flag());
         let _guard = rt.enter();
