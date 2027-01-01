@@ -28,7 +28,7 @@ struct Ducking {
 }
 
 /// A microphone that is set up but off until `listen`. Setting it up takes about 0.6 s and starting
-/// it 0.1 s, so it is kept between sessions to catch the first word.
+/// it 0.1 s, so it is kept between sessions to catch the first word, except with Bluetooth.
 pub(crate) struct QuietMic {
     unit: AudioUnit,
     audio: mpsc::Receiver<Vec<f32>>,
@@ -63,6 +63,10 @@ impl QuietMic {
     fn output_unchanged(&self) -> bool {
         self.devices.1 == get_default_device_id(false)
     }
+
+    pub(crate) fn holds_bluetooth(&self) -> bool {
+        uses_bluetooth(&self.devices.0)
+    }
 }
 
 pub(crate) struct Listening<'a>(&'a mut QuietMic);
@@ -90,6 +94,27 @@ fn input_device_id(name: &str) -> Option<u32> {
     get_audio_device_ids().ok()?.into_iter()
         .filter(|&id| get_device_name(id).is_ok_and(|n| n == name) && supports(id, Scope::Input))
         .min_by_key(|&id| supports(id, Scope::Output))
+}
+
+/// Whether the microphone or the speakers are Bluetooth. A Bluetooth device whose microphone is set
+/// up can drop to call quality, so it is then set up only while listening.
+pub(crate) fn uses_bluetooth(microphone: &str) -> bool {
+    input_device_id(microphone).into_iter().chain(get_default_device_id(false)).any(|device| {
+        let address = sys::AudioObjectPropertyAddress {
+            mSelector: sys::kAudioDevicePropertyTransportType,
+            mScope: sys::kAudioObjectPropertyScopeGlobal,
+            mElement: sys::kAudioObjectPropertyElementMaster,
+        };
+        let mut transport = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            sys::AudioObjectGetPropertyData(device, &address, 0, std::ptr::null(), &mut size,
+                (&mut transport as *mut u32).cast())
+        };
+        status == 0
+            && (transport == sys::kAudioDeviceTransportTypeBluetooth as u32
+                || transport == sys::kAudioDeviceTransportTypeBluetoothLE as u32)
+    })
 }
 
 fn open(microphone: &str, mut on_audio: impl FnMut(&[f32]) + Send + 'static) -> Result<AudioUnit> {

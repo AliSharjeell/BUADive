@@ -375,7 +375,9 @@ fn run_with_config(
     #[cfg(target_os = "macos")]
     if engine.is_some() && crate::echo::microphone_allowed() {
         if let Ok(name) = select_input_device(selected_device.as_deref()).and_then(|d| Ok(d.name()?)) {
-            prepare_quiet_mic(&mut quiet_mic, &name);
+            if !crate::echo::uses_bluetooth(&name) {
+                prepare_quiet_mic(&mut quiet_mic, &name);
+            }
         }
     }
 
@@ -548,6 +550,12 @@ fn run_with_config(
                 }
             }
             continue;
+        }
+
+        // Let a Bluetooth headset or speaker leave call mode while nothing is listening.
+        #[cfg(target_os = "macos")]
+        if quiet_mic.as_ref().is_some_and(crate::echo::QuietMic::holds_bluetooth) {
+            quiet_mic = None;
         }
 
         // Idle / muted: block on commands with 0% CPU usage; if `idle_unload_secs > 0` and
