@@ -38,6 +38,7 @@ fn guide(kind: &ProviderKind) -> Option<&'static str> {
         Antigravity => "https://antigravity.google/download",
         Cursor => "https://cursor.com/docs/cli/installation",
         Kiro => "https://kiro.dev/docs/cli/",
+        Qoder => "https://docs.qoder.com/cli/installation",
         Grok => "https://docs.x.ai/",
         Pi => "https://pi.dev/",
         _ => return None,
@@ -470,6 +471,8 @@ fn auth_args(kind: &ProviderKind, logout: bool) -> Result<Vec<&'static str>> {
     ensure!(!kind.is_byok(), "Use API settings for this provider.");
     // Pi uses interactive /login and /logout commands inside its terminal.
     if *kind == ProviderKind::Pi { return Ok(vec![]); }
+    // Qoder signs out with `/logout` inside it; `qodercli logout` would be read as a prompt.
+    if *kind == ProviderKind::Qoder && logout { return Ok(vec![]); }
     let mut args: Vec<_> = login_command_for_provider(kind).split_whitespace().skip(1).collect();
     ensure!(args.last() == Some(&"login"), "Unsupported authentication command.");
     if logout { *args.last_mut().unwrap() = "logout"; }
@@ -487,6 +490,8 @@ fn auth_commands_use_the_vendor_entrypoint() {
         assert_eq!(auth_args(&kind, true).unwrap(), ["auth", "logout"]);
         assert_eq!(auth_args(&kind, false).unwrap(), ["auth", "login"]);
     }
+    assert_eq!(auth_args(&Qoder, false).unwrap(), ["login"]);
+    assert!(auth_args(&Qoder, true).unwrap().is_empty());
     assert!(auth_args(&OpenAiByok, true).is_err());
 }
 
