@@ -30,6 +30,8 @@ const CLICK_UNKNOWN: Duration = Duration::from_millis(450);
 const CLICK_LONGEST: Duration = Duration::from_millis(700);
 const MAX_INPUTS: u64 = 5_000;
 const LOG_LINES: usize = 30;
+/// A drag no longer than this hits something, as a slicing swipe does.
+const SWIPE_PIXELS: i32 = 48;
 
 /// What the script can touch. Points are pixels of the play area's frame.
 pub trait PlayIo {
@@ -556,6 +558,10 @@ fn register(engine: &mut Engine, session: &Rc<RefCell<Session>>) {
         }
         s.io.drag(from, to, ms).map_err(|e| fail(e.to_string()))?;
         s.report.drags += 1;
+        if (to.0 - from.0).abs().max((to.1 - from.1).abs()) <= SWIPE_PIXELS {
+            s.clicked.push((((from.0 + to.0) / 2) as i64, ((from.1 + to.1) / 2) as i64));
+            s.clicked_at = Instant::now();
+        }
         s.paused = Instant::now();
         Ok(())
     });
@@ -898,6 +904,16 @@ mod tests {
         );
         assert_eq!(report.log, [BACK.to_string(), "true".to_string()], "{report}");
         assert!(report.to_string().contains("ms to show here"), "{report}");
+    }
+
+    #[test]
+    fn a_short_swipe_is_waited_for_like_a_click() {
+        let (report, _) = play(
+            r#"drag(60, 25, 70, 25, 20); look(); print(color(65, 25)); let t = now(); drag(0, 0, 100, 0, 20); look(); print(now() - t < 100);"#,
+            |tick| if tick < 5 { vec![(60, 20, 11, 11, 0x00ff00)] } else { vec![] },
+            Limits { still: Duration::from_secs(2), ..short() },
+        );
+        assert_eq!(report.log, [BACK.to_string(), "true".to_string()], "{report}");
     }
 
     #[test]

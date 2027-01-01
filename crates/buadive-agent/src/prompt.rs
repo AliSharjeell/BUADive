@@ -79,7 +79,7 @@ The script is Rhai (Rust-like: let, if, while, loop, for i in 0..n, arrays, #{ma
 - changed(x,y,w,h): how many pixels changed since the last look(); moved(x,y,w,h): the changed patches, as find() gives them
 - grid(x,y,w,h,cols,rows): rows of cell colours, for boards
 - tap(key[,ms]) press(key) release(key) click(x,y) hover(x,y) drag(x1,y1,x2,y2,ms); keys left right up down space enter shift a-z 0-9. The script waits while it drags: a swipe or slice needs only ms=20. Keep away from hazards: check for them first
-- what you see is about 0.1 s old: aim ahead of what moves and keep that margin from hazards. After a click the next look() waits until the screen shows it (0.1 s, longer on an emulator or stream), so you do not hit the same thing twice; before it, click every target you can see, and click several times what needs several clicks
+- what you see is about 0.1 s old: aim ahead of what moves and keep that margin from hazards. After a click or a short swipe the next look() waits until the screen shows it (0.1 s, longer on an emulator or stream), so you do not hit the same thing twice; before it, click every target you can see, and click several times what needs several clicks
 - sleep(ms) now() print(x) done(why)
 Loop on look(). Keep state (positions, speed) and act ahead of time rather than late; for board games search for the best move each turn. Check on the next frame that your own move took, call done() when the game ends, and print what you need to know. You get that back with a picture of the game as play left it: judge from it, do not wait on a finished game, and if it lost, fix the script and play again."#;
 

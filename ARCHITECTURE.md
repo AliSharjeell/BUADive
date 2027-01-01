@@ -62,8 +62,8 @@ and presses game keys or the mouse, in the coordinates of the newest screenshot.
 press Ctrl, Alt, Windows or Escape, or click a send, buy or delete button. It ends on Stop,
 when the window loses focus, when the picture stops changing or at its time limit, and
 returns its report with the final picture. A click takes about 115 ms to show (350 ms on an Android
-emulator), so the look after one waits for the clicked spot to change and learns the delay
-as it goes; otherwise a script hits the same target again. Clicks and drags on points that
+emulator), so the look after a click or a short swipe waits for that spot to
+change and learns the delay as it goes; otherwise a script hits the same target again. Clicks and drags on points that
 another window or the taskbar covers are not sent. There are no per-game solvers: the
 script is the model's.
 
