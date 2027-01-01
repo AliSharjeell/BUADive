@@ -452,9 +452,11 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     let have_saved = !in_batch && unsafe { GetCursorPos(&mut saved).is_ok() };
 
     let is_3d_or_mod = use_relative || button != MouseButton::Left || !mod_vks.is_empty();
+    // A quick swipe still spans two screen frames, so a game that samples the mouse sees it.
+    let quick = opts.quick && !is_3d_or_mod;
     let hold_ms = opts
         .hold_ms
-        .unwrap_or(if is_3d_or_mod { 36 } else { 14 })
+        .unwrap_or(if is_3d_or_mod { 36 } else if quick { 6 } else { 14 })
         .clamp(6, 500);
     let dist = (((tx - fx) as f64).hypot((ty - fy) as f64)).max(1.0);
     let default_steps = if is_3d_or_mod {
@@ -462,7 +464,11 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     } else {
         ((dist / 14.0).ceil() as i32).clamp(12, 36)
     };
-    let steps = opts.steps.unwrap_or(default_steps).clamp(4, 120);
+    let default_steps = match opts.duration_ms {
+        Some(dur) if quick => (dur / 8).clamp(3, 48) as i32,
+        _ => default_steps,
+    };
+    let steps = opts.steps.unwrap_or(default_steps).clamp(3, 120);
     let step_ms = if let Some(dur) = opts.duration_ms {
         (dur.clamp(20, 4000) / steps.max(1) as u64).clamp(2, 60)
     } else {
@@ -477,7 +483,7 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     unsafe {
         let _ = SetCursorPos(fx, fy);
     }
-    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 18 } else { 8 }));
+    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 18 } else if quick { 2 } else { 8 }));
 
     // 2. Press optional modifiers (tracked + RAII guard guarantees release on error/cancel/focus-loss)
     let _mod_guard = if !mod_vks.is_empty() {
@@ -543,9 +549,9 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     }
 
     // 5. Dwell briefly so final frame processes, then send PURE button-up event
-    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 24 } else { 10 }));
+    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 24 } else if quick { 2 } else { 10 }));
     btn_guard.release_now()?;
-    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 16 } else { 10 }));
+    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 16 } else if quick { 5 } else { 10 }));
     drop(_mod_guard);
 
     if have_saved {

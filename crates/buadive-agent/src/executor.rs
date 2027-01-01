@@ -1772,6 +1772,7 @@ impl ToolExecutor {
                         .map(EaseCurve::from_str_loose)
                         .unwrap_or_default(),
                     relative: req.relative,
+                    quick: false,
                 };
                 cue(Some((req.fx, req.fy)), &format!("{} drag", req.button.label()), false)?;
                 let res = mouse_drag_cancellable(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor, || {

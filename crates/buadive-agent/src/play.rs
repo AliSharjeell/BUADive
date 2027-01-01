@@ -72,6 +72,7 @@ pub struct PlayReport {
     pub frames: u64,
     pub taps: u64,
     pub clicks: u64,
+    pub drags: u64,
     /// Clicks and drags not sent because something else covers the game there.
     pub covered: u64,
     /// How long a click took to show, if it was seen.
@@ -85,11 +86,12 @@ impl std::fmt::Display for PlayReport {
         let secs = self.elapsed.as_secs_f64();
         write!(
             f,
-            "Played {secs:.1} s: {} frames ({:.0}/s), {} key taps, {} clicks. Ended: {}.",
+            "Played {secs:.1} s: {} frames ({:.0}/s), {} key taps, {} clicks, {} drags. Ended: {}.",
             self.frames,
             self.frames as f64 / secs.max(0.001),
             self.taps,
             self.clicks,
+            self.drags,
             self.ended
         )?;
         // A slow script reacts late, and the model cannot see that from the score alone.
@@ -553,6 +555,7 @@ fn register(engine: &mut Engine, session: &Rc<RefCell<Session>>) {
             return Ok(());
         }
         s.io.drag(from, to, ms).map_err(|e| fail(e.to_string()))?;
+        s.report.drags += 1;
         s.paused = Instant::now();
         Ok(())
     });
@@ -688,7 +691,7 @@ impl PlayIo for Desktop {
     fn drag(&mut self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<()> {
         let (fx, fy) = self.point(from.0, from.1)?;
         let (tx, ty) = self.point(to.0, to.1)?;
-        let options = DragOptions { duration_ms: Some(ms), ..Default::default() };
+        let options = DragOptions { duration_ms: Some(ms), quick: true, ..Default::default() };
         mouse_drag_cancellable(self.window, fx, fy, tx, ty, &options, None, || self.cancelled())
     }
 

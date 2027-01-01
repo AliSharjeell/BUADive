@@ -298,6 +298,8 @@ pub struct DragOptions<'a> {
     /// Use pure relative `MOUSEEVENTF_MOVE` deltas while button is held (essential for
     /// Blender/3D viewport Continuous Grab orbit, pan, zoom, and camera rotation).
     pub relative: bool,
+    /// A game swipe: no pauses for a slow target to settle (Windows).
+    pub quick: bool,
 }
 
 /// Splits a total `(dx, dy)` drag into `steps` integer relative deltas whose exact sum equals `(dx, dy)`.
