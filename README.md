@@ -82,6 +82,8 @@ Download `BUA-Dive-Linux-x86_64` or `BUA-Dive-Linux-aarch64` from [Releases](htt
 
 The [Linux guide](docs/linux.md) lists the GTK and AT-SPI packages you need and covers X11, Wayland and compositor shortcuts. To build from source instead, run `cargo build --release --locked -p buadive-app` and then the install script without a path.
 
+For spoken replies, install eSpeak NG with English data and add the [Kokoro voice files](docs/linux.md#read-replies-aloud) separately. The Linux installer does not include them.
+
 ## Connect a model
 
 Everything is under **Settings → Providers**.
@@ -131,7 +133,7 @@ Keys are stored in Windows Credential Manager, macOS Keychain or a Linux Secret 
 - **Interrupt and come back:** say “Open Calculator” while it is drawing. It does that, checks the screen, then finishes the drawing.
 - **Control the app:** “stop listening”, “hide the notch”, “show the notch”, “open BUA Dive”.
 - **Dive Lens:** **Alt+Shift+L** pins the spot under your pointer, so you can ask about it or act on it.
-- **Read replies aloud** (off by default): a local Piper voice on Windows x64, built-in voices on macOS. Say “quiet” to stop it.
+- **Read replies aloud** is off by default. It uses Piper on Windows x64, built-in voices on macOS, and Kokoro on Linux. Say “quiet” to stop it.
 - **Filter other voices** (experimental): record your voice and it tries to ignore everyone else. It is not a security check.
 
 ## Languages
