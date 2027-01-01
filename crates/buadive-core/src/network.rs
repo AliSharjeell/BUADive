@@ -331,6 +331,16 @@ pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
     } else {
         return None;
     };
+    // Say which limit was hit when the provider does: waiting helps a per-minute one sooner.
+    let which = [
+        ("tokens per min", " (tokens per minute)"),
+        ("tokens per day", " (tokens per day)"),
+        ("requests per min", " (requests per minute)"),
+        ("requests per day", " (requests per day)"),
+    ]
+    .into_iter()
+    .find_map(|(said, shown)| (label == "rate limited" && lower.contains(said)).then_some(shown))
+    .unwrap_or("");
     let reset = lower
         .split_once("resets in ")
         .and_then(|(_, s)| s.split_whitespace().next())
@@ -343,9 +353,9 @@ pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
         });
     Some(match reset {
         Some(delay) => {
-            format!("{provider} {label}. Resets in {delay}. Switch providers or retry later.")
+            format!("{provider} {label}{which}. Resets in {delay}. Switch providers or retry later.")
         }
-        None => format!("{provider} {label}. Switch providers or retry later."),
+        None => format!("{provider} {label}{which}. Switch providers or retry later."),
     })
 }
 
@@ -632,6 +642,15 @@ mod tests {
         );
         assert_eq!(kind, FailureDiagnosis::QuotaExceeded);
         assert!(msg.contains("Resets in 20m"));
+
+        // A rate limit says which limit it was
+        let (_, msg) = diagnose_provider_error(
+            "HTTP 429 Too Many Requests: Tokens per minute limit exceeded - too many tokens processed.",
+            "inkling-2-small",
+            "OpenAI (BYOK)",
+            &healthy,
+        );
+        assert_eq!(msg, "OpenAI (BYOK) rate limited (tokens per minute). Switch providers or retry later.");
 
         for reason in [
             "Codex turn stream closed unexpectedly",

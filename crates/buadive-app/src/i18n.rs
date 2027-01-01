@@ -84,6 +84,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         }
         SpeechModel::WhisperTurkish => "Turkish (Türkçe), runs locally",
         SpeechModel::WhisperBengali => "Bengali (Bangladesh), runs locally",
+        SpeechModel::WhisperHebrew => "Hebrew, runs locally (845 MB download)",
         SpeechModel::ParakeetUltra => "Romanian + 24 European languages, runs locally",
         SpeechModel::Moonshine => "Legacy English model (retired — Cohere 2 Nano recommended)",
         SpeechModel::TinyAsrEnglish => "English with Telegram's TinyASR, small and fast on any CPU",
@@ -275,6 +276,11 @@ pub fn found_microphones(lang: UiLanguage, count: usize) -> String {
 pub fn could_not_clear_memory(lang: UiLanguage, err: impl std::fmt::Display) -> String {
     let err = err.to_string();
     t(lang, "Could not clear memory: {err}", &[("err", err.as_str())])
+}
+
+pub fn could_not_clear_recent_activity(lang: UiLanguage, err: impl std::fmt::Display) -> String {
+    let err = err.to_string();
+    t(lang, "Could not clear recent activity: {err}", &[("err", err.as_str())])
 }
 
 pub fn save_error(lang: UiLanguage, err: impl std::fmt::Display) -> String {

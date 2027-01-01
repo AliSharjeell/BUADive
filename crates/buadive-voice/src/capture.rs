@@ -983,7 +983,9 @@ fn run_continuous_listening(
                     // No partial transcript, steering, confirmations or cancel in standby.
                     if !trimmed.is_empty() && trimmed != last_partial {
                         last_partial = trimmed.to_owned();
-                        if playback && matches!(local_control(trimmed), Some(MonitorAction::Silence)) {
+                        if playback && (matches!(local_control(trimmed), Some(MonitorAction::Silence))
+                            || is_reply_stop(trimmed, speech_guard))
+                        {
                             speech_guard.cancel_on_barge_in();
                         }
                     }
@@ -1195,7 +1197,9 @@ fn run_continuous_listening(
                         && !confirm_intercept.load(Ordering::SeqCst)
                         && !listening_flag.load(Ordering::SeqCst)
                         && speech_epoch == hub.cancel_epoch();
-                    let action = if monitored && crate::speech_out::sounds_like_shush(&chosen_raw, &utterance_pcm) {
+                    let action = if monitored && (crate::speech_out::sounds_like_shush(&chosen_raw, &utterance_pcm)
+                        || is_reply_stop(&chosen_raw, speech_guard))
+                    {
                         MonitorAction::Silence
                     } else {
                         monitor_action(&chosen_raw, may_wake, || {
@@ -1675,6 +1679,23 @@ fn local_control(text: &str) -> Option<MonitorAction> {
     }
 }
 
+/// "Stop" silences the reply being read, and nothing else. The reply may contain the word too.
+fn is_reply_stop(heard: &str, reply: &SpeechFeedbackGuard) -> bool {
+    is_cancel_command(heard) && !reply.is_likely_self_echo(heard, false)
+}
+
+#[test]
+fn stop_words_silence_a_reply_unless_the_reply_says_them() {
+    let reply = SpeechFeedbackGuard::new(buadive_core::VoiceFeedbackMode::Conversational);
+    reply.begin_utterance("פתחתי את המחשבון.", 2_000).unwrap();
+    for text in ["עצור!", "די", "Stop."] {
+        assert!(is_reply_stop(text, &reply), "{text}");
+    }
+    assert!(!is_reply_stop("תסגור את החלון", &reply));
+    reply.begin_utterance("כדי לסיים לחצו על עצור.", 2_000).unwrap();
+    assert!(!is_reply_stop("עצור", &reply));
+}
+
 fn monitor_action(text: &str, may_wake: bool, verified: impl FnOnce() -> bool) -> MonitorAction {
     match local_control(text) {
         Some(MonitorAction::Silence) => MonitorAction::Silence,
@@ -1688,10 +1709,12 @@ fn monitor_action(text: &str, may_wake: bool, verified: impl FnOnce() -> bool) -
 #[test]
 fn standby_allows_only_scoped_controls() {
     use MonitorAction::*;
-    for text in ["Shush!", "Quiet.", "Please be quiet", "Shush, please."] {
+    for text in ["Shush!", "Quiet.", "Please be quiet", "Shush, please.", "שקט!", "ששש", "תהיה בשקט בבקשה", "תפסיקי לדבר"] {
         assert_eq!(monitor_action(text, false, || true), Silence);
     }
     assert_eq!(monitor_action("Hide the output", false, || true), Hide);
+    assert_eq!(monitor_action("תסתיר את התשובה", false, || true), Hide);
+    assert_eq!(monitor_action("היי דייב, מה זה אומר?", true, || true), Wake("מה זה אומר?".into()));
     assert_eq!(monitor_action("Hide the output", true, || false), Ignore);
     for text in ["stop", "stop listening", "open the app", "quiet mode", "hide output and stop listening"] {
         assert_eq!(monitor_action(text, true, || true), Ignore, "{text}");
@@ -1758,6 +1781,7 @@ fn is_cancel_command(text: &str) -> bool {
     let clean = buadive_core::russian::command(&clean)
         .or_else(|| buadive_core::arabic::command(&clean))
         .or_else(|| buadive_core::bengali::command(text))
+        .or_else(|| buadive_core::hebrew::command(text))
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
         .or_else(|| buadive_core::romanian::command(text))
         .or_else(|| buadive_core::french::command(text))
@@ -1803,6 +1827,17 @@ fn indonesian_stop_words_cancel_but_requests_that_contain_them_do_not() {
         assert!(is_cancel_command(text), "{text}");
     }
     for text in ["Jangan berhenti", "Jangan tutup jendela", "Batalkan", "Batalkan pesanan ini", "Berhenti berlangganan", "Tunggu"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+}
+
+#[test]
+fn hebrew_stop_words_cancel_but_requests_that_contain_them_do_not() {
+    for text in ["עצור.", "עצור, עצור!", "תעצרי בבקשה", "די!", "מספיק", "ביטול", "סטופ"] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    // "תבטל" is how "תבטל את ההזמנה" starts.
+    for text in ["אל תעצור", "תפסיק את המוזיקה", "תבטל", "תבטל את ההזמנה", "חכה", "לא לסגור את החלון", "די יפה"] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }

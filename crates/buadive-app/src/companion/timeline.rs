@@ -169,6 +169,23 @@ pub(super) fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     if let Some(msg) = message {
         panel = panel.child(text(msg.clone()).font(ui_style(lang, 13., 440.).lh(18.)).color(text_muted()).truncate().help(msg.clone()));
     }
+    if s.live_status.running
+        && let (Some(selected), Some(latest)) = (&s.selected_run_id, s.runs.last())
+        && selected != &latest.run_id
+        && s.live_status.last_run_id.as_ref() == Some(&latest.run_id)
+    {
+        panel = panel.child(row().w_full().gap(8.).items_center()
+            .child(text(s.live_status.goal.clone()).grow(1.).shrink().min_w(0.).truncate()
+                .font(ui_style(lang, 13., 500.)).color(text_primary()).help(s.live_status.goal.clone()))
+            .child(Button::new(tr(lang, "Back to running task"))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut CompanionState| {
+                    s.fresh_session = false;
+                    s.selected_run_id = s.live_status.last_run_id.clone();
+                })
+                .build(k).key("back-to-running-task")));
+    }
     if stack {
         panel = panel.px(12.).pb(12.);
     }
@@ -178,6 +195,22 @@ pub(super) fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let frame = top_row.key("composer-frame").pl(16.).pr(9.).py(9.)
         .fill(bg_elevated()).radius(20.);
     panel.child(frame)
+}
+
+fn copyable_message(k: &Kit, lang: UiLanguage, meta: El, body: &str) -> (El, El) {
+    // Share the displayed text so the copy action doesn't need to parse the trace again.
+    let body = std::rc::Rc::<str>::from(body);
+    let content = text(&body).w_full().wrap().selectable(true);
+    let label = tr(lang, "Copy message");
+    let copy = IconButton::new(&ICON_COPY)
+        .control_size(ControlSize::Small)
+        .side(24.)
+        .skin(ButtonSkin::for_variant(k, ButtonVariant::GhostMuted))
+        .label(label)
+        .help(label)
+        .on_press(move |s: &mut CompanionState| s.copy_text(&body, tr(lang, "message")))
+        .build(k);
+    (meta.child(copy), content)
 }
 
 pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
@@ -280,13 +313,14 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
                 row().gap(7.).items_center()
                     .child(text(state).font(ui_style(lang, 12., 500.)).color(run_color(run.success)))
             };
+            let (meta, body) = copyable_message(k, lang, meta, summary);
             feed = feed.child(
                 row().key("restored-run-summary").w_full().justify_start()
                     .child(col().max_w(640.).shrink().gap(5.).items_start()
                         .child(meta)
                         .child(col().w_full().max_w(640.).px(15.).py(10.).radius(18.)
                             .fill(fill).border(1., border_subtle())
-                            .child(text(summary.to_string()).w_full().wrap()
+                            .child(body
                                 .font(ui_style(lang, 14.5, 430.).lh(21.)).color(text_primary())))),
             );
         }
@@ -352,14 +386,14 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
                 continue;
             }
             let (label, body, mine) = match ev.kind {
-                TraceEventKind::RunStarted => (tr(lang, "You"), ev.content.trim_start_matches("Goal: ").to_string(), true),
+                TraceEventKind::RunStarted => (tr(lang, "You"), ev.content.trim_start_matches("Goal: "), true),
                 TraceEventKind::WordSteer => (tr(lang, "You"), ev.content.split(" | New:").next()
-                    .unwrap_or_default().trim_start_matches("Full: ").trim_matches('"').to_string(), true),
-                TraceEventKind::ContextHandoff => (tr(lang, "Handoff"), ev.content.clone(), false),
-                TraceEventKind::ToolResult => (tr(lang, "Action"), ev.content.clone(), false),
-                TraceEventKind::Error => (tr(lang, "Error"), ev.content.clone(), false),
-                TraceEventKind::RunCompleted => (tr(lang, "Done"), ev.content.clone(), false),
-                TraceEventKind::RunCancelled => (tr(lang, "Stopped"), ev.content.clone(), false),
+                    .unwrap_or_default().trim_start_matches("Full: ").trim_matches('"'), true),
+                TraceEventKind::ContextHandoff => (tr(lang, "Handoff"), ev.content.as_str(), false),
+                TraceEventKind::ToolResult => (tr(lang, "Action"), ev.content.as_str(), false),
+                TraceEventKind::Error => (tr(lang, "Error"), ev.content.as_str(), false),
+                TraceEventKind::RunCompleted => (tr(lang, "Done"), ev.content.as_str(), false),
+                TraceEventKind::RunCancelled => (tr(lang, "Stopped"), ev.content.as_str(), false),
                 _ => continue,
             };
             if body.trim().is_empty() { continue; }
@@ -379,6 +413,7 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
             if let Some(ms) = ev.duration_ms {
                 meta = meta.child(text(format!("{ms}ms")).font(inter_style(10.5, 400.)).color(timing_color()));
             }
+            let (meta, body) = copyable_message(k, lang, meta, body);
             if mine {
                 let fill = Color::srgb(0x0A84FF);
                 feed = feed.child(
@@ -386,7 +421,7 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
                         .child(col().max_w(520.).shrink().gap(5.).items_end()
                             .child(meta)
                             .child(col().w_full().max_w(520.).px(15.).py(10.).radius(18.).fill(fill)
-                                .child(text(body).w_full().wrap()
+                                .child(body.selection_color(Color::srgb(0x000000).alpha(0.32))
                                     .font(ui_style(lang, 14.5, 420.).lh(21.)).color(Color::srgb(0xFFFFFF))))),
                 );
             } else {
@@ -401,7 +436,7 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
                             .child(meta)
                             .child(col().w_full().max_w(640.).px(15.).py(10.).radius(18.)
                                 .fill(fill).border(1., border_subtle())
-                                .child(text(body).w_full().wrap()
+                                .child(body
                                     .font(ui_style(lang, 14.5, 430.).lh(21.)).color(text_primary())))),
                 );
             }

@@ -10,11 +10,21 @@ fn supports_accounts(kind: &ProviderKind) -> bool {
 }
 
 impl CompanionState {
+    pub(super) fn reset_session(&self) {
+        if let Some(deps) = &self.deps {
+            deps.new_session_signal.store(true, Ordering::SeqCst);
+            // A restart before the next command must not restore the old session.
+            deps.harness.forget_session();
+            crate::notch::clear_reply_history();
+        }
+    }
+
     /// Moves the session to a new provider conversation on the next command, with its
     /// context handed over. Only "New session" and "Clear memory" drop the session.
     pub(super) fn reconfigure_session(&self) {
         if let Some(deps) = &self.deps {
             deps.reconfigured_signal.store(true, Ordering::SeqCst);
+            crate::notch::clear_reply_history();
         }
     }
 
@@ -26,13 +36,14 @@ impl CompanionState {
         self.openai_url_edit = TextEdit::new(&api.openai_base_url);
         self.anthropic_key_edit = TextEdit::new(&api.anthropic_api_key);
         self.anthropic_url_edit = TextEdit::new(&api.anthropic_base_url);
-        self.gemini_key_edit = TextEdit::new(&api.gemini_api_key);
+        self.gemini_key_edit = super::gemini_key_field(api, 0);
+        self.gemini_fallback_edits = std::array::from_fn(|i| super::gemini_key_field(api, i + 1));
         self.freebuff_key_edit = TextEdit::new(&api.freebuff_api_key);
         self.gemini_url_edit = TextEdit::new(&api.gemini_base_url);
         self.remove_confirm = false;
         self.signout_confirm = None;
         self.connection_note = None;
-        self.byok_test_status = None;
+        self.reset_byok_test();
         self.adding_account = None;
         self.commit_config(true);
     }

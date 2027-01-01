@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import time
 import uuid
 import gi
 
@@ -55,6 +56,7 @@ class Portal:
         from gi.repository import Gst, GstApp  # noqa: F401
 
         Gst.init(None)
+        self.gst = Gst
         self.pipe = Gst.parse_launch(
             f"pipewiresrc fd={self.fd} path={int(self.node)} "
             "! videoconvert ! video/x-raw,format=RGBA "
@@ -110,11 +112,25 @@ class Portal:
         caps = sample.get_caps().get_structure(0)
         w, h = caps.get_value("width"), caps.get_value("height")
         buf = sample.get_buffer()
+        captured_ns = self.frame_time(sample, buf.pts)
         raw = GLib.Bytes.new(buf.extract_dup(0, buf.get_size()))
-        self.last = GdkPixbuf.Pixbuf.new_from_bytes(
+        img = GdkPixbuf.Pixbuf.new_from_bytes(
             raw, GdkPixbuf.Colorspace.RGB, True, 8, w, h, buf.get_size() // h
         )
+        self.last = (img, captured_ns)
         return self.last
+
+    def frame_time(self, sample, pts):
+        gst = self.gst
+        clock = self.pipe.get_clock()
+        segment = sample.get_segment()
+        if clock and segment and pts != gst.CLOCK_TIME_NONE:
+            running = segment.to_running_time(gst.Format.TIME, pts)
+            if running != gst.CLOCK_TIME_NONE:
+                age = max(0, clock.get_time() - self.pipe.get_base_time() - running)
+                return max(0, time.monotonic_ns() - age)
+        # Some streams omit PTS. Remember when we first received this sample.
+        return time.monotonic_ns()
 
     def event(self, op, a, b):
         if not self.devices & (1 if op == "key" else 2):
@@ -136,6 +152,7 @@ class Portal:
 
 
 def capture(x, y, w, h, ow, oh):
+    captured_ns = None
     if direct:
         data = subprocess.check_output(
             ["grim", "-l", "0", "-s", "1", "-g", f"{x},{y} {w}x{h}", "-"], timeout=5
@@ -145,7 +162,7 @@ def capture(x, y, w, h, ow, oh):
         loader.close()
         img = loader.get_pixbuf()
     elif wayland:
-        img = portal.frame()
+        img, captured_ns = portal.frame()
         l, t, sw, sh = portal.rect
         sx, sy = img.get_width() / sw, img.get_height() / sh
         if x < l or y < t or x + w > l + sw or y + h > t + sh:
@@ -173,7 +190,7 @@ def capture(x, y, w, h, ow, oh):
     data = img.get_pixels()
     if len(data) != ow * oh * 4:
         raise RuntimeError("Unexpected frame stride")
-    return data
+    return captured_ns, data
 
 
 def xtest(op, a, b):
