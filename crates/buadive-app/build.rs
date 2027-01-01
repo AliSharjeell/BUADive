@@ -7,7 +7,15 @@ fn main() {
     let logo = image::open(source).unwrap().thumbnail(256, 256).into_rgba8();
     std::fs::write(out.join("logo.rgba"), logo.as_raw()).unwrap();
     #[cfg(windows)]
-    windows_resources(&logo, &out);
+    {
+        // Rune's unoptimized widget construction can exceed the default 1 MiB
+        // main-thread stack on Windows. Reserve extra virtual stack only in
+        // debug builds so the release packaging remains unchanged.
+        if std::env::var("PROFILE").as_deref() == Ok("debug") {
+            println!("cargo:rustc-link-arg-bin=buadive=/STACK:33554432");
+        }
+        windows_resources(&logo, &out);
+    }
 }
 
 #[cfg(windows)]
