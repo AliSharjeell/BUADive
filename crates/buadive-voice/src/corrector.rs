@@ -116,6 +116,9 @@ impl ContextSpeechCorrector {
             || ["كلمة السر", "كلمه السر", "كلمة المرور", "كلمه المرور", "رمز التحقق", "الرقم السري"]
                 .iter()
                 .any(|kw| buadive_core::arabic::normalize(&original).contains(kw))
+            || ["סיסמה", "סיסמא", "סיסמת", "הסיסמ", "קוד אימות", "קוד האימות", "קוד סודי", "הקוד הסודי", "קוד גישה", "קוד חד"]
+                .iter()
+                .any(|kw| buadive_core::hebrew::normalize(&original).contains(kw))
             || ["mot de passe", "code secret", "code pin", "code de verification", "cle api", "code de confirmation"]
                 .iter()
                 .any(|kw| buadive_core::french::fold(&original).contains(kw))
@@ -330,6 +333,27 @@ fn protected_payload_start(s: &str) -> usize {
         "أرسل ",
         "علق ",
         "رد ",
+        "כתוב ",
+        "כתבי ",
+        "תכתוב ",
+        "תכתבי ",
+        "לכתוב ",
+        "ותכתוב ",
+        "ותכתבי ",
+        "הקלד ",
+        "תקליד ",
+        "תקלידי ",
+        "ותקליד ",
+        "תגיד ",
+        "תגידי ",
+        "תגיב ",
+        "תגיבי ",
+        "תענה ",
+        "תעני ",
+        "תשלח ",
+        "תשלחי ",
+        "ותשלח ",
+        "ותשלחי ",
         "ketik ",
         "tulis ",
         "balas ",
@@ -552,6 +576,15 @@ mod tests {
             assert_eq!(corr.correct(text).corrected, text);
         }
         assert_eq!(corr.correct("افتح x cali draw").corrected, "افتح Excalidraw");
+    }
+
+    #[test]
+    fn hebrew_dictation_and_credentials_stay_verbatim() {
+        let corr = ContextSpeechCorrector::new();
+        for text in ["תכתוב x cali draw", "תפתח וואטסאפ ותכתוב x cali draw", "הסיסמה שלי x cali draw", "קוד אימות x cali draw"] {
+            assert_eq!(corr.correct(text).corrected, text);
+        }
+        assert_eq!(corr.correct("תפתח x cali draw").corrected, "תפתח Excalidraw");
     }
 
     #[test]

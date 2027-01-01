@@ -255,7 +255,7 @@ impl AgentHarness {
             providers,
             executor,
             traces,
-            hub,
+            hub: hub.clone(),
             live_status: Arc::new(RwLock::new(LiveStatus::default())),
             fixed_effort: false,
             dom_watch_flag: None,
@@ -263,7 +263,7 @@ impl AgentHarness {
             verifier: VerificationTracker::new(),
             lens: DiveLensStore::new(),
             local_reflex: buadive_providers::LocalReflexClient::new(),
-            observer: crate::observer::ObservationRing::new(),
+            observer: crate::observer::ObservationRing::new(hub),
             context_sync: None,
             confirm_handler: None,
             persist_session: false,
@@ -402,7 +402,16 @@ impl AgentHarness {
 
     /// Concurrently prepares foreground UIA snapshot, network health, and coalesced provider
     /// readiness on mic activation or filler speech ("Uh, can you...") with zero planning turns.
-    pub async fn prepare_for_activation(&self, cfg: &AppConfig) {
+    pub fn prepare_for_activation(&self, cfg: AppConfig) -> impl std::future::Future<Output = ()> + use<> {
+        let ticket = self.observer.ticket();
+        let harness = self.clone();
+        async move { harness.prepare_for_activation_inner(&cfg, ticket).await }
+    }
+
+    async fn prepare_for_activation_inner(&self, cfg: &AppConfig, ticket: crate::observer::ObservationTicket) {
+        if !self.observer.accepts(ticket) || self.status().running {
+            return;
+        }
         let account = cfg.account_id(&cfg.provider);
         let providers = self.providers.for_account(account).with_cli_isolation(cfg.cli_isolation_enabled());
         let ctx = self
@@ -412,10 +421,13 @@ impl AgentHarness {
                 &providers,
                 cfg,
                 &self.hub,
-                false,
+                ticket,
                 ready_reply,
             )
             .await;
+        if !self.observer.accepts(ticket) {
+            return;
+        }
         let mut st = self.live_status.write();
         st.network_badge = ctx.network.notch_badge();
         st.network_prompt = ctx.network.user_prompt();
@@ -424,7 +436,7 @@ impl AgentHarness {
             self.record_snapshot_visit(snap);
         }
         if cfg.local_reflex_enabled && buadive_providers::discover_dive_vision().has_vision() {
-            self.observer.prewarm_visual_eyes_once(ctx.snapshot.as_ref());
+            self.observer.prewarm_visual_eyes_once(ticket, ctx.snapshot.as_ref());
         }
     }
 
@@ -591,6 +603,15 @@ impl AgentHarness {
             run_id: Arc::clone(&guard_run_id),
             started,
         };
+        struct ObserverGuard<'a>(&'a crate::observer::ObservationRing, &'a SessionPreparer);
+        impl Drop for ObserverGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_active(false);
+                self.1.invalidate_snapshot();
+            }
+        }
+        let _observer_guard = ObserverGuard(&self.observer, &self.preparer);
+
         if let Some(ref flag) = self.dom_watch_flag {
             flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
         }
@@ -653,9 +674,17 @@ impl AgentHarness {
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!
+        let prepared_snapshot = || {
+            if self.hub.is_cancelled() {
+                return None;
+            }
+            let ticket = self.observer.ticket();
+            let snap = self.preparer.fresh_snapshot(Duration::from_millis(350), ticket)?;
+            self.observer.accepts(ticket).then_some(snap)
+        };
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
             None if crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => {
-                self.preparer.fresh_snapshot(Duration::from_millis(350))
+                prepared_snapshot()
             }
             Some(hwnd) => {
                 let _ = self.executor.focus_hwnd(hwnd);
@@ -668,7 +697,7 @@ impl AgentHarness {
                     } => snap,
                 }
             }
-            None => match self.preparer.fresh_snapshot(Duration::from_millis(350)) {
+            None => match prepared_snapshot() {
                 Some(cached) => Some(cached),
                 None => tokio::select! {
                     biased;
@@ -843,12 +872,6 @@ impl AgentHarness {
         if cfg.realtime_mode {
             cfg.cursor_glide_ms = 0;
         }
-        struct ObserverGuard(crate::observer::ObservationRing);
-        impl Drop for ObserverGuard {
-            fn drop(&mut self) {
-                self.0.set_active(false);
-            }
-        }
         self.observer.set_active(true);
         // A run pinned to one window still gets Live Eyes: the observer is pointed at that window.
         self.observer.set_target_hwnd(pinned_hwnd);
@@ -856,7 +879,6 @@ impl AgentHarness {
             cfg.local_reflex_enabled && buadive_providers::discover_dive_vision().has_vision(),
             &input.text,
         );
-        let _observer_guard = ObserverGuard(self.observer.clone());
 
         let mut account = cfg.account_id(&cfg.provider);
         let mut providers = self.providers.for_account(account).with_cli_isolation(cfg.cli_isolation_enabled());
@@ -8132,14 +8154,16 @@ fn a_drawing_request_cannot_finish_with_an_empty_canvas() {
 pub(crate) fn drawing_request(goal: &str) -> bool {
     goal.split(|c: char| !c.is_alphanumeric()).any(|word|
         matches!(word.to_ascii_lowercase().as_str(), "draw" | "sketch" | "illustrate" | "drawing")
-            || has_prefix(word, &["deseneaz", "desenez", "desena", "schiteaz", "schitez", "picteaz", "pictez"])
+            || has_prefix(word, &["deseneaz", "desenez", "desena", "schiteaz", "schitez", "picteaz", "pictez",
+                "צייר", "ציירי", "תצייר", "לצייר", "שרטט", "תשרטט", "לשרטט"])
             || has_prefix(word, &["dessin", "esquiss", "peins", "peindr"]))
 }
 
 /// "Mai încearcă" (try again) or "vreau o casă 3D", which mean the picture while Paint is in front.
 fn drawing_follow_up(goal: &str) -> bool {
     goal.split(|c: char| !c.is_alphanumeric()).any(|word|
-        has_prefix(word, &["incearc", "vreau", "adaug", "colore", "refa", "corect"])
+        has_prefix(word, &["incearc", "vreau", "adaug", "colore", "refa", "corect",
+            "נסה", "נסי", "תנסה", "תנסי", "תוסיפ", "תוסיף", "תצבע", "תתקנ", "תתקן"])
             || has_prefix(word, &["reessa", "essaie", "essaye", "veux", "voudr", "ajout", "colorie", "corrig"]))
 }
 

@@ -445,6 +445,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // Both calls show the system prompt once. The timeline reports a missing permission.
     #[cfg(target_os = "macos")]
     {
+        companion::reset_after_update();
         buadive_uia::ax::request_access();
         buadive_cursor::screenshot::request_screen_recording();
     }
@@ -645,11 +646,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
                     notch::wake();
                     if !runner.status().running {
-                        let prep_runner = runner.clone();
                         let prep_cfg = settings.read().clone();
-                        tokio::spawn(async move {
-                            prep_runner.prepare_for_activation(&prep_cfg).await;
-                        });
+                        tokio::spawn(runner.prepare_for_activation(prep_cfg));
                     }
                     continue;
                 }
@@ -727,7 +725,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         harness,
         voice: voice.clone(),
         hub,
-        config: cfg,
+        config: Arc::clone(&cfg),
         runtime: rt.handle().clone(),
         open_companion_signal: open_companion,
         quit_signal: quit,
@@ -752,7 +750,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .await
     });
     rt.shutdown_timeout(Duration::from_secs(1));
-    let result = updates::finish();
+    let result = updates::finish(cfg.read().automatic_updates);
     if let Err(e) = &result {
         tracing::error!("Update finish failed: {e:#}");
         package::report_error(e);

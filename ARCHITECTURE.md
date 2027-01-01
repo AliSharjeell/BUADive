@@ -103,7 +103,7 @@ Two layers, both in `%APPDATA%\BUADive-Computer\memory\`.
 and in Rust, so there is no index to maintain and no embedding model in RAM. A new
 request also gets up to three related older sections automatically (`recall_for`).
 
-**The session chain** (`buadive-agent/src/session_chain.rs`), saved as `session.json`:
+**The session chain** (`buadive-agent/src/tasks/session_chain.rs`), saved as `session.json`:
 one transcript of requests, actions with clipped results, replies and handoff notes,
 plus recent turns, carried actions and the last notes. The app and `buadive run` load it
 at start, so a relaunch continues where it left off; "New session", `run --fresh` or

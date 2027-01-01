@@ -470,6 +470,18 @@ pub struct RunTrace {
     pub events: Vec<TraceEvent>,
 }
 
+/// A follow-up reuses the run ID, but it must not inherit a pending removal.
+pub struct CompletedRun {
+    run_id: String,
+    finished_at: Option<DateTime<Utc>>,
+}
+
+impl CompletedRun {
+    pub fn matches(&self, run: &RunTrace) -> bool {
+        run.success.is_some() && self.run_id == run.run_id && self.finished_at == run.finished_at
+    }
+}
+
 impl RunTrace {
     pub fn new(
         goal: impl Into<String>,
@@ -494,6 +506,13 @@ impl RunTrace {
             dropped_events: 0,
             events: Vec::new(),
         }
+    }
+
+    pub fn completion(&self) -> Option<CompletedRun> {
+        self.success.map(|_| CompletedRun {
+            run_id: self.run_id.clone(),
+            finished_at: self.finished_at,
+        })
     }
 
     /// Count of user commands in this run, preserved even when detailed step events
@@ -761,7 +780,7 @@ impl TraceStore {
     /// Creates a `TraceStore` that restores and saves lightweight completed run summaries at `path`.
     pub fn with_history_path(path: impl Into<std::path::PathBuf>) -> Self {
         let path = path.into();
-        let loaded = Self::load_history(&path);
+        let loaded = Self::load_history(&path).unwrap_or_default();
         let (tx, _) = broadcast::channel(512);
         Self {
             inner: Arc::new(RwLock::new(loaded)),
@@ -784,13 +803,13 @@ impl TraceStore {
             .join("recent-runs.json")
     }
 
-    fn load_history(path: &std::path::Path) -> Vec<RunTrace> {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Vec::new();
+    fn load_history(path: &std::path::Path) -> std::io::Result<Vec<RunTrace>> {
+        let raw = match std::fs::read(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
-        let Ok(mut runs) = serde_json::from_str::<Vec<RunTrace>>(&raw) else {
-            return Vec::new();
-        };
+        let mut runs: Vec<RunTrace> = serde_json::from_slice(&raw)?;
         if runs.len() > MAX_PERSISTED_RUNS {
             let drain = runs.len() - MAX_PERSISTED_RUNS;
             runs.drain(0..drain);
@@ -813,7 +832,7 @@ impl TraceStore {
             // Strip any legacy sensitive event payloads when loading older history files.
             *run = run.sanitized_for_history();
         }
-        runs
+        Ok(runs)
     }
 
     fn persist_snapshot(path: &std::path::Path, runs: &[PersistedRun]) -> std::io::Result<()> {
@@ -863,19 +882,53 @@ impl TraceStore {
         let _ = Self::persist_snapshot(path, runs);
     }
 
+    /// Remove only completed entries from Recent activity. A failed write leaves them visible.
+    pub fn remove_completed(&self, entries: &[CompletedRun]) -> std::io::Result<()> {
+        let _persist_guard = self.persist_lock.lock();
+        let keep = |run: &RunTrace| !entries.iter().any(|entry| entry.matches(run));
+        if let Some(path) = &self.history_path {
+            let has_active = {
+                let runs = self.inner.read();
+                if runs.iter().all(keep) {
+                    return Ok(());
+                }
+                runs.iter().any(|r| r.success.is_none())
+            };
+            // resume() clears the in-memory summary. Keep the last saved turn on disk
+            // rather than dropping it or writing the unfinished command.
+            let saved = if has_active { Self::load_history(path)? } else { Vec::new() };
+            let remaining: Vec<_> = self.inner.read().iter()
+                .filter(|r| keep(r))
+                .filter_map(|run| match run.success {
+                    Some(_) => Some(run),
+                    None => saved.iter().find(|s| s.run_id == run.run_id),
+                })
+                .map(PersistedRun::from_trace)
+                .collect();
+            Self::persist_snapshot(path, &remaining)?;
+        }
+        self.inner.write().retain(keep);
+        self.history_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Clears all in-memory runs and removes any persisted run history file.
     /// Serialized with persistence writes so an older in-flight snapshot can never
     /// resurrect deleted traces on disk.
-    pub fn clear(&self) {
+    /// If the file can't be removed, the runs stay in memory for a retry.
+    pub fn clear(&self) -> std::io::Result<()> {
         let _persist_guard = self.persist_lock.lock();
+        if let Some(path) = &self.history_path
+            && let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
         {
-            let mut guard = self.inner.write();
-            guard.clear();
-            self.history_generation.fetch_add(1, Ordering::SeqCst);
+            return Err(e);
         }
-        if let Some(ref path) = self.history_path {
-            let _ = std::fs::remove_file(path);
-        }
+
+        let mut guard = self.inner.write();
+        guard.clear();
+        self.history_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<(String, TraceEvent)> {
@@ -896,6 +949,8 @@ impl TraceStore {
     /// Resume the active continuous session trace (even after Stop/Cancel or model switches),
     /// accumulating active work time while keeping all prior steps in one single conversation.
     pub fn resume(&self, id: &str, goal: &str) -> Option<usize> {
+        // A completed trace must not become active halfway through removing it.
+        let _persist_guard = self.persist_lock.lock();
         let mut guard = self.inner.write();
         let run = guard.last_mut().filter(|r| r.run_id == id)?;
         run.finished_at = None;
@@ -1086,6 +1141,8 @@ impl TraceStore {
     pub fn finish_run(&self, run_id: &str, success: bool, summary: impl Into<String>) {
         // Snapshot the run under the write lock and render/persist strictly OUTSIDE the lock (#63)!
         let (snapshot, pending_persist) = {
+            // Serialize completion with removal, but never hold inner across disk I/O.
+            let _persist_guard = self.persist_lock.lock();
             let mut guard = self.inner.write();
             let snapshot = if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
                 let now = Utc::now();
@@ -1347,6 +1404,69 @@ fn trace_store_caps_events_and_appends_1k_tool_results() {
 }
 
 #[test]
+fn pending_finish_cannot_restore_a_removed_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recent-runs.json");
+    let mut store = TraceStore::with_history_path(&path);
+    let first = store.start_run(RunTrace::new("First", "test", "model", "low"));
+    store.finish_run(&first, true, "Done");
+    let remove = [store.get_run(&first).unwrap().completion().unwrap()];
+    let second = store.start_run(RunTrace::new("Second", "test", "model", "low"));
+    store.push_event(&second, TraceEvent::new(0, TraceEventKind::DomSnapshot, "DOM", "private"));
+
+    // Remove the first entry after finish_run takes its snapshot but before it writes it.
+    let remover = store.clone();
+    store.before_persist = Some(Arc::new(move || remover.remove_completed(&remove).unwrap()));
+    store.finish_run(&second, false, "Stopped");
+    let restored = TraceStore::with_history_path(&path).runs();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].run_id, second);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("private"));
+    assert_eq!(store.get_run(&second).unwrap().events.len(), 1);
+}
+
+#[test]
+fn clearing_recent_activity_preserves_a_resumed_run_and_its_saved_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recent-runs.json");
+    let store = TraceStore::with_history_path(&path);
+    for goal in ["First", "Second"] {
+        let id = store.start_run(RunTrace::new(goal, "test", "model", "low"));
+        store.finish_run(&id, true, goal);
+    }
+    let pending: Vec<_> = store.runs().iter().filter_map(RunTrace::completion).collect();
+    let id = store.latest_run().unwrap().run_id;
+    store.resume(&id, "Follow-up").unwrap();
+    store.remove_completed(&pending).unwrap();
+    assert!(store.get_run(&id).unwrap().success.is_none());
+    let restored = TraceStore::with_history_path(&path).runs();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].summary.as_deref(), Some("Second"));
+
+    // The same confirmation is stale even if the follow-up has already finished.
+    store.finish_run(&id, true, "New answer");
+    store.remove_completed(&pending).unwrap();
+    let restored = TraceStore::with_history_path(&path).get_run(&id).unwrap();
+    assert_eq!(restored.summary.as_deref(), Some("New answer"));
+    store.remove_completed(&[restored.completion().unwrap()]).unwrap();
+    assert!(TraceStore::with_history_path(&path).runs().is_empty());
+}
+
+#[test]
+fn failed_recent_activity_write_keeps_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recent-runs.json");
+    let store = TraceStore::with_history_path(&path);
+    let id = store.start_run(RunTrace::new("Keep me", "test", "model", "low"));
+    store.finish_run(&id, true, "Done");
+    let entry = store.get_run(&id).unwrap().completion().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap(); // An atomic replacement cannot overwrite a directory.
+    assert!(store.remove_completed(&[entry]).is_err());
+    assert!(store.get_run(&id).is_some());
+}
+
+#[test]
 fn persistent_trace_store_round_trips_sanitizes_caps_settles_interrupted_and_clears() {
     let dir = std::env::temp_dir().join(format!("buadive-history-test-{}", Uuid::new_v4()));
     let path = dir.join("recent-runs.json");
@@ -1499,7 +1619,7 @@ fn persistent_trace_store_round_trips_sanitizes_caps_settles_interrupted_and_cle
     assert!(recovered.runs()[0].events.is_empty());
 
     // Clearing wipes both memory and disk file.
-    recovered.clear();
+    recovered.clear().unwrap();
     assert!(recovered.runs().is_empty());
     assert!(!path.exists());
 
@@ -1509,6 +1629,25 @@ fn persistent_trace_store_round_trips_sanitizes_caps_settles_interrupted_and_cle
     assert!(fallback.runs().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_clear_keeps_recent_activity_until_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recent-runs.json");
+    let store = TraceStore::with_history_path(&path);
+    let id = store.start_run(RunTrace::new("Saved run", "codex", "test", "low"));
+    store.finish_run(&id, true, "Done");
+
+    // Force remove_file to fail without relying on platform-specific permissions.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(store.clear().is_err());
+    assert!(store.get_run(&id).is_some());
+
+    std::fs::remove_dir(&path).unwrap();
+    store.clear().unwrap();
+    assert!(store.runs().is_empty());
 }
 
 #[test]
@@ -1560,7 +1699,7 @@ fn clear_prevents_in_flight_finish_snapshot_from_resurrecting_deleted_traces() {
         .recv()
         .expect("finish_run should reach the post-snapshot persistence seam");
 
-    store.clear();
+    store.clear().unwrap();
     assert!(store.runs().is_empty());
     assert!(!path.exists(), "clear() must delete the persisted history file");
 

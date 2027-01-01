@@ -1,10 +1,13 @@
 //! Optional speech for replies and macOS action acknowledgments.
+//! On Windows, replies the English voice can't read use a voice installed in Windows instead.
 #[cfg(windows)]
 use crate::install::piper;
 use anyhow::{Result, anyhow, ensure};
 use buadive_core::VoiceConfig;
 #[cfg(windows)]
 use buadive_core::SpeechOutput;
+#[cfg(windows)]
+use buadive_voice::windows_voice;
 use buadive_voice::{SpeechFeedbackGuard, VoiceEngine};
 #[cfg(windows)]
 use std::path::Path;
@@ -75,16 +78,37 @@ impl Speaker {
                 let text = &request.text;
                 let guard = voice.speech_guard();
                 #[cfg(windows)]
-                if request.config.speech_output == SpeechOutput::Piper
-                    && !piper::directory().is_ok_and(|dir| piper::ready(&dir)) {
+                let Ok(dir) = piper::directory() else {
+                    continue;
+                };
+                // Piper's English voice skips Hebrew, Arabic and Russian letters.
+                #[cfg(windows)]
+                let language = windows_voice::language_of(text);
+                // ElevenLabs Flash reads Arabic and Russian but not Hebrew.
+                #[cfg(windows)]
+                let cloud = request.config.speech_output == SpeechOutput::ElevenLabs && language != Some("he");
+                #[cfg(windows)]
+                if cloud
+                    && (request.config.elevenlabs_api_key.trim().is_empty()
+                        || request.config.elevenlabs_voice_id.trim().is_empty())
+                {
                     continue;
                 }
                 #[cfg(windows)]
-                if request.config.speech_output == SpeechOutput::ElevenLabs
-                    && (request.config.elevenlabs_api_key.trim().is_empty()
-                        || request.config.elevenlabs_voice_id.trim().is_empty()) {
-                    continue;
-                }
+                let readable = match language {
+                    _ if cloud => text.clone(),
+                    Some(language) => {
+                        if !windows_voice::spoken_languages().iter().any(|l| l == language) {
+                            tracing::info!("No Windows voice can read this reply ({language})");
+                            continue;
+                        }
+                        windows_voice::readable(text)
+                    }
+                    None if piper::ready(&dir) => text.clone(),
+                    None => continue,
+                };
+                #[cfg(windows)]
+                let text = &readable;
                 let Some(spoken) = guard.begin_utterance(text, 0) else {
                     continue;
                 };
@@ -108,13 +132,10 @@ impl Speaker {
                     }
                 }
                 #[cfg(windows)]
-                match request.config.speech_output {
-                    SpeechOutput::Piper => {
-                        if let Ok(dir) = piper::directory() {
-                            play_piper(&dir, &spoken, guard).await;
-                        }
-                    }
-                    SpeechOutput::ElevenLabs => play_elevenlabs(&request.config, &spoken, guard).await,
+                if cloud {
+                    play_elevenlabs(&request.config, &spoken, guard).await;
+                } else {
+                    play_on_windows(&dir, &spoken, language, guard).await;
                 }
                 guard.finish_utterance();
                 crate::notch::wake();
@@ -187,12 +208,23 @@ pub(crate) fn warm_action_voice(
 }
 
 #[cfg(windows)]
-async fn play_piper(dir: &Path, spoken: &str, guard: &SpeechFeedbackGuard) {
+async fn play_on_windows(
+    dir: &Path,
+    spoken: &str,
+    language: Option<&'static str>,
+    guard: &SpeechFeedbackGuard,
+) {
     let (tx, rx) = mpsc::channel(6);
     let active = guard.clone();
     let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active));
+    let voice = async {
+        match language {
+            Some(language) => windows_speech(spoken.to_owned(), language, tx).await,
+            None => synthesize(dir, spoken, tx).await,
+        }
+    };
     let result = tokio::select! {
-        result = synthesize(dir, spoken, tx) => result,
+        result = voice => result,
         _ = interrupted(guard) => Ok(()),
     };
     if let Err(e) = result {
@@ -810,6 +842,29 @@ fn phrases(text: &str) -> String {
 }
 
 #[cfg(windows)]
+/// Ends early when the player stops taking sound.
+async fn windows_speech(
+    text: String,
+    language: &'static str,
+    audio: mpsc::Sender<Vec<i16>>,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        for phrase in phrases(&text).lines() {
+            let Some(samples) = windows_voice::synthesize(phrase, language)? else {
+                return Err(anyhow!("The Windows voice was removed"));
+            };
+            for block in samples.chunks(2048) {
+                if audio.blocking_send(block.to_vec()).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[cfg(windows)]
 async fn synthesize(dir: &Path, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
     let mut child = tokio::process::Command::new(dir.join("piper/piper.exe"))
         .current_dir(dir)
@@ -882,6 +937,30 @@ fn long_replies_keep_all_words_and_bound_the_first_chunk() {
         text.split_whitespace().collect::<String>(),
         split.split_whitespace().collect::<String>()
     );
+}
+
+#[cfg(windows)]
+/// Uses the voices on this computer and plays nothing.
+#[tokio::test]
+async fn a_windows_voice_feeds_the_player_and_stops_with_it() -> Result<()> {
+    let installed = windows_voice::spoken_languages();
+    let Some(language) = ["he", "en"].into_iter().find(|l| installed.iter().any(|i| i == l)) else {
+        return Ok(());
+    };
+    let (tx, mut rx) = mpsc::channel::<Vec<i16>>(6);
+    let text = "BUA Dive 5. ".repeat(40);
+    let count = async {
+        let mut samples = 0;
+        while let Some(block) = rx.recv().await {
+            samples += block.len();
+        }
+        Ok(samples)
+    };
+    let ((), samples) = tokio::try_join!(windows_speech(text.clone(), language, tx), count)?;
+    ensure!(samples > 100_000, "{samples}");
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    windows_speech(text, language, tx).await
 }
 
 #[cfg(windows)]

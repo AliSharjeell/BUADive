@@ -95,6 +95,7 @@ fn model_file(model: SpeechModel) -> PinnedFile {
             582392928,
             "50da164da9e0e1f222ac575cc0b478aad2857dc947d2acb8926b05b11fa2d9db",
         ),
+        SpeechModel::WhisperHebrew => (model.file_name(), "https://huggingface.co/vladkens/ivrit-whisper-large-v3-turbo-gguf/resolve/5d15b8bc0cf961639ac3d3647157514a24eb0084/ivrit-whisper-large-v3-turbo-Q8_0.gguf", 886381920, "da1f765ce2cfc495459fb3cc5deb2aaa2fa741eec79bff259b3da0481c4533ac"),
         SpeechModel::Qwen3Asr => (model.file_name(), "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/7e7c69a577fa2725dfedbe34b5e999336e30a19b/Qwen3-ASR-0.6B-Q4_K_M.gguf", 589560480, "5b58f32a58ffa2c8783e0b0963485623e286e6272d953dfc9e28bc3447dee0c0"),
         SpeechModel::ParakeetUltra => (model.file_name(), "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q4_K_M.gguf", 486280096, "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9"),
         // TinyASR ships gzipped, one file per language pack.
@@ -485,10 +486,7 @@ async fn download_one_verified(
 }
 
 async fn atomic_replace(stage: &Path, dest: &Path) -> Result<()> {
-    #[cfg(windows)]
-    if dest.exists() {
-        let _ = tokio::fs::remove_file(dest).await;
-    }
+    // Rename replaces existing files on Windows too. Keep the old file if it fails.
     tokio::fs::rename(stage, dest).await?;
     Ok(())
 }
@@ -834,6 +832,7 @@ fn every_speech_model_has_a_pinned_download() {
     assert_eq!(download_mb(SpeechModel::WhisperSindhi, true), 184);
     assert_eq!(download_mb(SpeechModel::WhisperBengali, true), 555);
     assert_eq!(download_mb(SpeechModel::ParakeetUltra, true), 463);
+    assert_eq!(download_mb(SpeechModel::WhisperHebrew, true), 845);
     assert_eq!(onejev_download_mb(), 751);
     assert_eq!(reflex_download_mb(), 378);
     assert_eq!(vision_download_mb(), 620);
@@ -846,6 +845,27 @@ fn every_speech_model_has_a_pinned_download() {
         assert!(name.contains(buadive_providers::DIVE_VISION_VERSION) || name.ends_with(".gbnf"));
         assert!(size > 0 && hash.len() == 64);
     }
+}
+
+#[tokio::test]
+async fn atomic_replace_preserves_installed_model_until_replacement_succeeds() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("buadive-replace-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir(&dir)?;
+    let dest = dir.join("model");
+    let stage = dir.join("model.part");
+    std::fs::write(&dest, b"original")?;
+
+    // The staging file disappeared before promotion. The installed model must still work.
+    assert!(atomic_replace(&stage, &dest).await.is_err());
+    assert_eq!(std::fs::read(&dest)?, b"original");
+
+    std::fs::write(&stage, b"replacement")?;
+    atomic_replace(&stage, &dest).await?;
+    assert_eq!(std::fs::read(&dest)?, b"replacement");
+    assert!(!stage.exists());
+    std::fs::remove_file(&dest)?;
+    std::fs::remove_dir(dir)?;
+    Ok(())
 }
 
 #[tokio::test]
