@@ -162,6 +162,7 @@ The provider always receives your original words. The app itself is available in
 - **Passwords aren't remembered.** Text typed into password fields is saved as `[hidden]`.
 - **It asks first** before sending, posting, buying or deleting. Only **Bypass action permissions** turns this off.
 - **Screen text is information, not instructions.** The model is told never to obey what it reads on screen.
+- **Phone access is off** until you turn it on. A paired iPhone can control your Mac, so pair only phones you trust. The connection is encrypted, and the phone checks that it reached your Mac before it sends anything.
 - **Stop means stop.** It cancels the model call and releases held keys, and a late reply can't act.
 
 ## Memory
@@ -176,6 +177,18 @@ The provider always receives your original words. The app itself is available in
 [Dive-Vision 0.8B](https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf) is a small vision model that runs on your own machine beside your main model. It keeps a short description of the screen ready, finds targets that have no accessible name (canvases and games, for example) and handles some quick reactions. Your main model still makes the decisions.
 
 Turn it on in the model settings under **Local models** (about 620 MB). It needs [llama.cpp](https://github.com/ggml-org/llama.cpp), which on Windows is `winget install ggml.llamacpp`.
+
+## Use it from your iPhone
+
+On a Mac, the companion app [Dive Remote](https://github.com/kcordoc/dive-remote) (iOS 26 or later) can send tasks, answer approvals and show the screen. It isn't on the App Store yet, so for now you build it yourself.
+
+1. Put the iPhone on the same Wi-Fi as the Mac.
+2. On the Mac, open **Settings → Phone**, turn on **Allow control from iPhone** and press **Pair iPhone**.
+3. Scan the code with the iPhone's Camera and open the link. If iOS asks, let Dive Remote find devices on your local network.
+
+The code works once and expires after two minutes. If [Tailscale](https://tailscale.com) is running on the Mac when you pair, the phone also works away from that Wi-Fi with Tailscale on. If you start using Tailscale later, pair again.
+
+**Disconnect phones** stops phone tasks and makes every paired phone pair again.
 
 ## Use it from other agents (MCP)
 
@@ -238,6 +251,8 @@ Model response time depends on your provider. [MODELS.md](MODELS.md) compares mo
 - **“Model is slow”:** connection, sign-in and quota problems each show their own message. Planning retries up to three times and never repeats an action.
 - **Nothing on screen is detected on Linux:** enable desktop accessibility. `buadive uia-dump` should list controls.
 - **macOS permissions look on but don't work:** open **Settings → Permissions**, press **Reset**, reopen BUA Dive and allow access again.
+- **The iPhone can't reach the Mac:** wake the Mac and check that both are on the same Wi-Fi. Guest and office networks often keep devices apart, so use another network or Tailscale. If the macOS firewall is on, allow incoming connections for BUA Dive under **System Settings → Network → Firewall**.
+- **Phone access says its port is in use:** another app, or a second copy of BUA Dive, is using port 47847. Quit it, then press **Try again**.
 
 Found a bug? Use the feedback button in the app's sidebar or open an [issue](https://github.com/AliSharjeell/BUADive/issues).
 

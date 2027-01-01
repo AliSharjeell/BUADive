@@ -140,6 +140,27 @@ clipped action results, because the model needs them to continue.
   (`shell_covering` in `buadive-cursor`, `element_click_point` in `executor.rs`).
 - CLI isolation runs vendor CLIs without their own tools or MCP servers.
 
+## Phone access
+
+An iPhone app uses the JSON API in `remote.rs` through either of two separate listeners:
+
+| | Paired from Settings (macOS) | Set up by hand |
+| --- | --- | --- |
+| Code | `phone_access.rs` | `remote.rs` |
+| Listens on | Every IPv4 address, port 47847, TLS 1.3 | Loopback only, plain HTTP, for `tailscale serve` |
+| Runs when | The switch in **Settings → Phone** is on | `remote.json` is beside `config.json` |
+| Accepts | The key in `phone.json` | The key in the file `remote.json` names |
+
+Neither listener accepts the other's key, and **Disconnect phones** changes only the first.
+
+- The QR code holds the Mac's addresses, the SHA-256 of its self-signed certificate and a
+  code that works once within two minutes. The phone accepts only that certificate, then
+  trades the code for the key at `/v1/pair`.
+- `phone.json` holds the switch, the key and the certificate with its private key. Only the
+  owner can read it. All paired phones share the key.
+- While the Mac is locked, a phone can only follow, answer or stop a task and manage the
+  local model.
+
 ## Tests and benchmarks
 
 ```
