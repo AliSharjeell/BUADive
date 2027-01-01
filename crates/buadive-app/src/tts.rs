@@ -135,7 +135,7 @@ impl Speaker {
                 if cloud {
                     play_elevenlabs(&request.config, &spoken, guard).await;
                 } else {
-                    play_on_windows(&dir, &spoken, language, guard).await;
+                    play_on_windows(&dir, &spoken, language, &request.config, guard).await;
                 }
                 guard.finish_utterance();
                 crate::notch::wake();
@@ -212,15 +212,17 @@ async fn play_on_windows(
     dir: &Path,
     spoken: &str,
     language: Option<&'static str>,
+    config: &VoiceConfig,
     guard: &SpeechFeedbackGuard,
 ) {
     let (tx, rx) = mpsc::channel(6);
     let active = guard.clone();
-    let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active));
+    let (rate, gain) = (config.speech_rate(), config.speech_gain());
+    let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active, gain));
     let voice = async {
         match language {
-            Some(language) => windows_speech(spoken.to_owned(), language, tx).await,
-            None => synthesize(dir, spoken, tx).await,
+            Some(language) => windows_speech(spoken.to_owned(), language, rate, tx).await,
+            None => synthesize(dir, spoken, rate, tx).await,
         }
     };
     let result = tokio::select! {
@@ -239,7 +241,8 @@ async fn play_on_windows(
 async fn play_elevenlabs(config: &VoiceConfig, spoken: &str, guard: &SpeechFeedbackGuard) {
     let (tx, rx) = mpsc::channel(6);
     let active = guard.clone();
-    let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active));
+    let gain = config.speech_gain();
+    let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active, gain));
     let result = tokio::select! {
         result = synthesize_elevenlabs(config, spoken, tx) => result,
         _ = interrupted(guard) => Ok(()),
@@ -846,11 +849,12 @@ fn phrases(text: &str) -> String {
 async fn windows_speech(
     text: String,
     language: &'static str,
+    rate: f32,
     audio: mpsc::Sender<Vec<i16>>,
 ) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         for phrase in phrases(&text).lines() {
-            let Some(samples) = windows_voice::synthesize(phrase, language)? else {
+            let Some(samples) = windows_voice::synthesize(phrase, language, rate)? else {
                 return Err(anyhow!("The Windows voice was removed"));
             };
             for block in samples.chunks(2048) {
@@ -864,11 +868,28 @@ async fn windows_speech(
     .await?
 }
 
+/// Piper's length scale stretches each sound, so it is the inverse of the speaking pace.
 #[cfg(windows)]
-async fn synthesize(dir: &Path, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
+fn piper_args(rate: f32) -> Vec<String> {
+    let mut args: Vec<String> = ["--model", piper::MODEL, "--output_raw"].map(String::from).into();
+    if rate != 1.0 {
+        args.extend(["--length_scale".into(), format!("{:.3}", 1.0 / rate)]);
+    }
+    args
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_faster_pace_shortens_piper_sounds() {
+    assert_eq!(piper_args(1.0).len(), 3);
+    assert_eq!(piper_args(1.25)[3..], ["--length_scale", "0.800"]);
+}
+
+#[cfg(windows)]
+async fn synthesize(dir: &Path, text: &str, rate: f32, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
     let mut child = tokio::process::Command::new(dir.join("piper/piper.exe"))
         .current_dir(dir)
-        .args(["--model", piper::MODEL, "--output_raw"])
+        .args(piper_args(rate))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -956,11 +977,11 @@ async fn a_windows_voice_feeds_the_player_and_stops_with_it() -> Result<()> {
         }
         Ok(samples)
     };
-    let ((), samples) = tokio::try_join!(windows_speech(text.clone(), language, tx), count)?;
+    let ((), samples) = tokio::try_join!(windows_speech(text.clone(), language, 1.0, tx), count)?;
     ensure!(samples > 100_000, "{samples}");
     let (tx, rx) = mpsc::channel(1);
     drop(rx);
-    windows_speech(text, language, tx).await
+    windows_speech(text, language, 1.0, tx).await
 }
 
 #[cfg(windows)]
@@ -985,7 +1006,7 @@ async fn verify_local_voice() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     };
     tokio::try_join!(
-        synthesize(&dir, "Hello, this is a local voice test.", tx),
+        synthesize(&dir, "Hello, this is a local voice test.", 1.0, tx),
         consume
     )?;
     Ok(())

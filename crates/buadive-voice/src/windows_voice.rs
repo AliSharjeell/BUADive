@@ -114,8 +114,9 @@ fn languages() -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// 16 kHz mono samples of the text, or `None` when Windows has no voice for the language. Blocks.
-pub fn synthesize(text: &str, language: &str) -> Result<Option<Vec<i16>>> {
+/// 16 kHz mono samples of the text at `rate` times the voice's pace, or `None` when Windows has no
+/// voice for the language. Blocks.
+pub fn synthesize(text: &str, language: &str, rate: f32) -> Result<Option<Vec<i16>>> {
     keep_com();
     let speaks = |v: &VoiceInformation| primary(v).as_deref() == Some(language);
     let default = SpeechSynthesizer::DefaultVoice().ok().filter(speaks);
@@ -126,6 +127,9 @@ pub fn synthesize(text: &str, language: &str) -> Result<Option<Vec<i16>>> {
     let Some(voice) = voice else { return Ok(None) };
     let synth = SpeechSynthesizer::new()?;
     synth.SetVoice(&voice)?;
+    if rate != 1.0 {
+        synth.Options()?.SetSpeakingRate(f64::from(rate))?;
+    }
     let stream = synth.SynthesizeTextToStreamAsync(&HSTRING::from(text))?.get()?;
     let size = u32::try_from(stream.Size()?)?;
     let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
@@ -224,9 +228,12 @@ mod tests {
     fn installed_voices_make_sound_and_a_missing_one_does_not() {
         let installed = languages().unwrap();
         for (text, language) in [("Opened the calculator.", "en"), ("פתחתי את המחשבון.", "he")] {
-            let sound = synthesize(text, language).unwrap();
+            let sound = synthesize(text, language, 1.0).unwrap();
             assert_eq!(sound.is_some(), installed.iter().any(|l| l == language));
-            assert!(sound.is_none_or(|s| s.len() > 8_000 && s.iter().any(|x| x.unsigned_abs() > 500)));
+            let Some(sound) = sound else { continue };
+            assert!(sound.len() > 8_000 && sound.iter().any(|x| x.unsigned_abs() > 500));
+            let faster = synthesize(text, language, 1.5).unwrap().unwrap();
+            assert!(faster.len() < sound.len(), "{} >= {}", faster.len(), sound.len());
         }
     }
 }

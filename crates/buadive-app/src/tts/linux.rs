@@ -1,10 +1,11 @@
 //! Linux spoken feedback. Only accepted user turns and published replies reach the speaker.
 use anyhow::{Context, Result};
 use buadive_agent::{AgentHarness, AgentRunOutcome};
-use buadive_core::{SteeringHub, VoiceFeedbackMode};
+use buadive_core::{AppConfig, SteeringHub, VoiceFeedbackMode};
 use buadive_voice::{
     SpeechFeedbackGuard, VoiceEngine, kokoro::Kokoro, play_kokoro, speech_out::SpeechRequest,
 };
+use parking_lot::RwLock;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -86,6 +87,7 @@ impl Speaker {
         harness: &mut AgentHarness,
         guard: SpeechFeedbackGuard,
         voice: Option<VoiceEngine>,
+        settings: Arc<RwLock<AppConfig>>,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel(4);
         let hub = harness.hub.clone();
@@ -124,6 +126,10 @@ impl Speaker {
                     if stale() {
                         continue;
                     }
+                    let (rate, gain) = {
+                        let config = settings.read();
+                        (config.voice.speech_rate(), config.voice.speech_gain())
+                    };
                     // Keep the microphone available during model load and inference.
                     let synthesized = (|| -> Result<Option<Vec<i16>>> {
                         if model.is_none() {
@@ -135,7 +141,7 @@ impl Speaker {
                         let samples = model
                             .as_mut()
                             .context("Missing Kokoro session")?
-                            .synthesize(&text)?;
+                            .synthesize(&text, rate)?;
                         anyhow::ensure!(!samples.is_empty(), "Kokoro returned no samples");
                         Ok(Some(samples))
                     })();
@@ -161,7 +167,7 @@ impl Speaker {
                             samples = samples.len(),
                             "Kokoro playback"
                         );
-                        if let Err(e) = play_kokoro(samples, guard.clone()) {
+                        if let Err(e) = play_kokoro(samples, guard.clone(), gain) {
                             tracing::warn!("Kokoro playback failed: {e:#}");
                         }
                     }

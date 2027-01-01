@@ -618,7 +618,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // and Recent never splits one session into multiple chats (unless user clicks "New").
     let mut events = hub.subscribe();
     #[cfg(target_os = "linux")]
-    let speaker = tts::Speaker::attach(&mut harness, voice.speech_guard().clone(), Some(voice.clone()));
+    let speaker = tts::Speaker::attach(&mut harness, voice.speech_guard().clone(), Some(voice.clone()), Arc::clone(&cfg));
     // Speech Stop must release held keys/buttons even if the task is waiting
     // inside a tool and its event receiver is temporarily busy.
     #[cfg(target_os = "linux")]
@@ -934,7 +934,10 @@ async fn run_cli_task(
     let mut events = hub.subscribe();
     #[cfg(target_os = "linux")]
     let speaker = (cfg.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent)
-        .then(|| tts::Speaker::attach(&mut harness, buadive_voice::SpeechFeedbackGuard::new(cfg.voice.feedback_mode), None));
+        .then(|| {
+            let guard = buadive_voice::SpeechFeedbackGuard::new(cfg.voice.feedback_mode);
+            tts::Speaker::attach(&mut harness, guard, None, Arc::new(RwLock::new(cfg.clone())))
+        });
     #[cfg(target_os = "linux")]
     if live_input {
         let (ready, started) = std::sync::mpsc::sync_channel(1);
