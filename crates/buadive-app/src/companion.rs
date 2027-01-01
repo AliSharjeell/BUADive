@@ -3613,6 +3613,30 @@ mod tests {
     }
 
     #[test]
+    fn summary_messages_copy_selected_plain_text() {
+        let mut state = CompanionState::preview_demo();
+        let reply = "Files:\nα.txt\nβ.txt";
+        state.runs.last_mut().unwrap().events = vec![
+            buadive_core::TraceEvent::new(0, TraceEventKind::RunStarted, "Start", "Goal: Show files"),
+            buadive_core::TraceEvent::new(1, TraceEventKind::RunCompleted, "Done", reply),
+        ];
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.);
+        for (body, expected) in [("Show files", "Show files"), (reply, "α.txt\nβ.txt")] {
+            let message = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(body)).unwrap();
+            let start = body.len() - expected.len();
+            rt.update(|_, tx| tx.select_text(message.path, start..body.len()));
+            rt.frame(0.1);
+            rt.key(KeyEvent { key: Key::Command('c'), mods: rune::Mods { cmd: true, ..Default::default() } });
+            rt.frame(0.1);
+            assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(expected));
+        }
+        assert_eq!(rt.find_all_by_role("button", "Copy message").len(), 2);
+    }
+
+    #[test]
     fn restored_sanitized_runs_render_cleanly_in_sidebar_and_timeline() {
         let mut with_summary = RunTrace::new(
             "Open YouTube and find MrBeast",
@@ -3671,6 +3695,10 @@ mod tests {
             assert!(!rt.state.fresh_session);
             assert_eq!(rt.state.selected_run_id.as_deref(), Some(id_with.as_str()));
             assert!(rt.find("restored-run-summary").is_some());
+            rt.update(|_, tx| tx.select_all_text("restored-run-summary"));
+            rt.frame(0.1);
+            assert_eq!(rt.selected_text(), with_summary.summary);
+            assert!(rt.find_by_role_in("restored-run-summary", "button", "Copy message").is_ok());
             assert!(rt.find("restored-run-note").is_some());
 
             // Switching to Details mode must also degrade cleanly with zero events.
