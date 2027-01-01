@@ -142,6 +142,17 @@ class Atspi(unittest.TestCase):
         self.assertEqual(self.dispatch("watch")[1]["name"], "Open")
         self.assertFalse(self.worker["cache"])
 
+    def test_tiny_untitled_helper_windows_are_never_listed(self):
+        # xfwm4 keeps a 5x5 untitled window off-screen and can report it as active.
+        helper = accessible("", "frame")
+        helper.get_extents.return_value = SimpleNamespace(x=-1000, y=-1000, width=5, height=5)
+        helper.get_state_set.return_value.contains.side_effect = {"ACTIVE", "SHOWING"}.__contains__
+        self.frames.insert(0, helper)
+        with patch.dict(os.environ):
+            del os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
+            wins = self.worker["windows"]()
+        self.assertEqual([w["title"] for w in wins], ["BUA Dive docs"])
+
     def test_optional_reads_fail_without_losing_controls_or_siblings(self):
         bad = accessible("bad", "dialog")
         bad.get_state_set.side_effect = BusError
