@@ -45,10 +45,10 @@ Speed isn't just a benchmark metric — once action latency crosses the **Dohert
 
 - **Un-gate `cli_isolation` on Windows & macOS** (`crates/buadive-core/src/config.rs`, `crates/buadive-providers/src/{engine,codex_app,claude_stream}.rs`, `crates/buadive-app/src/companion.rs`):
   - Skip personal Codex/Claude skills, MCP manifests, and hooks on all OSes (default ON for new profiles, toggleable in Settings).
-- **Un-gate `steps_first` Zero-Preamble Streaming Cross-Platform** (`crates/buadive-agent/src/{prompt,harness}.rs`, `crates/buadive-providers/src/stream_parser.rs`):
+- **Un-gate `steps_first` Zero-Preamble Streaming Cross-Platform** (`crates/buadive-agent/src/{context/prompt.rs,harness.rs}`, `crates/buadive-providers/src/stream_parser.rs`):
   - Use `{"steps":[{"tool":...}]}` (no leading `"thought"` key) on Windows, macOS, and Linux for `Off` and `Low` effort.
   - Enable `StreamingActionParser::steps_first()` across all streaming providers; derive the Notch status caption directly from the streamed tool + target label.
-- **Modular Core Kernel + Lazy App Addenda** (`crates/buadive-agent/src/prompt.rs`):
+- **Modular Core Kernel + Lazy App Addenda** (`crates/buadive-agent/src/context/prompt.rs`):
   - Replace the 4,500-token monolith with a byte-identical **~380-token Core Action Kernel** (preserves prompt cache hits) + lazy turn-level app addenda injected **only** when the active window/goal matches (`Paint`, `Excalidraw/Canvas`, `Blender`, `Docs/Office`, `Messaging`, `Games`).
   - Broaden the ~110-token `CONTROLS` prompt from Antigravity-only to **all providers** on clean native form windows.
 
@@ -65,7 +65,7 @@ Speed isn't just a benchmark metric — once action latency crosses the **Dohert
 - **Thinking-Stall Circuit Breaker & `thinking_ms` Telemetry (`harness.rs`, `trace.rs`):**
   - Record exact `thinking_ms` and `thinking_chars` on every `AttemptSpan`.
   - If a provider ignores `Off` mode and streams `> 1,500 ms` of `TurnDelta::Thought` with `0` action tokens, log `ThinkingStall` and optionally preempt via System 1.
-- **Concurrent Speculative Thought-Stream Execution (`crates/buadive-agent/src/thought_spec.rs`):**
+- **Concurrent Speculative Thought-Stream Execution (`crates/buadive-agent/src/runtime/thought_spec.rs`):**
   - Implements Skydive's concurrent `Reasoning + Actions` timeline safely in two strict tiers:
     - **Tier A — Zero-Risk Speculative Prefetch & Cursor Pre-Glide (Always ON):** Continuously scans `TurnDelta::Thought` for referenced UIA IDs (`e12`), tabs, apps, and URLs → immediately pre-verifies `e12` in UIA, pre-resolves `switch_tab`/`open_app` handles, pre-captures a dirty crop if the model remarks it needs to look closer, and **glides the visual agent cursor toward `(x, y)` without clicking** so click latency on confirmation is `0 ms`.
     - **Tier B — Guarded Reversible Pre-Dispatch (Opt-in):** For strictly reversible navigation ONLY (`open_url`, `switch_tab`, `open_app`, `focus`) — **never** `click`, `type_text`, `toggle`, `hotkey(enter/delete)`, or consequential controls — dispatches once a completed non-hedged commitment clause finishes (no `"maybe"` / `"or"` / `"wait"` / `"instead"`), and deduplicates the identical step in `ExecutionGate` when `TurnDelta::Text` completes.
@@ -93,14 +93,14 @@ flowchart TD
   - **`Dive-Ground-0.5B`** (`LFM2-VL-450M` / `FastVLM-0.5B` shootout, Q4_K_M + `mmproj`, `384×384` dirty crops + Set-of-Mark) — gives even text-only or ultra-cheap cloud LLMs instant local visual clicking.
   - **`Earlybird-29M`** (17 MB 4-bit streaming ASR from FlashCUA) — optional 80 ms audio cadence + next-word speculation (`guess`) to slash speech-to-action latency.
 - **FlashCUA Live RIL + Character-by-Character Typing:**
-  - Upgrade [ril.rs](crates/buadive-providers/src/ril.rs) to stream live character chunks during `type!"..."` into [draft_stream.rs](crates/buadive-agent/src/draft_stream.rs) and promote RIL as the native wire format of `Dive-Reflex-0.6B` and verified System 1 models.
+  - Upgrade [ril.rs](crates/buadive-providers/src/ril.rs) to stream live character chunks during `type!"..."` into [draft_stream.rs](crates/buadive-agent/src/runtime/draft_stream.rs) and promote RIL as the native wire format of `Dive-Reflex-0.6B` and verified System 1 models.
 - **First-Class Dual-Brain Settings:**
   - Promote `stuck_escalation_model` into dedicated **System 1 (Fast Reflex)** and **System 2 (Deep Planner)** slots in Settings → Model; port Linux's fast game/board controller (`linux_gameplay.rs`) cross-platform.
 
 ### Phase D5.3 — Continuous Real-Time Perception & Zero-Wait Action Pipelining
 **Target:** `<= 50 ms` p95 local inter-step overhead in Real-Time Mode; zero mid-turn compaction stalls.
 
-- **Continuous Background Observation Ring (`crates/buadive-agent/src/observer.rs`):** Async UIA/AT-SPI diff + 48-tile screen delta capture running continuously while active so the next fresh observation is already ready in `0 ms` at turn end.
+- **Continuous Background Observation Ring (`crates/buadive-agent/src/context/observer.rs`):** Async UIA/AT-SPI diff + 48-tile screen delta capture running continuously while active so the next fresh observation is already ready in `0 ms` at turn end.
 - **FlashCUA Ahead-of-Time (AoT) Context Compaction (`shrink_ahead`):** Downscale older frames to compact thumbnails asynchronously during execution/idle gaps (`~20 ms` slices) instead of mid-turn stalls.
 - **Adaptive Zero-Wait Settle & `--realtime` Profile:** Exit `settle.rs` in `0 ms` on verified UIA/pixel delta; `--realtime` flag sets `cursor_glide_ms = 0`, `steps_first`, `effort: Off`, and tick-driven re-observation for timed interfaces.
 
