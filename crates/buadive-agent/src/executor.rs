@@ -417,7 +417,13 @@ impl ToolExecutor {
                     | "wait"
             ) {
             let t0 = Instant::now();
-            let frame = capture_cv_region((window != 0).then_some(window), cv_region).ok();
+            let capture = move || capture_cv_region((window != 0).then_some(window), cv_region).ok();
+            let frame = if tool == "wait" {
+                // Let the harness receive a redirect while native capture is still running.
+                tokio::task::spawn_blocking(capture).await.ok().flatten()
+            } else {
+                capture()
+            };
             if t0.elapsed() > Duration::from_millis(85) && tool != "wait" {
                 None
             } else {
