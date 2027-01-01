@@ -332,13 +332,7 @@ impl UiSnapshot {
         ));
 
         let mut ordered: Vec<&UiNode> = self.nodes.iter().collect();
-        ordered.sort_by_key(|n| match n.layer {
-            Some(UiLayer::Menu) => 0u8,
-            Some(UiLayer::Popover) => 1,
-            Some(UiLayer::Sheet) => 2,
-            Some(UiLayer::Dialog) => 3,
-            None => 4,
-        });
+        ordered.sort_by_key(|n| layer_rank(n.layer));
 
         let mut shown = 0usize;
         for node in ordered {
@@ -350,53 +344,7 @@ impl UiSnapshot {
                 break;
             }
             let (cx, cy) = node.center();
-            let mut line = if let Some(layer) = node.layer {
-                format!("[{}] {} {} ", layer.tag(), node.id, node.role)
-            } else {
-                format!("{} {} ", node.id, node.role)
-            };
-            let name_limit = if matches!(node.role.as_str(), "text" | "item" | "link" | "edit") {
-                120
-            } else {
-                64
-            };
-            if !node.name.is_empty() {
-                line.push_str(&format!("\"{}\"", truncate_str(&node.name, name_limit)));
-            } else if !node.automation_id.is_empty() {
-                line.push_str(&format!("#{}", truncate_str(&node.automation_id, 36)));
-            } else {
-                line.push_str("\"\"");
-            }
-            if node.name.is_empty() || node.name.chars().count() <= 2 {
-                if let Some(help) = &node.help {
-                    if !help.is_empty() && !help.eq_ignore_ascii_case(&node.name) {
-                        line.push_str(&format!(" help=\"{}\"", truncate_str(help, 48)));
-                    }
-                }
-                if let Some(anc) = &node.ancestor {
-                    if !anc.is_empty() {
-                        line.push_str(&format!(" in=\"{}\"", truncate_str(anc, 36)));
-                    }
-                }
-            }
-            if let Some(dlg) = &node.dialog_title {
-                if !dlg.is_empty() {
-                    line.push_str(&format!(" dlg=\"{}\"", truncate_str(dlg, 36)));
-                }
-            }
-            if node.is_protected {
-                line.push_str(" val=\"[PROTECTED]\"");
-            } else if let Some(val) = &node.value {
-                if !val.is_empty() && val != &node.name {
-                    line.push_str(&format!(" val=\"{}\"", truncate_str(val, 64)));
-                }
-            }
-            if let Some(st) = &node.state {
-                line.push_str(&format!(" ({})", st));
-            }
-            if node.has_focus {
-                line.push_str(" *FOCUS*");
-            }
+            let mut line = node_line(node);
             line.push_str(&format!(" @({},{})", cx, cy));
             if !node.actions.is_empty() {
                 let tags: Vec<&str> = node.actions.iter().map(|a| a.short_tag()).collect();
@@ -421,6 +369,39 @@ impl UiSnapshot {
         }
 
         out
+    }
+
+    /// The screen as Dive-Vision's driver reads it: controls and messages, without window
+    /// containers, coordinates or action tags. `training/dive_vision/driver_data.py` writes
+    /// the same lines, so change both together.
+    pub fn to_driver_prompt(&self, max_nodes: usize) -> String {
+        let mut out = format!(
+            "WIN: \"{}\" ({})\n",
+            truncate_str(&self.window.title, 70),
+            self.window.process_name
+        );
+        let shown = self.driver_nodes();
+        for node in shown.iter().take(max_nodes) {
+            out.push_str(&node_line(node));
+            out.push('\n');
+        }
+        if shown.len() > max_nodes {
+            out.push_str(&format!("... (+{} more)\n", shown.len() - max_nodes));
+        }
+        if !self.below_fold.is_empty() {
+            out.push_str(&format!(
+                "[More in this dialog, out of view (scroll inside it to reach): {}]\n",
+                self.below_fold.join(", ")
+            ));
+        }
+        out
+    }
+
+    /// The nodes [`Self::to_driver_prompt`] lists, in its order.
+    pub fn driver_nodes(&self) -> Vec<&UiNode> {
+        let mut shown: Vec<&UiNode> = self.nodes.iter().filter(|n| shows_to_driver(n)).collect();
+        shown.sort_by_key(|n| layer_rank(n.layer));
+        shown
     }
 
     /// Computes a concise structural diff from a previous snapshot for real-time DOM-change steering.
@@ -588,6 +569,79 @@ impl UiSnapshot {
     }
 }
 
+fn layer_rank(layer: Option<UiLayer>) -> u8 {
+    match layer {
+        Some(UiLayer::Menu) => 0,
+        Some(UiLayer::Popover) => 1,
+        Some(UiLayer::Sheet) => 2,
+        Some(UiLayer::Dialog) => 3,
+        None => 4,
+    }
+}
+
+fn shows_to_driver(node: &UiNode) -> bool {
+    match node.role.as_str() {
+        "win" | "pane" | "doc" => false,
+        "text" | "img" => !node.name.trim().is_empty(),
+        "group" | "toolbar" | "custom" | "list" | "tree" => {
+            !node.name.trim().is_empty() && node.actions.contains(&UiAction::Invoke)
+        }
+        _ => true,
+    }
+}
+
+/// One control as a model reads it, up to its focus mark.
+fn node_line(node: &UiNode) -> String {
+    let mut line = if let Some(layer) = node.layer {
+        format!("[{}] {} {} ", layer.tag(), node.id, node.role)
+    } else {
+        format!("{} {} ", node.id, node.role)
+    };
+    let name_limit = if matches!(node.role.as_str(), "text" | "item" | "link" | "edit") {
+        120
+    } else {
+        64
+    };
+    if !node.name.is_empty() {
+        line.push_str(&format!("\"{}\"", truncate_str(&node.name, name_limit)));
+    } else if !node.automation_id.is_empty() {
+        line.push_str(&format!("#{}", truncate_str(&node.automation_id, 36)));
+    } else {
+        line.push_str("\"\"");
+    }
+    if node.name.is_empty() || node.name.chars().count() <= 2 {
+        if let Some(help) = &node.help {
+            if !help.is_empty() && !help.eq_ignore_ascii_case(&node.name) {
+                line.push_str(&format!(" help=\"{}\"", truncate_str(help, 48)));
+            }
+        }
+        if let Some(anc) = &node.ancestor {
+            if !anc.is_empty() {
+                line.push_str(&format!(" in=\"{}\"", truncate_str(anc, 36)));
+            }
+        }
+    }
+    if let Some(dlg) = &node.dialog_title {
+        if !dlg.is_empty() {
+            line.push_str(&format!(" dlg=\"{}\"", truncate_str(dlg, 36)));
+        }
+    }
+    if node.is_protected {
+        line.push_str(" val=\"[PROTECTED]\"");
+    } else if let Some(val) = &node.value {
+        if !val.is_empty() && val != &node.name {
+            line.push_str(&format!(" val=\"{}\"", truncate_str(val, 64)));
+        }
+    }
+    if let Some(st) = &node.state {
+        line.push_str(&format!(" ({})", st));
+    }
+    if node.has_focus {
+        line.push_str(" *FOCUS*");
+    }
+    line
+}
+
 pub fn truncate_str(s: &str, max_chars: usize) -> String {
     let cleaned: String = s
         .chars()
@@ -640,6 +694,42 @@ mod tests {
         assert!(snap.find_node(None, Some("1")).is_none());
         assert!(snap.find_node(None, Some("claude")).is_some());
         assert!(snap.find_node(Some("e32"), Some("desktop - claude - 213x62")).is_some());
+    }
+
+    /// `training/dive_vision/test_driver_data.py` writes the same screen, line for line.
+    #[test]
+    fn the_driver_reads_the_screen_as_its_training_data_wrote_it() {
+        let node = |id: &str, role: &str, name: &str| UiNode {
+            id: id.into(), role: role.into(), name: name.into(),
+            actions: vec![UiAction::Invoke], is_enabled: true, ..Default::default()
+        };
+        let snap = UiSnapshot {
+            window: WindowInfo { title: "Flights".into(), process_name: "chrome.exe".into(), ..Default::default() },
+            nodes: vec![
+                node("e1", "win", "Flights"),
+                node("e2", "doc", "Flights"),
+                node("e3", "text", "Flight search"),
+                UiNode { value: Some("Lahore".into()), ..node("e4", "edit", "From") },
+                UiNode { has_focus: true, ..node("e5", "edit", "To") },
+                UiNode { value: Some("1".into()), state: Some("collapsed".into()), ..node("e6", "combo", "Passengers") },
+                UiNode { state: Some("unchecked".into()), ..node("e7", "chk", "Direct flights only") },
+                node("e8", "btn", "Find flights"),
+                UiNode {
+                    layer: Some(UiLayer::Dialog), dialog_title: Some("Enable notifications?".into()),
+                    ..node("e9", "btn", "Not now")
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(snap.to_driver_prompt(60), "WIN: \"Flights\" (chrome.exe)\n\
+[dialog] e9 btn \"Not now\" dlg=\"Enable notifications?\"\n\
+e3 text \"Flight search\"\n\
+e4 edit \"From\" val=\"Lahore\"\n\
+e5 edit \"To\" *FOCUS*\n\
+e6 combo \"Passengers\" val=\"1\" (collapsed)\n\
+e7 chk \"Direct flights only\" (unchecked)\n\
+e8 btn \"Find flights\"\n");
+        assert!(snap.to_driver_prompt(2).ends_with("... (+5 more)\n"));
     }
 
     #[test]
