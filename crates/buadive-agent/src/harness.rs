@@ -2838,6 +2838,7 @@ impl AgentHarness {
                             None => (res, scope),
                         };
                         let cap_t0 = Instant::now();
+                        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
                         let capture = Capture::start(dialogue.as_ref());
                         if let Ok(shot) = buadive_cursor::capture_screenshot(res, scope, &[]) {
                             // Later click {ix,iy} refers to the newest frame the model has.
@@ -4961,6 +4962,7 @@ impl AgentHarness {
                             .map(crate::numbers::build_som_candidates)
                             .unwrap_or_default();
                         let cap_t0 = Instant::now();
+                        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
                         let capture = Capture::start(dialogue.as_ref());
                         if let Ok((shot, applied)) = buadive_cursor::capture_screenshot_with_som(
                             buadive_cursor::ScreenResolution::P360,
@@ -5901,6 +5903,7 @@ impl AgentHarness {
                             recovery_note = reason.to_string();
                             break;
                         }
+                        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
                         let capture = Capture::start(dialogue.as_ref()
                             .filter(|_| matches!(planned.tool.as_str(), "screenshot" | "snippet")));
                         self.set_status_text(format!("Step {} · {}", step, planned.tool));
@@ -7165,6 +7168,7 @@ fn is_visual_creation_batch(
     mutating_canvas_steps >= 2
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 fn capture_visual_verify_frame(
     pass: usize,
     max_passes: usize,

@@ -1,5 +1,7 @@
 //! One conversation, one desktop owner. The answer worker sees only a snapshot.
 //! Its output is text, never a plan, and only the harness writes session.json.
+// Screenshots are attached to answers only on Linux.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_variables))]
 use crate::{AgentHarness, SessionTurn, harness::InputKind, session_chain::Transcript};
 use buadive_core::steer::task_question as informational;
 use buadive_core::{
