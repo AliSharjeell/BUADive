@@ -217,8 +217,18 @@ impl AgentRunOutcome {
     }
 }
 
+/// Emitted only after the harness accepts input, never for raw ASR revisions or DOM changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputKind {
+    Initial,
+    FollowUp,
+    Queued,
+}
+
 #[derive(Clone)]
 pub struct AgentHarness {
+    pub(crate) on_input: crate::dialogue::InputListener,
+    pub on_reply: Option<crate::dialogue::Speak>,
     /// Keep an explicit CLI effort fixed, including during recovery and image turns.
     pub fixed_effort: bool,
     pub providers: ProviderEngine,
@@ -258,6 +268,8 @@ impl AgentHarness {
             hub,
             live_status: Arc::new(RwLock::new(LiveStatus::default())),
             fixed_effort: false,
+            on_input: Default::default(),
+            on_reply: None,
             dom_watch_flag: None,
             preparer: SessionPreparer::new(),
             verifier: VerificationTracker::new(),
@@ -650,6 +662,9 @@ impl AgentHarness {
                 format!("Started ({} · {})", cfg.provider.short_name(), cfg.model), format!("Goal: {}", input.text))
         };
         self.traces.push_event(&run_id, event);
+        use crate::dialogue::Capture;
+        let mut dialogue = crate::dialogue::Dialogue::start(self, &cfg, &run_id, resume.map(|p| &p.transcript));
+        self.accepted_input(InputKind::Initial, &input);
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!
@@ -792,6 +807,7 @@ impl AgentHarness {
                         monotonic_ms: Some(started.elapsed().as_millis() as u64),
                     },
                 );
+                Capture::start(dialogue.as_ref()).finish(&crop);
                 pending_images.push(crop);
             }
         }
@@ -1013,6 +1029,7 @@ impl AgentHarness {
                 }
                 let mut restore = None;
                 if let Change::Interrupt(next) | Change::Replace(next) = &change {
+                    self.accepted_input(InputKind::FollowUp, next);
                     if next.is_final {
                         pending.retain(|old| {
                             !agenda::retires_game(&old.input.text, &next.text)
@@ -1334,6 +1351,10 @@ impl AgentHarness {
                 if chosen.as_ref() != Some(&model_choice(&settings)) {
                     chosen = Some(model_choice(&settings));
                     switched_mid_task = true;
+                    // Never send the next account's observations to the previous one.
+                    if let Some(mut chat) = dialogue.take() {
+                        chat.merge(self, &mut transcript, &mut prior_history, &mut total_history_turns, &mut String::new());
+                    }
                     if used_provider && !needs_session {
                         if let Some(notes) = self.write_notes(live.as_ref(), context_fill, &input.text, &last_action_report).await {
                             transcript.notes(&notes);
@@ -1352,6 +1373,7 @@ impl AgentHarness {
                     account = cfg.account_id(&cfg.provider);
                     providers = self.providers.for_account(account).with_cli_isolation(cfg.cli_isolation_enabled());
                     model_signature = signature(&cfg, account);
+                    dialogue = crate::dialogue::Dialogue::start(self, &cfg, &run_id, Some(&transcript));
                     model_label = cfg.model_pill_label();
                     (max_turns_per_session, precompact_turn) = turn_limits(&cfg.provider);
                     model_ready = cfg.saves_model_requests() || providers.is_ready_cached(&cfg.provider, cfg.api(),
@@ -2159,7 +2181,9 @@ impl AgentHarness {
                                     break None;
                                 }
                                 Some(ev) = next_user_intent(steer_rx, &input) => {
-                                    if consume_unchanged_end(&mut input, &ev) {
+                                    if agenda::is_stale_revision(&input, &ev)
+                                        || self.queue_follow_up(&run_id, step, &mut pending, &input, &ev)
+                                        || self.seal_input(&mut input, &ev) {
                                         continue;
                                     }
                                     if let Some(change) = agenda::route(&input, &ev) {
@@ -2320,7 +2344,9 @@ impl AgentHarness {
                             let mut redirected = false;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
-                                    if consume_unchanged_end(&mut input, &ev) {
+                                    if agenda::is_stale_revision(&input, &ev)
+                                        || self.queue_follow_up(&run_id, step, &mut pending, &input, &ev)
+                                        || self.seal_input(&mut input, &ev) {
                                         continue;
                                     }
                                     if let Some(change) = agenda::route(&input, &ev) {
@@ -2656,6 +2682,7 @@ impl AgentHarness {
                     c.hide();
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                let capture = Capture::start(dialogue.as_ref());
                 if let Some((img, w, h, enc_ms, note, detail)) =
                     capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
                 {
@@ -2677,6 +2704,7 @@ impl AgentHarness {
                     );
                     verification_frame = true;
                     auto_shot_note = format!("{}\n", note);
+                    capture.finish(&img);
                     pending_images.push(img);
                     self.set_status_text(format!(
                         "Step {} · Visual verify ({}/{})",
@@ -2771,6 +2799,7 @@ impl AgentHarness {
                             None => (res, scope),
                         };
                         let cap_t0 = Instant::now();
+                        let capture = Capture::start(dialogue.as_ref());
                         if let Ok(shot) = buadive_cursor::capture_screenshot(res, scope, &[]) {
                             // Later click {ix,iy} refers to the newest frame the model has.
                             *self.executor.last_shot.lock() = Some(crate::executor::ShotTransform {
@@ -2826,10 +2855,12 @@ impl AgentHarness {
                                     monotonic_ms: Some(started.elapsed().as_millis() as u64),
                                 },
                             );
-                            pending_images.push(ChatImage {
+                            let img = ChatImage {
                                 mime_type: shot.mime_type,
                                 base64_data: shot.base64_data,
-                            });
+                            };
+                            capture.finish(&img);
+                            pending_images.push(img);
                         }
                     }
                 }
@@ -3551,6 +3582,10 @@ impl AgentHarness {
                 turn_prompt.push_str(&lazy_addendum);
                 turn_prompt.push('\n');
             }
+            if let Some(chat) = &mut dialogue {
+                chat.merge(self, &mut transcript, &mut prior_history, &mut total_history_turns, &mut turn_prompt);
+                chat.observe(&transcript);
+            }
             let req = TurnRequest {
                 system_prompt: if native_form {
                     crate::prompt::controls_prompt().to_string()
@@ -4126,7 +4161,7 @@ impl AgentHarness {
                                 }
                                 let unchanged_end = {
                                     let was_final = input.is_final;
-                                    let end = consume_unchanged_end(&mut input, &ev);
+                                    let end = self.seal_input(&mut input, &ev);
                                     if end && (was_final || !input.is_final) {
                                         continue;
                                     }
@@ -4706,6 +4741,7 @@ impl AgentHarness {
                             c.hide();
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        let capture = Capture::start(dialogue.as_ref());
                         if let Some((img, w, h, enc_ms, note, detail)) =
                             capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
                         {
@@ -4726,6 +4762,7 @@ impl AgentHarness {
                                 },
                             );
                             pending_images.clear();
+                            capture.finish(&img);
                             pending_images.push(img);
                             verification_frame = true;
                             recovery_note = note;
@@ -4847,6 +4884,7 @@ impl AgentHarness {
                             .map(crate::numbers::build_som_candidates)
                             .unwrap_or_default();
                         let cap_t0 = Instant::now();
+                        let capture = Capture::start(dialogue.as_ref());
                         if let Ok((shot, applied)) = buadive_cursor::capture_screenshot_with_som(
                             buadive_cursor::ScreenResolution::P360,
                             buadive_cursor::ScreenshotScope::Window,
@@ -4879,10 +4917,12 @@ impl AgentHarness {
                                 },
                             );
                             pending_images.clear();
-                            pending_images.push(ChatImage {
+                            let img = ChatImage {
                                 mime_type: shot.mime_type,
                                 base64_data: shot.base64_data,
-                            });
+                            };
+                            capture.finish(&img);
+                            pending_images.push(img);
                             recovery_note = format!(
                                 "[VISUAL CHECK BEFORE CLAIMING MISSING]: You claimed a requested document or control was not on screen without checking the live pixels. Inspect this 360p screenshot ({}x{}, origin=({},{}), orig={}x{}) and the refreshed 160-node DOM{}. If the item IS visible on screen, click/download it now using its UIA id, Set-of-Mark number, or exact coordinates!",
                                 shot.img_width,
@@ -5298,7 +5338,7 @@ impl AgentHarness {
                                 {
                                     continue;
                                 }
-                                if consume_unchanged_end(&mut input, &ev) {
+                                if self.seal_input(&mut input, &ev) {
                                     continue;
                                 }
                                 if is_explicit_correction(&ev.text) {
@@ -5423,6 +5463,7 @@ impl AgentHarness {
                                     c.hide();
                                 }
                                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                                let capture = Capture::start(dialogue.as_ref());
                                 if let Some((img, w, h, enc_ms, note, detail)) = capture_visual_verify_frame(
                                     verify_passes,
                                     MAX_VISUAL_VERIFY_PASSES,
@@ -5444,6 +5485,7 @@ impl AgentHarness {
                                         },
                                     );
                                     pending_images.clear();
+                                    capture.finish(&img);
                                     pending_images.push(img);
                                     verification_frame = true;
                                     recovery_note = note;
@@ -5765,6 +5807,8 @@ impl AgentHarness {
                             recovery_note = reason.to_string();
                             break;
                         }
+                        let capture = Capture::start(dialogue.as_ref()
+                            .filter(|_| matches!(planned.tool.as_str(), "screenshot" | "snippet")));
                         self.set_status_text(format!("Step {} · {}", step, planned.tool));
                         {
                             let mut st = self.live_status.write();
@@ -5865,7 +5909,9 @@ impl AgentHarness {
                                         break None;
                                     }
                                     Some(ev) = next_user_intent(steer_rx, &input) => {
-                                        if consume_unchanged_end(&mut input, &ev) {
+                                        if agenda::is_stale_revision(&input, &ev)
+                                            || self.queue_follow_up(&run_id, step, &mut pending, &input, &ev)
+                                            || self.seal_input(&mut input, &ev) {
                                             continue;
                                         }
                                         if is_watch_tool {
@@ -5905,6 +5951,15 @@ impl AgentHarness {
                         let Some(exec_res) = exec_res else {
                             break;
                         };
+                        // Publish the tool result before planner-side image deduplication.
+                        if let Some(image) = exec_res.as_ref().ok()
+                            .filter(|exec| !exec.aborted_by_user)
+                            .and_then(|exec| exec.attached_image.as_ref())
+                        {
+                            capture.finish(image);
+                        } else {
+                            drop(capture);
+                        }
                         match exec_res {
                             Ok(mut exec) => {
                                 #[cfg(target_os = "linux")]
@@ -6359,6 +6414,12 @@ impl AgentHarness {
         }
 
         let total_ms = started.elapsed().as_millis() as u64;
+        // Seal outstanding questions only after desktop work has finished. The main
+        // transcript has one writer across concurrent replies and checkpoints.
+        if let Some(chat) = &mut dialogue {
+            chat.finish().await;
+            chat.merge(self, &mut transcript, &mut prior_history, &mut total_history_turns, &mut String::new());
+        }
         // D4.4 §1: NEVER blindly promote Executed -> Verified merely from a model summary!
         // Only mark Verified when an actual observed effect confirmed the mutation (or when
         // no mutating desktop action occurred, e.g. read-only answers / list_apps).
@@ -6646,6 +6707,26 @@ impl AgentHarness {
         }
     }
 
+    fn accepted_input(&self, kind: InputKind, event: &SteerEvent) {
+        if let Some(callback) = self.on_input.lock().as_ref()
+            && !self.hub.is_cancelled()
+            && event.is_user_intent()
+            && !event.text.trim().is_empty()
+            && !agenda::is_standalone_acknowledgment(&event.text)
+        {
+            callback(kind, event);
+        }
+    }
+
+    fn seal_input(&self, input: &mut SteerEvent, ev: &SteerEvent) -> bool {
+        let was_final = input.is_final;
+        let consumed = consume_unchanged_end(input, ev);
+        if consumed && !was_final && input.is_final {
+            self.accepted_input(InputKind::FollowUp, input);
+        }
+        consumed
+    }
+
     fn queue_follow_up(&self, run_id: &str, step: usize, pending: &mut Vec<Paused>,
         input: &SteerEvent, ev: &SteerEvent) -> bool {
         if let Some(goal) = agenda::queued_goal(input, ev) {
@@ -6661,6 +6742,7 @@ impl AgentHarness {
                     window: None, verify: false, passes: 0, round: 0, created_at: Instant::now(),
                 });
                 self.live_status.write().set_paused_tasks(pending);
+                self.accepted_input(InputKind::Queued, ev);
                 self.traces.push_event(run_id, TraceEvent::new(step,
                     TraceEventKind::WordSteer, "Queued follow-up", goal));
             }
@@ -6684,7 +6766,7 @@ impl AgentHarness {
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
                 // D4.1 §3: Unchanged UtteranceEnd marks speech final without duplicating goal/notes!
-                if consume_unchanged_end(input, ev) {
+                if self.seal_input(input, ev) {
                     return;
                 }
                 // D4.2: Never append standalone courtesy acknowledgments ("Thank you.", "Nice")
@@ -6692,6 +6774,7 @@ impl AgentHarness {
                 if agenda::is_standalone_acknowledgment(&ev.text) {
                     return;
                 }
+                self.accepted_input(InputKind::FollowUp, ev);
                 apply_cumulative_voice_update(input, committed_prefix, ev);
                 self.traces.update_goal(run_id, &input.text);
                 self.live_status.write().goal = input.text.clone();

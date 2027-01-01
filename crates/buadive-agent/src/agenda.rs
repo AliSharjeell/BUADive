@@ -1136,6 +1136,14 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         .or_else(|| text.strip_prefix("also, "))
         .or_else(|| text.strip_prefix("and "))
     {
+        // Explicitly linked work belongs in the same goal. Interrupting here
+        // would hide the original constraints and start the paused-task timer.
+        if rest.split(['.', '!', ',', ';']).any(|clause| matches!(clause.trim(),
+            "keep working on both" | "continue both" | "do both" | "finish both"
+            | "keep both tasks running" | "continue the original task"
+        )) {
+            return None;
+        }
         if ["open ", "launch ", "switch to ", "look up ", "search for "]
             .iter()
             .any(|prefix| rest.starts_with(prefix))
@@ -1214,6 +1222,17 @@ mod tests {
         assert_eq!(pending, ["draw a house"]);
         for request in ["why did you close Tetris?", "don't stop playing", "close my email"] {
             assert!(!retires_game(&first.text, request));
+        }
+    }
+
+    #[test]
+    fn explicit_joint_work_refines_the_goal_but_independent_launches_interrupt() {
+        let goal = SteerEvent::text_final("Create a new design without templates", 6).in_session(1);
+        let linked = SteerEvent::text_final("Also open Writer. Keep working on both. Save the notes.", 10).in_session(2);
+        assert!(route(&goal, &linked).is_none());
+        assert!(route(&goal, &voice(3, "Also search for examples, do both")).is_none());
+        for text in ["Also open Writer", "Also open Writer. Don't do both."] {
+            assert!(matches!(route(&goal, &voice(3, text)), Some(Change::Interrupt(_))));
         }
     }
 

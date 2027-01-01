@@ -1,0 +1,251 @@
+//! Linux spoken feedback. Only accepted user turns and published replies reach the speaker.
+use anyhow::{Context, Result};
+use buadive_agent::{AgentHarness, AgentRunOutcome};
+use buadive_core::{SteeringHub, VoiceFeedbackMode};
+use buadive_voice::{SpeechFeedbackGuard, VoiceEngine, kokoro::Kokoro, play_kokoro};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot};
+
+fn pack() -> Result<std::path::PathBuf> {
+    Ok(crate::install::models_folder()?.join("kokoro"))
+}
+
+pub fn installed() -> bool {
+    pack().is_ok_and(|root| {
+        [
+            "kokoro-v1.0.int8.onnx",
+            "am_michael.f32",
+            "config.json",
+            buadive_core::paths::ONNX_LIB,
+        ]
+        .iter()
+        .all(|name| root.join(name).is_file())
+    })
+}
+
+// Never read back a trailing offer, a follow-up question or an unbounded transcript.
+fn brief(summary: &str, success: bool, mode: VoiceFeedbackMode) -> Option<&str> {
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return None;
+    }
+    if !success {
+        return Some("I couldn't finish that.");
+    }
+    let end = summary
+        .char_indices()
+        .find_map(|(i, ch)| {
+            let end = i + ch.len_utf8();
+            match ch {
+                '\n' | '!' | '?' => Some(end),
+                '.' if summary[end..].starts_with(char::is_whitespace) => Some(end),
+                _ => None,
+            }
+        })
+        .unwrap_or(summary.len());
+    let sentence = summary[..end].trim();
+    if sentence.ends_with('?') {
+        return Some("I need your input.");
+    }
+    let limit = match mode {
+        VoiceFeedbackMode::Brief => 90,
+        VoiceFeedbackMode::Conversational => 150,
+        VoiceFeedbackMode::Silent => return None,
+    };
+    if sentence.chars().count() > limit || sentence.contains("://") || sentence.contains('`') {
+        return Some("The details are on screen.");
+    }
+    Some(sentence)
+}
+
+enum Message {
+    Speak {
+        text: String,
+        epoch: u64,
+        generation: u64,
+        queued: Instant,
+        interim: bool,
+    },
+    Drain(oneshot::Sender<()>),
+}
+
+#[derive(Clone)]
+pub struct Speaker {
+    guard: SpeechFeedbackGuard,
+    hub: SteeringHub,
+    generation: Arc<AtomicU64>,
+    tx: mpsc::Sender<Message>,
+}
+
+impl Speaker {
+    pub fn attach(
+        harness: &mut AgentHarness,
+        guard: SpeechFeedbackGuard,
+        voice: Option<VoiceEngine>,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::channel(4);
+        let hub = harness.hub.clone();
+        let speaker = Self {
+            guard: guard.clone(),
+            hub: hub.clone(),
+            generation: Arc::default(),
+            tx,
+        };
+        let generation = speaker.generation.clone();
+        let listener = speaker.clone();
+        harness.on_reply = Some(Arc::new(move |text| {
+            listener.stop();
+            listener.enqueue(text, true);
+        }));
+        let result = std::thread::Builder::new()
+            .name("buadive-kokoro".into())
+            .spawn(move || {
+                let mut model = None;
+                while let Some(message) = rx.blocking_recv() {
+                    let (text, epoch, id, queued, interim) = match message {
+                        Message::Speak {
+                            text,
+                            epoch,
+                            generation,
+                            queued,
+                            interim,
+                        } => (text, epoch, generation, queued, interim),
+                        Message::Drain(done) => {
+                            let _ = done.send(());
+                            continue;
+                        }
+                    };
+                    let stale = || {
+                        id != generation.load(Ordering::Acquire)
+                            || epoch != hub.cancel_epoch()
+                            || hub.is_cancelled()
+                            || guard.mode() == VoiceFeedbackMode::Silent
+                    };
+                    if stale() {
+                        continue;
+                    }
+                    // Keep the microphone available during model load and inference.
+                    let synthesized = (|| -> Result<Vec<i16>> {
+                        if model.is_none() {
+                            model = Some(Kokoro::load(&pack()?)?);
+                        }
+                        let samples = model
+                            .as_mut()
+                            .context("Missing Kokoro session")?
+                            .synthesize(&text)?;
+                        anyhow::ensure!(!samples.is_empty(), "Kokoro returned no samples");
+                        Ok(samples)
+                    })();
+                    let samples = match synthesized {
+                        Ok(samples) => samples,
+                        Err(e) => {
+                            tracing::warn!("Kokoro synthesis failed: {e:#}");
+                            continue;
+                        }
+                    };
+                    if stale() || guard.begin_utterance(&text, 0).is_none() {
+                        continue;
+                    }
+                    if !stale() {
+                        if let Some(voice) = &voice {
+                            voice.monitor_feedback();
+                            crate::notch::wake();
+                        }
+                        tracing::info!(
+                            interim,
+                            ready_ms = queued.elapsed().as_millis() as u64,
+                            samples = samples.len(),
+                            "Kokoro playback"
+                        );
+                        if let Err(e) = play_kokoro(samples, guard.clone()) {
+                            tracing::warn!("Kokoro playback failed: {e:#}");
+                        }
+                    }
+                    guard.finish_utterance();
+                    if voice.is_some() {
+                        crate::notch::wake();
+                    }
+                }
+            });
+        if let Err(e) = result {
+            tracing::warn!("Could not start Kokoro: {e}");
+        }
+        speaker
+    }
+
+    fn enqueue(&self, text: &str, interim: bool) {
+        if self.guard.mode() == VoiceFeedbackMode::Silent || self.hub.is_cancelled() {
+            return;
+        }
+        let message = Message::Speak {
+            text: text.to_owned(),
+            epoch: self.hub.cancel_epoch(),
+            generation: self.generation.load(Ordering::Acquire),
+            queued: Instant::now(),
+            interim,
+        };
+        if self.tx.try_send(message).is_err() {
+            tracing::warn!("Kokoro queue unavailable");
+        }
+    }
+
+    pub fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.guard.cancel_on_barge_in();
+    }
+
+    pub fn complete(&self, harness: &AgentHarness, outcome: &AgentRunOutcome) {
+        let live = harness.status();
+        if live.output_updated_at.is_some()
+            && !live.output_quiet
+            && let Some(line) = brief(&live.output_text, outcome.success, self.guard.mode())
+        {
+            self.enqueue(line, false);
+        }
+    }
+
+    pub async fn drain(&self) {
+        let (tx, rx) = oneshot::channel();
+        let wait = async {
+            if self.tx.send(Message::Drain(tx)).await.is_ok() {
+                let _ = rx.await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(24), wait)
+            .await
+            .is_err()
+        {
+            self.stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_questions_and_no_false_success_on_failures() {
+        let brief = |s, ok| super::brief(s, ok, VoiceFeedbackMode::Conversational);
+        assert_eq!(
+            brief("Saved notes.odt. Read it?", true),
+            Some("Saved notes.odt.")
+        );
+        assert_eq!(
+            super::brief(&"x".repeat(91), true, VoiceFeedbackMode::Brief),
+            Some("The details are on screen.")
+        );
+        assert_eq!(
+            brief("Saved the document. Do you want me to read it?", true),
+            Some("Saved the document.")
+        );
+        assert_eq!(brief("Which account?", true), Some("I need your input."));
+        assert_eq!(brief("Saved.", false), Some("I couldn't finish that."));
+        assert_eq!(brief("", true), None);
+    }
+}

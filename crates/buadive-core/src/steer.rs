@@ -479,10 +479,13 @@ pub fn pointing_question(request: &str) -> bool {
 
 type PointReader = dyn Fn(&str) -> Option<(i32, i32, isize)> + Send + Sync;
 
+type QuestionHandler = Arc<dyn Fn(&SteerEvent) -> bool + Send + Sync>;
+
 /// Coordinates real-time mid-flight steers and instant emergency abort across UI, Voice, UIA, and Agent.
 #[derive(Clone)]
 pub struct SteeringHub {
     point_reader: Option<Arc<PointReader>>,
+    question_handler: Arc<parking_lot::RwLock<Option<QuestionHandler>>>,
     tx: broadcast::Sender<SteerEvent>,
     app_tx: broadcast::Sender<AppCommand>,
     cancel_flag: Arc<AtomicBool>,
@@ -510,6 +513,7 @@ impl SteeringHub {
         let (app_tx, _) = broadcast::channel(16);
         Self {
             point_reader: None,
+            question_handler: Default::default(),
             tx,
             app_tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -535,7 +539,19 @@ impl SteeringHub {
         self
     }
 
+    /// An active conversation may consume questions without invalidating the current plan.
+    pub fn set_question_handler(&self, handler: Option<QuestionHandler>) {
+        *self.question_handler.write() = handler;
+    }
+
     pub fn send(&self, mut event: SteerEvent) {
+        if event.is_user_intent()
+            && matches!(event.signal, SteerSignal::Speech | SteerSignal::UtteranceEnd)
+            && !self.is_cancelled()
+            && self.question_handler.read().as_ref().is_some_and(|ask| ask(&event))
+        {
+            return;
+        }
         if event.is_user_intent() && event.text_changed && event.pointer.is_none() {
             event.pointer = self.point_reader.as_ref().and_then(|read| read(&event.text));
         }
@@ -784,4 +800,25 @@ fn casual_pointing_and_unrelated_requests() {
     ] {
         assert!(!pointing_question(text), "{text}");
     }
+}
+
+#[test]
+fn chat_does_not_steer_or_suppress_stop_and_commands() {
+    let hub = SteeringHub::new();
+    let mut rx = hub.subscribe();
+    let generation = hub.intent_generation();
+    hub.set_question_handler(Some(Arc::new(|ev| ev.text.starts_with("What"))));
+    hub.send(SteerEvent::text_partial("What colour is", "is", 3));
+    hub.send(SteerEvent::text_final("What colour is it?", 4));
+    assert!(rx.is_empty());
+    assert_eq!(hub.intent_generation(), generation);
+    assert!(!hub.is_paused());
+    hub.send(SteerEvent::text_final("Open Writer", 2));
+    assert_eq!(rx.try_recv().unwrap().text, "Open Writer");
+    hub.request_cancel();
+    assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::Stop);
+    hub.set_question_handler(None);
+    hub.reset_for_run();
+    hub.send(SteerEvent::text_final("What changed?", 2));
+    assert_eq!(rx.try_recv().unwrap().text, "What changed?");
 }

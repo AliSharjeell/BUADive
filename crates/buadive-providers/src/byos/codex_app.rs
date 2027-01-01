@@ -59,6 +59,7 @@ fn warm_thread_drops_unbound_and_previous_turn_events() {
 /// BUA Dive's compact `SYSTEM_PROMPT`, streams live deltas, and supports instant `turn/interrupt`.
 pub struct WarmCodexClient {
     pub(crate) isolated: bool,
+    answer_only: bool,
     prefer_ultrafast: bool,
     cwd: PathBuf,
     stdin: Arc<Mutex<ChildStdin>>,
@@ -111,6 +112,13 @@ impl WarmCodexClient {
             "-c", "skills.include_instructions=false",
         ]).await?;
         client.isolated = true;
+        Ok(client)
+    }
+
+    /// Separate transport because each client owns one active turn and cancellation slot.
+    pub async fn connect_for_answers(account: Option<uuid::Uuid>) -> Result<Self> {
+        let mut client = Self::connect_isolated(account).await?;
+        client.answer_only = true;
         Ok(client)
     }
 
@@ -396,6 +404,7 @@ impl WarmCodexClient {
 
         let client = Self {
             isolated: false,
+            answer_only: false,
             prefer_ultrafast: std::env::var("BUADIVE_CODEX_ULTRAFAST").as_deref() == Ok("1"),
             cwd,
             stdin,
@@ -535,6 +544,14 @@ impl WarmCodexClient {
                 self.request("skills/list", json!({"cwds": [&self.cwd], "forceReload": true}), timeout)
             )?;
             params["config"] = isolated_thread_config(&config, &skills)?;
+            if self.answer_only {
+                params["baseInstructions"] = json!(system_prompt);
+                for key in ["features.shell_tool", "features.unified_exec", "features.multi_agent",
+                    "features.multi_agent_v2", "features.js_repl", "features.apply_patch_freeform"] {
+                    params["config"][key] = json!(false);
+                }
+                params["config"]["web_search"] = json!("disabled");
+            }
         }
         let resp = self
             .request("thread/start", params, Duration::from_secs(20))

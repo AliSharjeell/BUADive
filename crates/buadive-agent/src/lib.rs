@@ -8,6 +8,7 @@ mod linux_blocks;
 mod linux_gameplay;
 mod search;
 mod agenda;
+mod dialogue;
 mod route_watch;
 mod local;
 #[cfg(target_os = "linux")]

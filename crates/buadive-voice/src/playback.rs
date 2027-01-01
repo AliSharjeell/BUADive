@@ -1,4 +1,4 @@
-//! Bounded 16 kHz mono speech stream. The audio callback never waits for Piper.
+//! Bounded mono speech stream. The audio callback never waits for inference.
 use crate::SpeechFeedbackGuard;
 use anyhow::{anyhow, bail, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -9,16 +9,18 @@ use tokio::sync::mpsc::{error::TryRecvError, Receiver};
 struct Samples {
     incoming: Receiver<Vec<i16>>,
     block: std::vec::IntoIter<i16>,
+    source_rate: u32,
     phase: u64,
     left: f32,
     right: f32,
 }
 
 impl Samples {
-    fn new(incoming: Receiver<Vec<i16>>, rate: u32) -> Self {
+    fn new(incoming: Receiver<Vec<i16>>, rate: u32, source_rate: u32) -> Self {
         Self {
             incoming,
             block: Vec::new().into_iter(),
+            source_rate,
             phase: u64::from(rate),
             left: 0.,
             right: 0.,
@@ -36,20 +38,32 @@ impl Samples {
             self.phase -= rate;
         }
         let sample = self.left + (self.right - self.left) * self.phase as f32 / rate as f32;
-        self.phase += 16_000;
+        self.phase += u64::from(self.source_rate);
         Ok(sample)
     }
 }
 
 pub fn play_speech(incoming: Receiver<Vec<i16>>, guard: SpeechFeedbackGuard) -> Result<()> {
+    play_at_rate(incoming, guard, 16_000)
+}
+
+#[cfg(target_os = "linux")]
+pub fn play_kokoro(pcm: Vec<i16>, guard: SpeechFeedbackGuard) -> Result<()> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.try_send(pcm)?;
+    drop(tx);
+    play_at_rate(rx, guard, 24_000)
+}
+
+fn play_at_rate(incoming: Receiver<Vec<i16>>, guard: SpeechFeedbackGuard, source_rate: u32) -> Result<()> {
     let device = cpal::default_host()
         .default_output_device()
         .ok_or_else(|| anyhow!("No audio output device"))?;
     let config = device.default_output_config()?;
     match config.sample_format() {
-        cpal::SampleFormat::F32 => play::<f32>(device, config.into(), incoming, guard),
-        cpal::SampleFormat::I16 => play::<i16>(device, config.into(), incoming, guard),
-        cpal::SampleFormat::U16 => play::<u16>(device, config.into(), incoming, guard),
+        cpal::SampleFormat::F32 => play::<f32>(device, config.into(), incoming, guard, source_rate),
+        cpal::SampleFormat::I16 => play::<i16>(device, config.into(), incoming, guard, source_rate),
+        cpal::SampleFormat::U16 => play::<u16>(device, config.into(), incoming, guard, source_rate),
         format => bail!("Unsupported audio output: {format}"),
     }
 }
@@ -59,10 +73,11 @@ fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(
     config: cpal::StreamConfig,
     incoming: Receiver<Vec<i16>>,
     guard: SpeechFeedbackGuard,
+    source_rate: u32,
 ) -> Result<()> {
     let channels = config.channels as usize;
     let rate = config.sample_rate.0;
-    let mut samples = Samples::new(incoming, rate);
+    let mut samples = Samples::new(incoming, rate, source_rate);
     let (done, rx) = mpsc::sync_channel(1);
     let failed = done.clone();
     let mut ended = false;
@@ -109,7 +124,7 @@ fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(
 #[test]
 fn interpolation_survives_a_gap_between_blocks() {
     let (tx, rx) = tokio::sync::mpsc::channel(2);
-    let mut samples = Samples::new(rx, 32000);
+    let mut samples = Samples::new(rx, 32000, 16000);
     assert_eq!(samples.next(32000), Err(TryRecvError::Empty));
     tx.try_send(vec![16384]).unwrap();
     assert_eq!(samples.next(32000), Ok(0.));
@@ -120,4 +135,13 @@ fn interpolation_survives_a_gap_between_blocks() {
     assert_eq!(samples.next(32000), Ok(0.5));
     assert_eq!(samples.next(32000), Ok(0.25));
     assert_eq!(samples.next(32000), Err(TryRecvError::Disconnected));
+}
+
+#[test]
+fn kokoro_plays_at_its_native_rate() {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.try_send(vec![1; 240]).unwrap();
+    drop(tx);
+    let mut samples = Samples::new(rx, 48_000, 24_000);
+    assert_eq!(std::iter::from_fn(|| samples.next(48_000).ok()).count(), 480);
 }

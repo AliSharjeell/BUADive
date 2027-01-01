@@ -1144,8 +1144,8 @@ impl CompanionState {
     #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
     fn read_replies(&mut self, enabled: bool) {
         #[cfg(target_os = "linux")]
-        if enabled && !std::path::Path::new(crate::tts::ESPEAK).is_file() {
-            self.toast = Some(tr(self.lang(), "Install espeak-ng to read replies aloud.").into());
+        if enabled && !crate::tts::installed() {
+            self.toast = Some(tr(self.lang(), "Install the Kokoro voice pack to enable spoken replies.").into());
             return;
         }
         use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
@@ -2971,9 +2971,9 @@ mod tests {
             rt.frame(0.3);
             rt.click("sw-read-replies");
             #[cfg(target_os = "linux")]
-            if !std::path::Path::new(crate::tts::ESPEAK).is_file() {
+            if !crate::tts::installed() {
                 assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
-                assert!(rt.state.toast.as_deref().unwrap().contains("espeak-ng"));
+                assert!(rt.state.toast.as_deref().unwrap().contains("Kokoro"));
                 return;
             }
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
