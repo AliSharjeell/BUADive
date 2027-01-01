@@ -6,7 +6,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("PROFILE").as_deref() == Ok("debug")
     {
-        println!("cargo:rustc-link-arg-bin=buadive=/STACK:8388608");
+        // MSVC and MinGW linkers spell the option differently.
+        let stack = match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+            Ok("msvc") => "/STACK:8388608",
+            _ => "-Wl,--stack,8388608",
+        };
+        println!("cargo:rustc-link-arg-bin=buadive={stack}");
     }
     let source = "../../assets/logo.png";
     println!("cargo:rerun-if-changed={source}");
