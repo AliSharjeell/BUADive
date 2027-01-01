@@ -783,6 +783,20 @@ fn find_handy_q8_nemotron() -> Option<String> {
     None
 }
 
+/// True when a base URL points at this computer (Ollama, LM Studio and the like).
+pub fn is_local_url(url: &str) -> bool {
+    let Some((_, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "::1")
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ByokConfig {
     #[serde(default, skip_serializing)]
@@ -1104,6 +1118,17 @@ impl AppConfig {
     /// still being spoken.
     pub fn saves_model_requests(&self) -> bool {
         self.provider == ProviderKind::GeminiByok && self.api().gemini_free_key
+    }
+
+    /// How long a successful model check holds before the next one. A server on this computer is
+    /// checked at most hourly: each check is a request it has to queue, and it can push the
+    /// conversation out of its prompt cache.
+    pub fn readiness_ttl(&self) -> std::time::Duration {
+        let mut secs = self.readiness_ttl_secs.max(15);
+        if self.provider == ProviderKind::OpenAiByok && is_local_url(&self.api().openai_base_url) {
+            secs = secs.max(3600);
+        }
+        std::time::Duration::from_secs(secs)
     }
 
     /// The model that takes over single turns of complex or stuck tasks. Empty when there is none.
@@ -1534,6 +1559,12 @@ mod tests {
         assert!(!cfg.saves_model_requests());
         cfg.stuck_escalation_model = "deep-model".into();
         assert_eq!(cfg.strong_model(), "deep-model");
+
+        assert_eq!(cfg.readiness_ttl().as_secs(), 120);
+        cfg.api_mut().openai_base_url = "http://127.0.0.1:1234/v1".into();
+        assert_eq!(cfg.readiness_ttl().as_secs(), 3600);
+        cfg.api_mut().openai_base_url = "https://api.example.com/v1".into();
+        assert_eq!(cfg.readiness_ttl().as_secs(), 120);
     }
 
     #[test]
