@@ -763,6 +763,7 @@ pub fn is_browser_process(process_name: &str) -> bool {
         return [
             "dia", "google chrome", "google chrome canary", "chromium", "microsoft edge", "arc",
             "brave browser", "firefox", "opera", "vivaldi", "zen", "safari", "orion",
+            "yandex", "Яндекс Браузер",
         ]
         .contains(&p.as_str());
     }
@@ -779,6 +780,17 @@ pub fn is_browser_process(process_name: &str) -> bool {
     ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
         .iter()
         .any(|k| p.contains(k))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mac_browser_app_names() {
+    for name in ["Yandex", "Яндекс Браузер", "Google Chrome", "Safari"] {
+        assert!(is_browser_process(name), "{name}");
+    }
+    for name in ["Yandex Disk", "Obsidian"] {
+        assert!(!is_browser_process(name), "{name}");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
