@@ -1114,7 +1114,7 @@ fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
 fn parse_vk(key: &str) -> Option<VIRTUAL_KEY> {
     match key {
         "ctrl" | "control" => Some(VK_CONTROL),
-        "alt" | "menu" => Some(VK_MENU),
+        "alt" | "option" | "opt" | "menu" => Some(VK_MENU),
         "shift" => Some(VK_SHIFT),
         "win" | "super" | "meta" | "lwin" => Some(VK_LWIN),
         "enter" | "return" => Some(VK_RETURN),
@@ -1304,6 +1304,7 @@ mod tests {
         assert_eq!(parse_hotkey_vks("ctrl++").unwrap(), vec![VK_CONTROL, VK_OEM_PLUS]);
         assert_eq!(parse_hotkey_vks("ctrl+-").unwrap(), vec![VK_CONTROL, VK_OEM_MINUS]);
         assert_eq!(parse_hotkey_vks("numpad7").unwrap(), vec![VK_NUMPAD7]);
+        assert_eq!(parse_hotkey_vks("option+left").unwrap(), parse_hotkey_vks("alt+left").unwrap());
         assert_eq!(parse_hotkey_vks("shift+a").unwrap(), vec![VK_SHIFT, VIRTUAL_KEY(b'A' as u16)]);
     }
 }

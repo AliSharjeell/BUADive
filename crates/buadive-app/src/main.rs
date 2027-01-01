@@ -14,9 +14,9 @@ mod companion;
 mod instance;
 mod mcp;
 mod notch;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod phone_access;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod remote;
 mod startup;
 #[cfg(target_os = "linux")]
@@ -465,7 +465,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     let phone_access = {
         let host = remote::Host::new(cursor.clone());
         let access = phone_access::PhoneAccess::new(Arc::clone(&host));
@@ -745,7 +745,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         voice: voice.clone(),
         hub,
         config: cfg,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         phone_access,
         runtime: rt.handle().clone(),
         open_companion_signal: open_companion,

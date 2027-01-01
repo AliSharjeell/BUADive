@@ -1,4 +1,4 @@
-//! Lets an iPhone with Dive Remote pair with this Mac and control it.
+//! Lets a phone with Dive Remote pair with this computer and control it.
 
 use super::super::*;
 use crate::phone_access::{self, PhoneAccess, Problem, State};
@@ -9,7 +9,7 @@ use std::time::SystemTime;
 const BORDER: i32 = 4;
 const CODE_POINTS: i32 = 300;
 /// The Phone page's place in the settings tabs.
-pub(in super::super) const PAGE: usize = 6;
+pub(in super::super) const PAGE: usize = if cfg!(target_os = "macos") { 6 } else { 5 };
 
 #[derive(Clone, Copy, PartialEq)]
 enum Confirm {
@@ -137,7 +137,7 @@ fn draw_code(link: &str) -> Option<(rune::Pixels, f32)> {
 
 fn problem_text(lang: UiLanguage, problem: &Problem) -> String {
     match problem {
-        Problem::NoNetwork => tr(lang, "This Mac is not on a network an iPhone can reach. Connect it to Wi-Fi, then try again.").into(),
+        Problem::NoNetwork => tr(lang, "This computer is not on a network a phone can reach. Connect it to Wi-Fi, then try again.").into(),
         Problem::PortInUse => tr(lang, "Another app is using the connection BUA Dive needs for phones. Quit it, then try again.").into(),
         Problem::Damaged => tr(lang, "The saved phone access can't be read, so phones can't connect. After a reset, every phone must pair again.").into(),
         Problem::CannotStart(error) => i18n::phone_access_failed(lang, error),
@@ -184,10 +184,13 @@ fn pairing(s: &CompanionState, k: &Kit, stack: bool, link: &str, expires: System
     let left = expires.duration_since(SystemTime::now()).unwrap_or_default().as_secs();
     let copied = link.to_owned();
     let details = col().gap(12.).min_w(0.)
-        .child(body_text(lang, tr(lang, "Scan this code with your iPhone's camera.")))
-        .child(note(lang, tr(lang, "Install the latest Dive Remote on your iPhone first, and keep both devices on the same Wi-Fi network.")))
+        .child(body_text(lang, tr(lang, "Scan this code with your phone's camera.")))
+        .child(note(lang, tr(lang, "Install the latest Dive Remote on your phone first, and keep both devices on the same network.")))
         .children((!tailscale).then(|| {
             note(lang, tr(lang, "Works on this Wi-Fi only. If you start using Tailscale later, pair again.")).key("phone-wifi-only")
+        }))
+        .children(cfg!(windows).then(|| {
+            note(lang, tr(lang, "If your phone can't connect, set this network to Private in Windows Settings and allow BUA Dive through Windows Firewall."))
         }))
         .child(field_label(&i18n::phone_code_time_left(lang, left)))
         .child(row().gap(6.).flex_wrap()
@@ -226,13 +229,13 @@ pub(super) fn phone_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             |s| s.phone.run(PhoneAccess::disconnect),
         )),
         State::Off => None,
-        State::On => Some(actions().child(pair("Pair iPhone", ButtonVariant::Contrast)).child(disconnect())),
+        State::On => Some(actions().child(pair("Pair phone", ButtonVariant::Contrast)).child(disconnect())),
         State::Pairing { link, expires, tailscale } => Some(pairing(s, k, stack, link, *expires, *tailscale)),
         State::Connected => Some(col().w_full().gap(12.)
-            .child(body_text(lang, tr(lang, "An iPhone connected. If your iPhone doesn't show this Mac, press Disconnect phones.")))
+            .child(body_text(lang, tr(lang, "A phone connected. If your phone doesn't show this computer, press Disconnect phones.")))
             .child(actions()
                 .child(button(lang, k, "Done", ButtonVariant::Contrast, "phone-done", |s| s.phone.done()))
-                .child(pair("Pair another iPhone", ButtonVariant::Neutral))
+                .child(pair("Pair another phone", ButtonVariant::Neutral))
                 .child(disconnect()))),
         State::Expired => Some(col().w_full().gap(12.)
             .child(body_text(lang, tr(lang, "This code expired.")))
@@ -248,8 +251,8 @@ pub(super) fn phone_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
 
     section_card(tr(lang, "Phone"), col().w_full().gap(14.)
         .child(toggle_row(
-            tr(lang, "Allow control from iPhone"),
-            tr(lang, "Use this Mac from the Dive Remote app. Anyone holding a paired phone can control this Mac, on every network it joins."),
+            tr(lang, "Allow control from your phone"),
+            tr(lang, "Use this computer from the Dive Remote app. Anyone holding a paired phone can control this computer, on every network it joins."),
             switched_on(&state), "sw-phone", |s| s.phone.toggle(), k,
         ))
         .children(section)
@@ -262,7 +265,7 @@ pub(super) fn phone_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
 pub(in super::super) fn preview_state(screen: &str) -> State {
     let pairing = |tailscale| State::Pairing {
         link: format!(
-            "diveremote://pair?v=2&h=Sample-Mac.local,192.168.1.5,100.64.0.5&p=47847&f={}&c={}",
+            "diveremote://pair?v=2&h=Sample-Computer.local,192.168.1.5,100.64.0.5&p=47847&f={}&c={}",
             "sample-fingerprint".repeat(3).split_at(43).0,
             "sample-code".repeat(4).split_at(43).0,
         ),
@@ -294,7 +297,7 @@ mod tests {
         let mut state = CompanionState::preview_demo();
         state.cfg_snapshot.ui_language = lang;
         state.tab = ActiveTab::Models;
-        state.settings_page = 6;
+        state.settings_page = PAGE;
         state.phone = phone;
         let mut rt = preview_runtime(state, size, 1.);
         rt.frame(0.);
@@ -357,7 +360,7 @@ mod tests {
         wait_for(&mut rt, &access, |s| *s == State::On).await;
 
         let leave: [fn(&mut rune::Runtime<CompanionState>); 3] = [
-            |rt| click(rt, "settings-page-5"),
+            |rt| click(rt, "settings-page-4"),
             |rt| {
                 rt.update(|s, _| s.tab = ActiveTab::Timeline);
                 rt.frame(0.1);
@@ -374,7 +377,7 @@ mod tests {
             assert_eq!(access.state(), State::On);
             rt.update(|s, _| {
                 s.tab = ActiveTab::Models;
-                s.settings_page = 6;
+                s.settings_page = PAGE;
             });
             rt.frame(0.1);
             assert!(rt.find("phone-code").is_none());
@@ -394,8 +397,8 @@ mod tests {
         click(&mut rt, "phone-keep");
         assert!(rt.find("phone-disconnect").is_some());
         click(&mut rt, "phone-disconnect");
-        click(&mut rt, "settings-page-5");
-        click(&mut rt, "settings-page-6");
+        click(&mut rt, "settings-page-4");
+        click(&mut rt, &format!("settings-page-{PAGE}"));
         assert!(rt.find("phone-confirm").is_none());
         tokio::task::yield_now().await;
         assert_eq!(saved(), before);

@@ -1,4 +1,4 @@
-//! Phone access: lets iPhones pair from Settings and reach `remote.rs` over the local network.
+//! Phone access: lets phones pair from Settings and reach `remote.rs` over the local network.
 //!
 //! A second listener serves the same API as `remote.json` does, over TLS 1.3 and with its own key.
 //! It runs only while the switch in Settings is on. The QR code carries the addresses, the
@@ -15,7 +15,6 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
@@ -24,6 +23,13 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::rustls::{self, pki_types::PrivateKeyDer, ServerConfig};
 use tokio_rustls::TlsAcceptor;
+
+#[cfg(windows)]
+#[path = "phone_access/windows.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "phone_access/macos.rs"]
+mod platform;
 
 const PORT: u16 = 47847;
 const PAIR_PATH: &str = "/v1/pair";
@@ -70,7 +76,7 @@ struct Saved {
 struct Code {
     code: String,
     expires: SystemTime,
-    mac_name: String,
+    computer_name: String,
 }
 
 /// The running listener. Ending `accepting` closes the port and every connection.
@@ -93,7 +99,7 @@ pub(crate) struct PhoneAccess {
     host: Arc<Host>,
     path: PathBuf,
     port: u16,
-    interfaces: fn() -> Vec<(String, Ipv4Addr)>,
+    networks: fn() -> Networks,
     /// Held through each change, so two can't overlap.
     changing: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
@@ -102,15 +108,15 @@ pub(crate) struct PhoneAccess {
 
 impl PhoneAccess {
     pub(crate) fn new(host: Arc<Host>) -> Arc<Self> {
-        Self::with(host, AppConfig::config_path().with_file_name("phone.json"), PORT, interfaces)
+        Self::with(host, AppConfig::config_path().with_file_name("phone.json"), PORT, platform::networks)
     }
 
-    fn with(host: Arc<Host>, path: PathBuf, port: u16, interfaces: fn() -> Vec<(String, Ipv4Addr)>) -> Arc<Self> {
+    fn with(host: Arc<Host>, path: PathBuf, port: u16, networks: fn() -> Networks) -> Arc<Self> {
         Arc::new(Self {
             host,
             path,
             port,
-            interfaces,
+            networks,
             changing: tokio::sync::Mutex::new(()),
             inner: Mutex::default(),
             state: watch::Sender::new(State::Off),
@@ -217,8 +223,8 @@ impl PhoneAccess {
     /// Shows a new code. Any earlier one stops working.
     pub(crate) async fn new_code(self: Arc<Self>) {
         let _changing = self.changing.lock().await;
-        let (local_name, mac_name) = tokio::join!(computer_name("LocalHostName"), computer_name("ComputerName"));
-        let found = addresses((self.interfaces)());
+        let (local_name, computer_name) = platform::names().await;
+        let found = (self.networks)().addresses();
         let (code, expires) = (secret(), SystemTime::now() + CODE_LIFE);
         {
             let mut inner = self.inner.lock();
@@ -227,16 +233,16 @@ impl PhoneAccess {
             if found.is_empty() {
                 return self.show(State::Problem(Problem::NoNetwork));
             }
-            let hosts: Vec<String> =
-                local_name.map(|n| format!("{n}.local")).into_iter().chain(found.iter().map(Ipv4Addr::to_string)).collect();
+            let local_name = local_name.filter(|n| fits_link(n)).map(|n| format!("{n}.local"));
+            let hosts: Vec<String> = local_name.into_iter().chain(found.iter().map(Ipv4Addr::to_string)).collect();
             let link = link(&hosts, self.port, &open.fingerprint, &code);
-            let mac_name = mac_name.unwrap_or_else(|| "Mac".into());
-            inner.code = Some(Code { code: code.clone(), expires, mac_name });
+            let computer_name = computer_name.unwrap_or_else(|| "Computer".into());
+            inner.code = Some(Code { code: code.clone(), expires, computer_name });
             self.show(State::Pairing { link, expires, tailscale: found.iter().any(is_tailscale) });
         }
         let this = Arc::downgrade(&self);
         tokio::spawn(async move {
-            // The clock is checked each second because timers stop while the Mac sleeps.
+            // The clock is checked each second because timers stop while the computer sleeps.
             while SystemTime::now() < expires {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -343,10 +349,10 @@ impl PhoneAccess {
         if !access.live() || !right {
             return Reply::error("403 Forbidden", "This code expired or was already used");
         }
-        let name = inner.code.take().map(|c| c.mac_name);
+        let name = inner.code.take().map(|c| c.computer_name);
         self.show(State::Connected);
         tracing::info!("a phone paired");
-        Reply::ok(json!({ "key": access.key, "name": name }))
+        Reply::ok(json!({ "key": access.key, "name": name, "platform": std::env::consts::OS }))
     }
 }
 
@@ -415,7 +421,7 @@ fn from_nearby(stream: &TcpStream) -> bool {
     }
 }
 
-/// Carriers use Tailscale's range too, so it counts only on the Mac's own address in that range.
+/// Carriers use Tailscale's range too, so it counts only on the computer's own address in that range.
 fn nearby(from: Ipv4Addr, to: Ipv4Addr) -> bool {
     from.is_loopback() || from.is_private() || from.is_link_local() || (is_tailscale(&from) && is_tailscale(&to))
 }
@@ -426,42 +432,25 @@ fn is_tailscale(ip: &Ipv4Addr) -> bool {
     a == 100 && (64..128).contains(&b)
 }
 
-/// Up to two Wi-Fi or Ethernet addresses, then Tailscale's. Virtual machines and other VPNs have
-/// private addresses too, and a phone can't reach those.
-fn addresses(interfaces: Vec<(String, Ipv4Addr)>) -> Vec<Ipv4Addr> {
-    let local = interfaces.iter().filter(|(name, ip)| name.starts_with("en") && ip.is_private()).take(2);
-    let tailscale = interfaces.iter().filter(|(name, ip)| name.starts_with("utun") && is_tailscale(ip)).take(1);
-    local.chain(tailscale).map(|(_, ip)| *ip).collect()
+/// The addresses a phone could reach. Virtual machines and other VPNs have private addresses too,
+/// and those are left out.
+#[derive(Default)]
+struct Networks {
+    /// Wi-Fi and Ethernet.
+    local: Vec<Ipv4Addr>,
+    tailscale: Vec<Ipv4Addr>,
 }
 
-fn interfaces() -> Vec<(String, Ipv4Addr)> {
-    let mut found = Vec::new();
-    let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: on success `first` heads a list that stays valid until `freeifaddrs`. Names are C
-    // strings, and an address tagged AF_INET is a `sockaddr_in`.
-    unsafe {
-        if libc::getifaddrs(&mut first) != 0 {
-            return found;
-        }
-        let mut next = first;
-        while let Some(entry) = next.as_ref() {
-            next = entry.ifa_next;
-            let up = entry.ifa_flags & libc::IFF_RUNNING as u32 != 0;
-            if up && !entry.ifa_addr.is_null() && i32::from((*entry.ifa_addr).sa_family) == libc::AF_INET {
-                let address = entry.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
-                let name = std::ffi::CStr::from_ptr(entry.ifa_name).to_string_lossy().into_owned();
-                found.push((name, Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr))));
-            }
-        }
-        libc::freeifaddrs(first);
+impl Networks {
+    /// As many as fit in a QR code that still scans easily.
+    fn addresses(&self) -> Vec<Ipv4Addr> {
+        self.local.iter().take(2).chain(self.tailscale.iter().take(1)).copied().collect()
     }
-    found
 }
 
-async fn computer_name(kind: &str) -> Option<String> {
-    let output = tokio::process::Command::new("/usr/sbin/scutil").args(["--get", kind]).output().await.ok()?;
-    let name = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    (output.status.success() && !name.is_empty()).then_some(name)
+/// Phones refuse the whole link when one name in it is not plain letters, digits and dashes.
+fn fits_link(name: &str) -> bool {
+    (1..=63).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn link(hosts: &[String], port: u16, fingerprint: &str, code: &str) -> String {
@@ -487,7 +476,7 @@ fn secret() -> String {
 impl Saved {
     fn new() -> Result<Self> {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-        // The name is the same on every Mac, so the certificate says nothing about its owner.
+        // The name is the same on every computer, so the certificate says nothing about its owner.
         let mut params = rcgen::CertificateParams::new(vec!["buadive.local".to_string()])?;
         params.distinguished_name = rcgen::DistinguishedName::new();
         params.distinguished_name.push(rcgen::DnType::CommonName, "BUA Dive");
@@ -524,11 +513,12 @@ fn load(path: &Path) -> Result<Option<Saved>> {
     let saved: Saved = serde_json::from_slice(&bytes).map_err(|_| anyhow!("phone.json is damaged"))?;
     anyhow::ensure!(saved.key.len() >= 32, "The key in phone.json is too short");
     saved.tls().map_err(|_| anyhow!("The certificate in phone.json is damaged"))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).context("Cannot make phone.json private")?;
+    platform::keep_private(path).context("Cannot make phone.json private")?;
     Ok(Some(saved))
 }
 
-/// The temporary file starts out readable only by the owner, and keeps that when it is renamed.
+/// On a Mac the temporary file starts out readable only by the owner, and keeps that when it is
+/// renamed. On Windows the folder already belongs to the user.
 fn save(path: &Path, saved: &Saved) -> Result<()> {
     let dir = path.parent().ok_or_else(|| anyhow!("phone.json has no folder"))?;
     std::fs::create_dir_all(dir)?;
@@ -565,7 +555,7 @@ pub(crate) mod tests {
             if URL_SAFE_NO_PAD.encode(Sha256::digest(cert)) == self.0 {
                 Ok(ServerCertVerified::assertion())
             } else {
-                Err(rustls::Error::General("another Mac".into()))
+                Err(rustls::Error::General("another computer".into()))
             }
         }
 
@@ -592,12 +582,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn home_wifi() -> Vec<(String, Ipv4Addr)> {
-        vec![("en0".into(), Ipv4Addr::new(192, 168, 1, 5))]
-    }
-
-    fn cellular_only() -> Vec<(String, Ipv4Addr)> {
-        vec![("en0".into(), Ipv4Addr::new(169, 254, 3, 4)), ("en1".into(), Ipv4Addr::new(8, 8, 8, 8))]
+    fn home_wifi() -> Networks {
+        Networks { local: vec![Ipv4Addr::new(192, 168, 1, 5)], tailscale: Vec::new() }
     }
 
     #[test]
@@ -693,6 +679,7 @@ pub(crate) mod tests {
         assert_eq!(code_status, 200);
         assert_eq!(phones.state(), State::Connected);
         assert!(reply["name"].as_str().is_some_and(|n| !n.is_empty()));
+        assert_eq!(reply["platform"], std::env::consts::OS);
         let key = reply["key"].as_str().unwrap();
         assert_eq!(status(&phones, key).await, 200);
         assert_eq!(status(&phones, "").await, 401);
@@ -754,19 +741,18 @@ pub(crate) mod tests {
         let phones = phones_in(&dir);
         Arc::clone(&phones).turn_on().await;
         let old = phones.inner.lock().saved.clone().unwrap().key;
-        let lock = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
-        lock(0o500);
+        let blocked = platform::tests::block_saves(&phones.path);
         Arc::clone(&phones).disconnect().await;
         assert_eq!(phones.state(), State::Problem(Problem::DisconnectNotSaved));
         assert!(closed(phones.port));
-        lock(0o700);
+        drop(blocked);
         // Switching off and on must not bring the old key back either.
         Arc::clone(&phones).turn_off().await;
         Arc::clone(&phones).turn_on().await;
         assert_eq!(status(&phones, &old).await, 401);
-        lock(0o500);
+        let blocked = platform::tests::block_saves(&phones.path);
         Arc::clone(&phones).disconnect().await;
-        lock(0o700);
+        drop(blocked);
         Arc::clone(&phones).try_again().await;
         assert_eq!(phones.state(), State::On);
         assert_eq!(status(&phones, &old).await, 401);
@@ -781,8 +767,7 @@ pub(crate) mod tests {
         assert!(closed(phones.port) && !phones.path.exists());
         Arc::clone(&phones).turn_on().await;
         assert!(is_open(phones.port));
-        let (first, mode) = (fingerprint(&phones), |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777);
-        assert_eq!(mode(&phones.path), 0o600);
+        let first = fingerprint(&phones);
         Arc::clone(&phones).turn_off().await;
         assert_eq!(phones.state(), State::Off);
         assert!(closed(phones.port));
@@ -790,11 +775,9 @@ pub(crate) mod tests {
         assert!(is_open(phones.port));
         Arc::clone(&phones).close().await;
 
-        std::fs::set_permissions(&phones.path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let next = phones_in(&dir);
         Arc::clone(&next).start().await;
         assert_eq!((next.state(), fingerprint(&next)), (State::On, first));
-        assert_eq!(mode(&next.path), 0o600);
     }
 
     #[tokio::test]
@@ -828,7 +811,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn no_code_without_an_address_a_phone_can_reach() {
         let dir = tempfile::tempdir().unwrap();
-        let phones = PhoneAccess::with(test_host(), dir.path().join("phone.json"), free_port(), cellular_only);
+        let phones = PhoneAccess::with(test_host(), dir.path().join("phone.json"), free_port(), Networks::default);
         Arc::clone(&phones).turn_on().await;
         Arc::clone(&phones).new_code().await;
         assert_eq!(phones.state(), State::Problem(Problem::NoNetwork));
@@ -851,19 +834,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_link_skips_virtual_machines_and_other_vpns() {
-        let named = |name: &str, ip: [u8; 4]| (name.to_string(), Ipv4Addr::from(ip));
-        let found = addresses(vec![
-            named("lo0", [127, 0, 0, 1]),
-            named("bridge100", [192, 168, 64, 1]),
-            named("utun3", [10, 8, 0, 2]),
-            named("utun4", [100, 100, 1, 1]),
-            named("en0", [169, 254, 9, 9]),
-            named("en1", [192, 168, 1, 5]),
-            named("en2", [10, 0, 0, 5]),
-            named("en3", [10, 0, 1, 5]),
-        ]);
-        assert_eq!(found, [[192, 168, 1, 5], [10, 0, 0, 5], [100, 100, 1, 1]].map(Ipv4Addr::from));
+    fn the_link_has_room_for_three_addresses() {
+        let ips = |ips: &[[u8; 4]]| ips.iter().copied().map(Ipv4Addr::from).collect::<Vec<_>>();
+        let found = Networks {
+            local: ips(&[[192, 168, 1, 5], [10, 0, 0, 5], [10, 0, 1, 5]]),
+            tailscale: ips(&[[100, 100, 1, 1], [100, 100, 1, 2]]),
+        };
+        assert_eq!(found.addresses(), ips(&[[192, 168, 1, 5], [10, 0, 0, 5], [100, 100, 1, 1]]));
+    }
+
+    #[test]
+    fn only_names_phones_accept_go_in_the_link() {
+        assert!(fits_link("DESKTOP-4F2K1"));
+        for name in ["", "MY_PC", "Büro", "a.b", &"m".repeat(64)] {
+            assert!(!fits_link(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_computer_has_a_name() {
+        let (_, name) = platform::names().await;
+        assert!(name.is_some_and(|n| !n.is_empty()));
     }
 
     #[test]

@@ -188,7 +188,7 @@ pub struct AppDeps {
     pub voice: VoiceEngine,
     pub hub: SteeringHub,
     pub config: Arc<RwLock<AppConfig>>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub phone_access: Arc<crate::phone_access::PhoneAccess>,
     pub runtime: tokio::runtime::Handle,
     pub open_companion_signal: Arc<AtomicBool>,
@@ -298,7 +298,7 @@ pub struct CompanionState {
     settings_page: usize,
     #[cfg(target_os = "macos")]
     permissions: settings::permissions::Permissions,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     phone: settings::phone::Phone,
     provider_picker: SelectState,
     model_picker: SelectState,
@@ -391,7 +391,7 @@ impl CompanionState {
             settings_page: 0,
             #[cfg(target_os = "macos")]
             permissions: settings::permissions::Permissions::check(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             phone: settings::phone::Phone::new(Arc::clone(&deps.phone_access), deps.runtime.clone()),
             provider_picker: SelectState::new(),
             model_picker: SelectState::new(),
@@ -553,7 +553,7 @@ impl CompanionState {
             settings_page: 0,
             #[cfg(target_os = "macos")]
             permissions: settings::permissions::Permissions::preview(true),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             phone: settings::phone::Phone::preview(crate::phone_access::State::Off),
             provider_picker: SelectState::new(),
             model_picker: SelectState::new(),
@@ -1454,7 +1454,7 @@ impl CompanionState {
     fn hide_to_tray(&self, tray_ready: bool) -> bool {
         // Both ways to close the window come here, and a hidden window may not rebuild its view.
         self.trace_engine.cancel();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         self.phone.hide_code();
         let Some(app) = &self.app_handle else { return false };
         if !self.cfg_snapshot.close_to_tray || !tray_ready {
@@ -1734,7 +1734,7 @@ fn welcome_marker() -> std::path::PathBuf {
 
 pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     s.cancel_hidden_trace_engine();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     s.cancel_hidden_phone_code();
     let k = companion_kit(s.lang());
 
@@ -2110,7 +2110,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
                 }
             });
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 let phone = ready_handle.clone();
                 let mut changes = ready_deps.phone_access.changes();
@@ -2409,7 +2409,7 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
             state.settings_page = 5;
             state.permissions = settings::permissions::Permissions::preview(screen == "permissions");
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         "phone" | "phone-on" | "phone-pairing" | "phone-pairing-wifi" | "phone-connected" | "phone-expired"
         | "phone-no-network" | "phone-port" | "phone-damaged" | "phone-failed" | "phone-off-not-saved"
         | "phone-disconnect-not-saved" => {
@@ -3195,7 +3195,7 @@ mod tests {
         assert!(rt.find_by_role("button", "设置").is_ok());
 
         // Exercise every Settings tab, Timeline, and Welcome step in Simplified Chinese.
-        let max_page = if cfg!(target_os = "macos") { 6 } else { 4 };
+        let max_page = if cfg!(target_os = "macos") { 6 } else if cfg!(windows) { 5 } else { 4 };
         for page in 0..=max_page {
             rt.update(|s, _| s.settings_page = page);
             rt.frame(0.1);

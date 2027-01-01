@@ -20,7 +20,7 @@ pub(crate) mod x11;
 use platform::Backend;
 pub use platform::enumerate_visible_windows;
 #[cfg(windows)]
-pub use platform::window_info_from_hwnd;
+pub use platform::{window_info_from_hwnd, window_under};
 #[cfg(target_os = "macos")]
 pub use platform::{
     foreground_window, is_system_hud_at, is_system_hud_owner, is_verified_system_hud_owner,

@@ -25,5 +25,7 @@ pub use engine::{
     foreground_window, is_system_hud_at, is_system_hud_owner, is_verified_system_hud_owner,
     window_at, window_element, window_hit_at, window_info, window_pid, WindowHit,
 };
+#[cfg(windows)]
+pub use engine::window_under;
 #[cfg(target_os = "linux")]
 pub use engine::{foreground_window, window_at, window_info, manage_window,desktop_action};

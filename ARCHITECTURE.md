@@ -142,9 +142,9 @@ clipped action results, because the model needs them to continue.
 
 ## Phone access
 
-An iPhone app uses the JSON API in `remote.rs` through either of two separate listeners:
+iPhone and Android apps use the JSON API in `remote.rs` through either of two separate listeners:
 
-| | Paired from Settings (macOS) | Set up by hand |
+| | Paired from Settings (Windows and macOS) | Set up by hand |
 | --- | --- | --- |
 | Code | `phone_access.rs` | `remote.rs` |
 | Listens on | Every IPv4 address, port 47847, TLS 1.3 | Loopback only, plain HTTP, for `tailscale serve` |
@@ -153,12 +153,16 @@ An iPhone app uses the JSON API in `remote.rs` through either of two separate li
 
 Neither listener accepts the other's key, and **Disconnect phones** changes only the first.
 
-- The QR code holds the Mac's addresses, the SHA-256 of its self-signed certificate and a
+- The QR code holds the computer's addresses, the SHA-256 of its self-signed certificate and a
   code that works once within two minutes. The phone accepts only that certificate, then
   trades the code for the key at `/v1/pair`.
-- `phone.json` holds the switch, the key and the certificate with its private key. Only the
-  owner can read it. All paired phones share the key.
-- While the Mac is locked, a phone can only follow, answer or stop a task and manage the
+- `phone.json` holds the switch, the key and the certificate with its private key. Only its
+  user can read it. All paired phones share the key.
+- `/v1/pair` and `/v1/status` name the `platform` (`windows` or `macos`), so the phone shows
+  that system's keys and shortcuts.
+- `phone_access/` and `remote/` hold what differs per system: finding the addresses, keeping
+  the display on and telling whether the computer is locked.
+- While the computer is locked, a phone can only follow, answer or stop a task and manage the
   local model.
 
 ## Tests and benchmarks

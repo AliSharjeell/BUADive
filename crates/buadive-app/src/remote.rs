@@ -1,4 +1,4 @@
-//! Phone remote: a small JSON API on loopback for a companion iPhone app. Runs inside the desktop
+//! Phone remote: a small JSON API on loopback for a companion phone app. Runs inside the desktop
 //! app when `remote.json` sits next to its config:
 //!
 //! `{"bind": "127.0.0.1:8787", "key_file": "…", "local_model": "…", "local_brain": "…"}`
@@ -10,7 +10,7 @@
 //! approvals answered on the phone. Every request needs the bearer key, `excluded_apps` stays
 //! hidden, and an unanswered approval is a denial. This listener speaks plain HTTP, so it refuses to
 //! bind anything but loopback. Publish it with `tailscale serve`, which keeps it inside the tailnet.
-//! On macOS, `phone_access.rs` serves the same API to phones paired from Settings.
+//! `phone_access.rs` serves the same API to phones paired from Settings.
 
 use crate::mcp::{constant_time_eq, parse_http_request_full};
 use anyhow::{anyhow, Context, Result};
@@ -31,6 +31,15 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
+
+#[cfg(windows)]
+#[path = "remote/windows.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "remote/macos.rs"]
+mod platform;
+
+use platform::{at_login_window, display_asleep, keep_awake, window_under, StayAwake};
 
 const MAX_NODES: usize = 200;
 const MAX_REQUEST: usize = 256 * 1024;
@@ -86,7 +95,7 @@ impl Access {
     }
 }
 
-/// A model the phone can pick. `pick` is None for the Mac's own selection and the local model.
+/// A model the phone can pick. `pick` is None for the computer's own selection and the local model.
 struct Choice<'a> {
     id: String,
     model: String,
@@ -94,7 +103,7 @@ struct Choice<'a> {
     pick: Option<(ProviderKind, Option<&'a ProviderAccount>)>,
 }
 
-/// The Mac's current model, the local one, then whatever else is saved in BUA Dive.
+/// The computer's current model, the local one, then whatever else is saved in BUA Dive.
 fn choices<'a>(cfg: &'a AppConfig, local: Option<&str>) -> Vec<Choice<'a>> {
     let is_local = |kind: &ProviderKind, model: &str| *kind == ProviderKind::OpenAiByok && Some(model) == local;
     let mut found = vec![Choice { id: "main".into(), model: cfg.model.clone(), source: cfg.provider.short_name(), pick: None }];
@@ -145,7 +154,7 @@ fn use_choice(cfg: &mut AppConfig, id: &str, local: Option<&str>) -> Result<()> 
     let pick = choices(cfg, local)
         .into_iter()
         .find(|c| c.id == id)
-        .context("That model is no longer set up on the Mac")?
+        .context("That model is no longer set up on the computer")?
         .pick
         .map(|(kind, account)| (kind, account.map(|a| a.id)));
     if let Some((kind, account)) = pick {
@@ -423,12 +432,12 @@ pub(crate) async fn route(remote: &Arc<Remote>, access: &Arc<Access>, path: &str
         _ => {}
     }
     if !remote.wake().await {
-        return Ok(Reply::error("423 Locked", "The Mac is locked. Unlock it to keep going."));
+        return Ok(Reply::error("423 Locked", "The computer is locked. Unlock it to keep going."));
     }
     remote.handle(access, path, &body).await
 }
 
-/// One tap or piece of typing from the phone, while it has the Mac.
+/// One tap or piece of typing from the phone, while it has the computer.
 struct Acting<'a> {
     remote: &'a Remote,
     _hands: tokio::sync::MutexGuard<'a, ()>,
@@ -444,7 +453,7 @@ impl Drop for Acting<'_> {
 impl Remote {
     fn new(cursor: Option<CursorAnimator>, uia: UiaEngine, local_model: Option<String>, local_brain: Option<String>) -> Arc<Self> {
         let hub = SteeringHub::new();
-        // Otherwise a Stop at the Mac would keep refusing the phone's taps.
+        // Otherwise a Stop at the computer would keep refusing the phone's taps.
         let cursor = cursor.map(|c| c.with_hub(hub.clone()));
         Arc::new(Self {
             local_model,
@@ -522,7 +531,7 @@ impl Remote {
     }
 
     /// Turns the display on and keeps it on while the phone is in use. A sleeping display hides
-    /// every window behind loginwindow, even with no password set. False means really locked.
+    /// every window on a Mac, even with no password set. False means really locked.
     async fn wake(&self) -> bool {
         let asleep = display_asleep();
         let due = {
@@ -555,6 +564,7 @@ impl Remote {
         let front = self.uia.foreground_window_info().await.unwrap_or_default();
         Ok(Reply::ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "platform": std::env::consts::OS,
             "front": window_json(&front, &cfg),
             "main_model": cfg.model,
             "local_model": self.local_model,
@@ -608,14 +618,14 @@ impl Remote {
             let shown = self.shown.lock().clone();
             match shown {
                 Some((rev, snap)) if body["snapshot"].as_u64() == Some(rev) && snap.window.hwnd == front.hwnd => Some(snap),
-                _ => return Ok(Reply::conflict("The Mac moved on to something else. Refreshing.")),
+                _ => return Ok(Reply::conflict("The computer moved on to something else. Refreshing.")),
             }
         } else {
             self.uia.snapshot_foreground(MAX_NODES).await.ok()
         };
 
         let point = args["x"].as_i64().zip(args["y"].as_i64()).map(|(x, y)| (x as i32, y as i32));
-        let under = point.and_then(|(x, y)| buadive_uia::window_hit_at(x, y)).and_then(|h| buadive_uia::window_info(h.id));
+        let under = point.and_then(|(x, y)| window_under(x, y));
         let opens_elsewhere = matches!(tool, "open_app" | "open_url");
         if !opens_elsewhere
             && std::iter::once(&front).chain(under.as_ref()).any(|w| cfg.is_app_excluded(&w.process_name, &w.title))
@@ -648,7 +658,7 @@ impl Remote {
         })
     }
 
-    /// Waits for an earlier tap to finish, then claims the Mac for this one.
+    /// Waits for an earlier tap to finish, then claims the computer for this one.
     async fn begin_act(&self, access: &Arc<Access>) -> Result<Acting<'_>, Reply> {
         let epoch = self.hub.cancel_epoch();
         let hands = self.hands.lock().await;
@@ -668,13 +678,13 @@ impl Remote {
         Ok(Acting { remote: self, _hands: hands, _escape: self.watch_escape() })
     }
 
-    /// Lets Escape at the Mac stop the phone's work, until the result is dropped.
+    /// Lets Escape at the computer stop the phone's work, until the result is dropped.
     fn watch_escape(&self) -> JoinSet<()> {
         let hub = self.hub.clone();
         let mut watch = JoinSet::new();
         watch.spawn(async move {
             loop {
-                if buadive_cursor::panel::escape_down() && !buadive_cursor::is_synthetic_escape_active() {
+                if buadive_cursor::escape_down() && !buadive_cursor::is_synthetic_escape_active() {
                     hub.request_cancel();
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -750,11 +760,7 @@ impl Remote {
             let cfg = AppConfig::load();
             let front = self.uia.foreground_window_info().await?;
             let ends = [from, buadive_cursor::cursor_pos()];
-            let under = ends
-                .into_iter()
-                .flatten()
-                .filter_map(|(x, y)| buadive_uia::window_hit_at(x, y))
-                .filter_map(|h| buadive_uia::window_info(h.id));
+            let under = ends.into_iter().flatten().filter_map(|(x, y)| window_under(x, y));
             if std::iter::once(front).chain(under).any(|w| cfg.is_app_excluded(&w.process_name, &w.title)) {
                 return Ok(Reply::error("403 Forbidden", "This app is on BUA Dive's private list, so it stays hands-off."));
             }
@@ -763,7 +769,7 @@ impl Remote {
             return Ok(Reply::unauthorized());
         }
         let at = tokio::task::spawn_blocking(move || -> Result<(i32, i32)> {
-            let lost = || anyhow!("macOS did not report the pointer position");
+            let lost = || anyhow!("The computer did not report the pointer position");
             if let Some((fx, fy)) = from {
                 let (tx, ty) = buadive_cursor::cursor_pos().ok_or_else(lost)?;
                 buadive_cursor::mouse_drag(0, fx, fy, tx, ty)?;
@@ -1033,56 +1039,12 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-fn at_login_window() -> bool {
-    buadive_uia::foreground_window().is_some_and(|w| w.process_name.eq_ignore_ascii_case("loginwindow"))
-}
-
-fn display_asleep() -> bool {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGMainDisplayID() -> u32;
-        fn CGDisplayIsAsleep(display: u32) -> u32;
-    }
-    // SAFETY: both only read the display state.
-    unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
-}
-
-fn caffeinate(args: &[&str]) -> Option<tokio::process::Child> {
-    tokio::process::Command::new("/usr/bin/caffeinate").args(args).kill_on_drop(false).spawn().ok()
-}
-
-fn keep_awake(seconds: u32) {
-    if let Some(mut child) = caffeinate(&["-d", "-u", "-t", &seconds.to_string()]) {
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-    }
-}
-
-/// Holds the display on for one run, even with the phone app closed.
-struct StayAwake(Option<tokio::process::Child>);
-
-impl StayAwake {
-    fn start() -> Self {
-        // `-w` ends it with this process if the run never gets to clean up.
-        Self(caffeinate(&["-d", "-w", &std::process::id().to_string()]))
-    }
-}
-
-impl Drop for StayAwake {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.start_kill();
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn models_come_from_the_mac_settings() {
+    fn models_come_from_the_computers_settings() {
         let mut cfg = AppConfig { provider: ProviderKind::Claude, model: "a".into(), ..AppConfig::default() };
         cfg.accounts.clear();
         cfg.default_models = [(ProviderKind::Codex, ("b".into(), cfg.reasoning_effort))].into();
@@ -1263,10 +1225,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_stop_while_the_local_model_loads_ends_the_task() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let script = std::env::temp_dir().join(format!("buadive-slow-model-{}", std::process::id()));
-        std::fs::write(&script, "#!/bin/sh\nsleep 1\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script = std::env::temp_dir().join(format!("buadive-slow-model-{}.cmd", std::process::id()));
+        // Windows has no sleep command that works without a console, and two pings are a second apart.
+        std::fs::write(&script, if cfg!(windows) { "@ping -n 2 127.0.0.1 >nul\r\n" } else { "#!/bin/sh\nsleep 1\n" }).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let (remote, access) = (test_remote(Some(script.display().to_string())), Access::new(KEY.into()));
         let (task, epoch) = remote.accept(task(1, &access)).ok().flatten().unwrap();
         let run = Arc::clone(&remote).run_goal(AppConfig::default(), task, epoch, TraceStore::new());

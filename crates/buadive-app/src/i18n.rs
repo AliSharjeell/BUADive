@@ -623,12 +623,12 @@ pub fn system_settings_failed(lang: UiLanguage, err: &str) -> String {
     t(lang, "System Settings did not open: {err}", &[("err", err)])
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn phone_access_failed(lang: UiLanguage, err: &str) -> String {
     t(lang, "Phone access could not start: {err}", &[("err", err)])
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn phone_code_time_left(lang: UiLanguage, seconds: u64) -> String {
     let time = format!("{}:{:02}", seconds / 60, seconds % 60);
     t(lang, "Expires in {time}", &[("time", &time)])
