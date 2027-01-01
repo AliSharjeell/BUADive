@@ -955,7 +955,11 @@ async fn run_cli_task(
 
     let outcome = harness
         .run_with_events(initial_event, cfg, None, session.as_ref(), &mut events)
-        .await?;
+        .await;
+    // Its error output is read on a blocking thread, so a server left running keeps the
+    // command from exiting.
+    buadive_providers::shared_onejev().shutdown().await;
+    let outcome = outcome?;
     drop(watcher);
 
     if let Some(run) = traces.get_run(&outcome.run_id) {
