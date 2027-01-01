@@ -444,7 +444,6 @@ impl WarmByokClient {
             body["max_completion_tokens"] = json!(cap);
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("max_tokens");
-                obj.remove("temperature");
             }
         }
 
@@ -1104,7 +1103,12 @@ fn cerebras_bounded_max_completion_tokens(base: &str, effort: ReasoningEffort, p
     if !is_cerebras {
         return None;
     }
-    let floor = if effort == ReasoningEffort::None { 1024 } else { 2048 };
+    // The cap counts reasoning too, and 2048 cut answers off at Low.
+    let floor = match effort {
+        ReasoningEffort::None => 1024,
+        ReasoningEffort::Low => 4096,
+        _ => 8192,
+    };
     Some(byok_max_output_tokens(prompt).max(floor))
 }
 
@@ -2173,11 +2177,11 @@ mod tests {
         );
         assert_eq!(
             cerebras_bounded_max_completion_tokens("https://api.cerebras.ai/v1", ReasoningEffort::Low, "Go"),
-            Some(2048)
+            Some(4096)
         );
         assert_eq!(
             cerebras_bounded_max_completion_tokens("https://api.cerebras.ai/v1", ReasoningEffort::High, "write an essay"),
-            Some(2048)
+            Some(8192)
         );
         assert_eq!(
             cerebras_bounded_max_completion_tokens("https://api.cerebras.ai.evil.com/v1", ReasoningEffort::Low, "Go"),
