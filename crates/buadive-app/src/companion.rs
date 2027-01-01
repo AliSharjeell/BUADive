@@ -878,6 +878,10 @@ impl CompanionState {
     }
 
     fn check_updates(&mut self) {
+        if buadive_core::paths::profile_root().is_some() {
+            self.update_status = "Updates disabled in isolated development profile.".into();
+            return;
+        }
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.checking { return; }
         self.checking = true;
@@ -891,6 +895,7 @@ impl CompanionState {
     }
 
     fn restart_for_update(&mut self) {
+        if buadive_core::paths::profile_root().is_some() { return; }
         if let (Some(deps), Some(app)) = (&self.deps, &self.app_handle) {
             if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {
                 tracing::info!("restart_for_update skipped: busy");

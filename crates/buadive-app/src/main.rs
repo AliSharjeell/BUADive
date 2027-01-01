@@ -442,7 +442,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let Some(instance) = instance::claim(&AppConfig::config_path()).map(Arc::new) else {
         return Ok(());
     };
-    updates::cleanup_stale();
+    if buadive_core::paths::profile_root().is_none() { updates::cleanup_stale(); }
     // Both calls show the system prompt once. The timeline reports a missing permission.
     #[cfg(target_os = "macos")]
     {
@@ -762,7 +762,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .await
     });
     rt.shutdown_timeout(Duration::from_secs(1));
-    let result = updates::finish();
+    let result = if buadive_core::paths::profile_root().is_some() { Ok(()) } else { updates::finish() };
     if let Err(e) = &result {
         tracing::error!("Update finish failed: {e:#}");
         package::report_error(e);
