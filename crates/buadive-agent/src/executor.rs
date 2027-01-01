@@ -21,10 +21,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-#[path = "repeat_game.rs"]
-mod repeat_game;
-#[cfg(target_os = "linux")]
-pub(crate) use repeat_game::{game_window as cookie_window, repeat_game_requested, repeat_game_target};
+pub(crate) use crate::games::repeat_game::{
+    game_window as cookie_window, repeat_game_requested, repeat_game_target,
+};
 
 #[derive(Debug, Clone)]
 pub struct ExecutedImageMeta {
