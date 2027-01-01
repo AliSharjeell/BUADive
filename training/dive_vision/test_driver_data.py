@@ -1,12 +1,23 @@
 """The practice apps must write screens the way the app does (see the Rust test of the same screen)."""
 
 import random
+import re
 import unittest
+from pathlib import Path
 
-from driver_data import TRAIN_FAMILIES, VAL_FAMILIES, W, generate, screen_text
+from driver_data import SYSTEM, TRAIN_FAMILIES, VAL_FAMILIES, W, generate, screen_text
+
+RIL_RS = Path(__file__).resolve().parents[2] / "crates" / "buadive-providers" / "src" / "parsing" / "ril.rs"
 
 
 class DriverData(unittest.TestCase):
+    def test_system_prompt_matches_the_app(self):
+        source = RIL_RS.read_text(encoding="utf-8")
+        literal = re.search(r'DIVE_DRIVER_SYSTEM: &str = "((?:[^"\\]|\\.)*)";', source, re.S).group(1)
+        # A backslash before a newline joins the lines and drops the next line's indent.
+        literal = re.sub(r"\\\r?\n\s*", "", literal)
+        self.assertEqual(literal.replace("\\n", "\n").replace('\\"', '"'), SYSTEM)
+
     def test_screen_matches_the_app(self):
         widgets = [
             ("e3", W("text", "Flight search")),

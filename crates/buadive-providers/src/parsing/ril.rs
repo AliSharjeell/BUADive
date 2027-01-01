@@ -42,6 +42,16 @@ Verbs: click!x,y | dbl!x,y | rclick!x,y | annotate!x,y | type!\"txt\" | key!comb
 scroll!dir,n | open!\"url\" | app!\"name\" | switch!\"target\" | confirm!act | \
 wait_speech! | noop! | stop! | escalate!plan,\"why\" | done!\"msg\"";
 
+/// Driver mode: the planner writes the steps and `Dive-Vision` does them one by one from the
+/// control tree (`UiSnapshot::to_driver_prompt`). Must equal `SYSTEM` in
+/// `training/dive_vision/driver_data.py`, which the driver adapter is trained on.
+pub const DIVE_DRIVER_SYSTEM: &str = "RIL desktop driver. Do the next step of PLAN for GOAL on SCREEN. \
+Emit ONLY one «...» command. Never think or explain.\n\
+Verbs: click!id | toggle!id | select!id | type!\"txt\" | key!combo | scroll!dir,n | \
+confirm!click,id | noop! | done!\"msg\" | escalate!plan,\"why\"\n\
+click!id>type!\"txt\" fills a field. noop! waits while loading. confirm!click,id for send, \
+buy, pay or delete. escalate! when the screen lacks what the step needs.";
+
 /// Mode C system prompt for unified `Dive-Vision-0.8B` (2-frame live DXGI motion/game stream).
 pub const DIVE_VISION_STREAM_SYSTEM: &str = "RIL live stream reflex. Frame 1 is previous, Frame 2 is current. \
 Coordinates x,y are 0..1000 normalized to Frame 2. Emit ONLY one «...» command.\n\
