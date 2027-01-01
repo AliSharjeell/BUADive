@@ -166,3 +166,30 @@ async fn a_gemini_key_gets_one_request_for_the_whole_sentence() {
     assert!(result.success, "{}", result.summary);
     assert_eq!(result.summary, "Second item checked");
 }
+
+/// A Stop can land while a queued task is still loading its model. Starting clears the Stop itself,
+/// so the count it left behind has to end the task.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_before_the_start_still_ends_the_task() {
+    let hub = SteeringHub::new();
+    let mut rx = hub.subscribe();
+    let harness = AgentHarness::new(
+        ProviderEngine::new(),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        TraceStore::new(),
+        hub.clone(),
+    );
+    let mut cfg = AppConfig::default();
+    cfg.provider = ProviderKind::OpenAiByok;
+    cfg.byok.openai_base_url = "http://127.0.0.1:9".into();
+    cfg.byok.openai_api_key = "test".into();
+    cfg.animate_cursor = false;
+
+    let mut task = SteerEvent::text_final("Check the first item", 4);
+    task.queued_epoch = Some(hub.cancel_epoch());
+    hub.request_cancel();
+    let run = harness.run_with_events(task, cfg, Some(-1), None, &mut rx);
+    let error = timeout(Duration::from_secs(15), run).await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("Cancelled"), "{error}");
+    assert!(harness.traces.latest_run().is_none());
+}

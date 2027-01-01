@@ -528,14 +528,12 @@ impl AgentHarness {
             let mut status = self.live_status.write();
             anyhow::ensure!(!status.running, "Another task is already active");
             self.hub.reset_for_run();
+            anyhow::ensure!(
+                input.queued_epoch.is_none_or(|epoch| epoch == self.hub.cancel_epoch()),
+                "Cancelled by user."
+            );
             #[cfg(target_os = "linux")]
-            {
-                anyhow::ensure!(
-                    input.queued_epoch.is_none_or(|epoch| epoch == self.hub.cancel_epoch()),
-                    "Cancelled by user."
-                );
-                self.hub.set_task_active(true);
-            }
+            self.hub.set_task_active(true);
             status.running = true;
             status.paused_tasks.clear();
             status.activity = Activity::Reading;

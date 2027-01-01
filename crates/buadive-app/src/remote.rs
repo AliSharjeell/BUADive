@@ -8,8 +8,8 @@
 //!
 //! It lists the front window's controls, clicks and types, captures the screen, and runs goals with
 //! approvals answered on the phone. Every request needs the bearer key, `excluded_apps` stays
-//! hidden, and an unanswered approval is a denial. Publish it with `tailscale serve`, which keeps
-//! it inside the tailnet; the server itself refuses to bind anything but loopback.
+//! hidden, and an unanswered approval is a denial. This listener speaks plain HTTP, so it refuses to
+//! bind anything but loopback. Publish it with `tailscale serve`, which keeps it inside the tailnet.
 
 use crate::mcp::{constant_time_eq, parse_http_request_full};
 use anyhow::{anyhow, Context, Result};
@@ -27,11 +27,17 @@ use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 const MAX_NODES: usize = 200;
 const MAX_REQUEST: usize = 256 * 1024;
+const MAX_HEAD: usize = 8 * 1024;
+/// For the whole request, so a client can't hold a connection by trickling bytes.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How much of an unread body to throw away after an early reply. Closing with bytes waiting resets
+/// the connection, and the phone would see that instead of the reply.
+const MAX_DISCARD: u64 = 64 * 1024;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_QUEUE: usize = 20;
 /// Finished runs kept, so the phone can't miss a result when the next task starts right away.
@@ -52,6 +58,28 @@ struct Task {
     id: u64,
     goal: String,
     brain: String,
+    access: Arc<Access>,
+}
+
+/// One listener's key. Every request and task carries it, so cutting the phones off also reaches
+/// work that was let in just before.
+struct Access {
+    key: String,
+    live: AtomicBool,
+}
+
+impl Access {
+    fn new(key: String) -> Arc<Self> {
+        Arc::new(Self { key, live: AtomicBool::new(true) })
+    }
+
+    fn live(&self) -> bool {
+        self.live.load(Ordering::SeqCst)
+    }
+
+    fn revoke(&self) {
+        self.live.store(false, Ordering::SeqCst);
+    }
 }
 
 /// A model the phone can pick. `pick` is None for the Mac's own selection and the local model.
@@ -132,8 +160,8 @@ struct Run {
 }
 
 struct Remote {
-    key: String,
-    setup: Setup,
+    local_model: Option<String>,
+    local_brain: Option<String>,
     hub: SteeringHub,
     uia: UiaEngine,
     executor: ToolExecutor,
@@ -170,6 +198,9 @@ impl Reply {
     fn conflict(message: impl Into<String>) -> Self {
         Self::error("409 Conflict", message)
     }
+    fn unauthorized() -> Self {
+        Self::error("401 Unauthorized", "Wrong or missing key")
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -194,25 +225,8 @@ pub async fn serve_if_configured(cursor: Option<CursorAnimator>) -> Result<()> {
     anyhow::ensure!(key.len() >= 32, "The remote key is too short (32 characters minimum)");
 
     let addr = setup.bind;
-    let hub = SteeringHub::new();
-    let uia = UiaEngine::start()?;
-    let remote = Arc::new(Remote {
-        key,
-        setup,
-        executor: ToolExecutor::new(uia.clone(), cursor.clone(), AppCatalog::new_indexed()),
-        hub,
-        uia,
-        cursor,
-        shown: Mutex::new(None),
-        run: Mutex::new(None),
-        running: AtomicBool::new(false),
-        queue: Mutex::new(VecDeque::new()),
-        done: Mutex::new(VecDeque::new()),
-        pending: Mutex::new(None),
-        next_id: AtomicU64::new(1),
-        kept_awake: Mutex::new(None),
-    });
-
+    let access = Access::new(key);
+    let remote = Remote::new(cursor, UiaEngine::start()?, setup.local_model, setup.local_brain);
     let listener = TcpListener::bind(addr).await.with_context(|| format!("Failed to bind {addr}"))?;
     tracing::info!("phone remote listening on http://{addr}");
     loop {
@@ -224,28 +238,33 @@ pub async fn serve_if_configured(cursor: Option<CursorAnimator>) -> Result<()> {
                 continue;
             }
         };
-        let remote = Arc::clone(&remote);
-        tokio::spawn(async move { serve(stream, remote).await });
+        let (remote, access) = (Arc::clone(&remote), Arc::clone(&access));
+        tokio::spawn(async move {
+            let (remote, held) = (&remote, &access);
+            serve(stream, held, |path, body| async move { route(remote, held, &path, body).await }).await;
+        });
     }
 }
 
-async fn serve(mut stream: TcpStream, remote: Arc<Remote>) {
-    let reply = match read_request(&mut stream).await.as_deref().and_then(parse_http_request_full) {
-        None => Reply::error("400 Bad Request", "Malformed request"),
-        // Browsers send Origin. The phone app never does.
-        Some(req) if req.origin.is_some() => Reply::error("403 Forbidden", "Browser requests are not allowed"),
-        Some(req) if !authorized(req.authorization.as_deref(), &remote.key) => {
-            Reply::error("401 Unauthorized", "Wrong or missing key")
-        }
-        Some(req) if req.method != "POST" => Reply::error("405 Method Not Allowed", "Use POST"),
-        Some(req) => {
-            let body = if req.body.is_empty() { Ok(json!({})) } else { serde_json::from_slice(&req.body) };
-            match body {
+/// Answers one request. `handle` gets the path and body once the key has been checked.
+async fn serve<S, F, Fut>(mut stream: S, access: &Access, handle: F)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(String, Value) -> Fut,
+    Fut: Future<Output = Result<Reply>>,
+{
+    let request = tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream, access)).await;
+    let (reply, unread) = match request.unwrap_or_else(|_| Err(malformed())) {
+        Err(refused) => (refused, true),
+        Ok((path, body)) => {
+            let body = if body.is_empty() { Ok(json!({})) } else { serde_json::from_slice(&body) };
+            let reply = match body {
                 Err(e) => Reply::error("400 Bad Request", format!("Bad JSON: {e}")),
-                Ok(body) => route(&remote, &req.path, body)
+                Ok(body) => handle(path, body)
                     .await
                     .unwrap_or_else(|e| Reply::error("500 Internal Server Error", format!("{e:#}"))),
-            }
+            };
+            (reply, false)
         }
     };
     let head = format!(
@@ -255,36 +274,59 @@ async fn serve(mut stream: TcpStream, remote: Arc<Remote>) {
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(&reply.body).await;
     let _ = stream.shutdown().await;
+    if unread {
+        let mut rest = stream.take(MAX_DISCARD);
+        let _ = tokio::time::timeout(Duration::from_secs(1), tokio::io::copy(&mut rest, &mut tokio::io::sink())).await;
+    }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Option<Vec<u8>> {
+fn malformed() -> Reply {
+    Reply::error("400 Bad Request", "Malformed request")
+}
+
+/// Reads the path and body. The key is checked from the headers, before any of the body is read.
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S, access: &Access) -> Result<(String, Vec<u8>), Reply> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
-    let mut total: Option<usize> = None;
-    loop {
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp)).await.ok()?.ok()?;
-        if n == 0 {
-            return None;
+    let split = loop {
+        if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break split + 4;
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if total.is_none() {
-            if let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&buf[..split]);
-                let length = head
-                    .lines()
-                    .filter_map(|l| l.split_once(':'))
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-                    .map_or(Some(0), |(_, v)| v.trim().parse::<usize>().ok())?;
-                total = Some(split.checked_add(4)?.checked_add(length)?);
-            }
+        if buf.len() >= MAX_HEAD {
+            return Err(malformed());
         }
-        if total.unwrap_or(buf.len()) > MAX_REQUEST {
-            return None;
+        match stream.read(&mut tmp).await {
+            Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+            _ => return Err(malformed()),
         }
-        if total.is_some_and(|t| buf.len() >= t) {
-            return Some(buf);
+    };
+    let mut body = buf.split_off(split);
+    let req = parse_http_request_full(&buf).filter(|_| split <= MAX_HEAD).ok_or_else(malformed)?;
+    // Browsers send Origin. The phone app never does.
+    if req.origin.is_some() {
+        return Err(Reply::error("403 Forbidden", "Browser requests are not allowed"));
+    }
+    if !access.live() || !authorized(req.authorization.as_deref(), &access.key) {
+        return Err(Reply::unauthorized());
+    }
+    if req.method != "POST" {
+        return Err(Reply::error("405 Method Not Allowed", "Use POST"));
+    }
+    let length = String::from_utf8_lossy(&buf)
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+        .map_or(Some(0), |(_, v)| v.trim().parse::<usize>().ok())
+        .filter(|length| *length <= MAX_REQUEST)
+        .ok_or_else(malformed)?;
+    while body.len() < length {
+        match stream.read(&mut tmp).await {
+            Ok(n) if n > 0 => body.extend_from_slice(&tmp[..n]),
+            _ => return Err(malformed()),
         }
     }
+    body.truncate(length);
+    Ok((req.path, body))
 }
 
 fn authorized(header: Option<&str>, key: &str) -> bool {
@@ -293,7 +335,11 @@ fn authorized(header: Option<&str>, key: &str) -> bool {
         .is_some_and(|given| constant_time_eq(given.trim().as_bytes(), key.as_bytes()))
 }
 
-async fn route(remote: &Arc<Remote>, path: &str, body: Value) -> Result<Reply> {
+async fn route(remote: &Arc<Remote>, access: &Arc<Access>, path: &str, body: Value) -> Result<Reply> {
+    // The phone may have been cut off while its request was still arriving.
+    if !access.live() {
+        return Ok(Reply::unauthorized());
+    }
     match path {
         // None of these need the display.
         "/v1/run/status" => return Ok(Reply::ok(remote.run_status(body["after"].as_u64().unwrap_or(0) as usize))),
@@ -303,10 +349,7 @@ async fn route(remote: &Arc<Remote>, path: &str, body: Value) -> Result<Reply> {
             return Ok(Reply::ok(json!({ "ok": true })));
         }
         "/v1/run/stop" => {
-            // Stop means stop: nothing waiting starts afterwards.
-            remote.queue.lock().clear();
-            remote.hub.request_cancel();
-            remote.answer(None, false);
+            remote.stop();
             return Ok(Reply::ok(json!({ "ok": true })));
         }
         "/v1/run/approve" => {
@@ -323,20 +366,59 @@ async fn route(remote: &Arc<Remote>, path: &str, body: Value) -> Result<Reply> {
     if !remote.wake().await {
         return Ok(Reply::error("423 Locked", "The Mac is locked. Unlock it to keep going."));
     }
-    match path {
-        "/v1/status" => remote.status().await,
-        "/v1/observe" => remote.observe().await,
-        "/v1/act" => remote.act(&body).await,
-        "/v1/screen" => remote.screen(&body).await,
-        "/v1/apps" => remote.apps(&body).await,
-        "/v1/focus" => remote.focus(&body).await,
-        "/v1/pointer" => remote.pointer(&body).await,
-        "/v1/run" => remote.start_run(&body),
-        _ => Ok(Reply::error("404 Not Found", "Unknown endpoint")),
-    }
+    remote.handle(access, path, &body).await
 }
 
 impl Remote {
+    fn new(cursor: Option<CursorAnimator>, uia: UiaEngine, local_model: Option<String>, local_brain: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            local_model,
+            local_brain,
+            hub: SteeringHub::new(),
+            executor: ToolExecutor::new(uia.clone(), cursor.clone(), AppCatalog::new_indexed()),
+            uia,
+            cursor,
+            shown: Mutex::new(None),
+            run: Mutex::new(None),
+            running: AtomicBool::new(false),
+            queue: Mutex::new(VecDeque::new()),
+            done: Mutex::new(VecDeque::new()),
+            pending: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            kept_awake: Mutex::new(None),
+        })
+    }
+
+    /// The endpoints that need the display, once it is on. Waking it takes long enough for the
+    /// phone to have been cut off.
+    async fn handle(self: &Arc<Self>, access: &Arc<Access>, path: &str, body: &Value) -> Result<Reply> {
+        if !access.live() {
+            return Ok(Reply::unauthorized());
+        }
+        match path {
+            "/v1/status" => self.status().await,
+            "/v1/observe" => self.observe().await,
+            "/v1/act" => self.act(access, body).await,
+            "/v1/screen" => self.screen(body).await,
+            "/v1/apps" => self.apps(body).await,
+            "/v1/focus" => self.focus(body).await,
+            "/v1/pointer" => self.pointer(access, body).await,
+            "/v1/run" => self.start_run(access, body),
+            _ => Ok(Reply::error("404 Not Found", "Unknown endpoint")),
+        }
+    }
+
+    /// Stop means stop: nothing waiting starts afterwards.
+    fn stop(&self) {
+        {
+            // Cancelled under the same lock, so no task can leave the queue in between.
+            let mut queue = self.queue.lock();
+            queue.clear();
+            self.hub.request_cancel();
+        }
+        self.answer(None, false);
+    }
+
     fn answer(&self, id: Option<u64>, approve: bool) -> bool {
         let mut pending = self.pending.lock();
         if pending.as_ref().is_some_and(|p| id.is_none_or(|id| id == p.id)) {
@@ -381,9 +463,9 @@ impl Remote {
             "version": env!("CARGO_PKG_VERSION"),
             "front": window_json(&front, &cfg),
             "main_model": cfg.model,
-            "local_model": self.setup.local_model,
-            "local_control": self.setup.local_brain.is_some(),
-            "models": choice_list(&choices(&cfg, self.setup.local_model.as_deref())),
+            "local_model": self.local_model,
+            "local_control": self.local_brain.is_some(),
+            "models": choice_list(&choices(&cfg, self.local_model.as_deref())),
             "running": self.running.load(Ordering::SeqCst),
         })))
     }
@@ -415,7 +497,7 @@ impl Remote {
         Ok(Reply::ok(reply))
     }
 
-    async fn act(&self, body: &Value) -> Result<Reply> {
+    async fn act(&self, access: &Access, body: &Value) -> Result<Reply> {
         if self.running.load(Ordering::SeqCst) {
             return Ok(Reply::conflict("A task is running. Stop it before tapping."));
         }
@@ -456,6 +538,10 @@ impl Remote {
         // A tapped spot means "whatever is there", including menus and windows behind the front one.
         let target = if point.is_some() { None } else { snap.as_ref() };
         self.hub.reset_for_run();
+        // After the reset, which would otherwise wipe the cancel that comes with being cut off.
+        if !access.live() {
+            return Ok(Reply::unauthorized());
+        }
         Ok(match self.executor.execute(tool, args, target, &cfg).await {
             Ok(done) => Reply::ok(json!({ "ok": true, "summary": done.summary })),
             Err(e) => {
@@ -525,7 +611,7 @@ impl Remote {
 
     /// Trackpad motion, and the drag that ends a press-and-hold. Clicks and scrolls go through
     /// `act`, which has the guards for them.
-    async fn pointer(&self, body: &Value) -> Result<Reply> {
+    async fn pointer(&self, access: &Access, body: &Value) -> Result<Reply> {
         if self.running.load(Ordering::SeqCst) {
             return Ok(Reply::conflict("A task is running. Stop it before using the trackpad."));
         }
@@ -544,6 +630,9 @@ impl Remote {
             if std::iter::once(front).chain(under).any(|w| cfg.is_app_excluded(&w.process_name, &w.title)) {
                 return Ok(Reply::error("403 Forbidden", "This app is on BUA Dive's private list, so it stays hands-off."));
             }
+        }
+        if !access.live() {
+            return Ok(Reply::unauthorized());
         }
         let at = tokio::task::spawn_blocking(move || -> Result<(i32, i32)> {
             let lost = || anyhow!("macOS did not report the pointer position");
@@ -592,34 +681,63 @@ impl Remote {
         Ok(Reply::ok(json!({ "ok": true })))
     }
 
-    fn start_run(self: &Arc<Self>, body: &Value) -> Result<Reply> {
+    fn start_run(self: &Arc<Self>, access: &Arc<Access>, body: &Value) -> Result<Reply> {
         let goal = body["goal"].as_str().unwrap_or("").trim().to_string();
         if goal.is_empty() {
             return Ok(Reply::error("400 Bad Request", "Type a task first"));
         }
-        let task = Task { id: self.next_id.fetch_add(1, Ordering::SeqCst), goal, brain: body["brain"].as_str().unwrap_or("main").to_string() };
-        {
-            let mut queue = self.queue.lock();
-            if self.running.swap(true, Ordering::SeqCst) {
-                if queue.len() >= MAX_QUEUE {
-                    return Ok(Reply::conflict("The queue is full"));
-                }
-                queue.push_back(task);
-                return Ok(Reply::ok(json!({ "ok": true, "queued": true })));
-            }
-        }
+        let task = Task {
+            id: self.next_id.fetch_add(1, Ordering::SeqCst),
+            goal,
+            brain: body["brain"].as_str().unwrap_or("main").to_string(),
+            access: Arc::clone(access),
+        };
+        let started = match self.accept(task) {
+            Ok(Some(started)) => started,
+            Ok(None) => return Ok(Reply::ok(json!({ "ok": true, "queued": true }))),
+            Err(refused) => return Ok(refused),
+        };
         let remote = Arc::clone(self);
         tokio::spawn(async move {
-            let mut next = Some(task);
-            while let Some(task) = next {
-                next = remote.run_task(task).await;
+            let mut next = Some(started);
+            while let Some((task, epoch)) = next {
+                remote.run_task(task, epoch).await;
+                next = remote.next_task();
             }
         });
         Ok(Reply::ok(json!({ "ok": true })))
     }
 
-    /// Runs one task and hands back the next one waiting, if any.
-    async fn run_task(self: &Arc<Self>, task: Task) -> Option<Task> {
+    /// Hands the task back with the cancel count if it can start now, or queues it.
+    fn accept(&self, task: Task) -> Result<Option<(Task, u64)>, Reply> {
+        let mut queue = self.queue.lock();
+        if !task.access.live() {
+            return Err(Reply::unauthorized());
+        }
+        if !self.running.swap(true, Ordering::SeqCst) {
+            return Ok(Some((task, self.hub.cancel_epoch())));
+        }
+        if queue.len() >= MAX_QUEUE {
+            return Err(Reply::conflict("The queue is full"));
+        }
+        queue.push_back(task);
+        Ok(None)
+    }
+
+    /// The next task waiting, if any. The cancel count is read here and not when the task was
+    /// queued, so stopping one task leaves the ones behind it alone.
+    fn next_task(&self) -> Option<(Task, u64)> {
+        let mut queue = self.queue.lock();
+        while let Some(task) = queue.pop_front() {
+            if task.access.live() {
+                return Some((task, self.hub.cancel_epoch()));
+            }
+        }
+        self.running.store(false, Ordering::SeqCst);
+        None
+    }
+
+    async fn run_task(self: &Arc<Self>, task: Task, epoch: u64) {
         let traces = TraceStore::new();
         *self.run.lock() = Some(Run {
             id: task.id,
@@ -629,7 +747,7 @@ impl Remote {
             result: None,
         });
         // A second task, so a panic inside a run still ends it for the phone.
-        let work = tokio::spawn(Arc::clone(self).run_goal(task.goal.clone(), task.brain.clone(), traces));
+        let work = tokio::spawn(Arc::clone(self).run_goal(AppConfig::load(), task.clone(), epoch, traces));
         let result = match work.await {
             Ok(Ok(done)) => done,
             Ok(Err(e)) => (false, format!("{e:#}")),
@@ -644,20 +762,15 @@ impl Remote {
             run.result = Some(result);
         }
         self.answer(None, false);
-        let mut queue = self.queue.lock();
-        let next = queue.pop_front();
-        if next.is_none() {
-            self.running.store(false, Ordering::SeqCst);
-        }
-        next
     }
 
-    async fn run_goal(self: Arc<Self>, goal: String, brain: String, traces: TraceStore) -> Result<(bool, String)> {
-        let mut cfg = AppConfig::load();
-        let local = self.setup.local_model.as_deref();
-        use_choice(&mut cfg, &brain, local)?;
-        if self.setup.local_brain.is_some() && cfg.provider == ProviderKind::OpenAiByok && Some(cfg.model.as_str()) == local {
+    /// `epoch` is the cancel count from when the task left the queue. A Stop since then ends it.
+    async fn run_goal(self: Arc<Self>, mut cfg: AppConfig, task: Task, epoch: u64, traces: TraceStore) -> Result<(bool, String)> {
+        let local = self.local_model.as_deref();
+        use_choice(&mut cfg, &task.brain, local)?;
+        if self.local_brain.is_some() && cfg.provider == ProviderKind::OpenAiByok && Some(cfg.model.as_str()) == local {
             self.brain_command("start").await?;
+            anyhow::ensure!(epoch == self.hub.cancel_epoch(), "Cancelled by user.");
         }
         let _awake = StayAwake::start();
         // Its own engine: the phone refreshing its list must not expire the ids this run is using.
@@ -680,10 +793,9 @@ impl Remote {
         let harness = AgentHarness::new(providers.clone(), executor, traces, self.hub.clone())
             .with_confirm_handler(move |action, target, _| !confirm || asker.ask_phone(action, target));
         let mut events = self.hub.subscribe();
-        let words = goal.split_whitespace().count();
-        let outcome = harness
-            .run_with_events(SteerEvent::text_final(&goal, words), cfg, None, None, &mut events)
-            .await;
+        let mut input = SteerEvent::text_final(&task.goal, task.goal.split_whitespace().count());
+        input.queued_epoch = Some(epoch);
+        let outcome = harness.run_with_events(input, cfg, None, None, &mut events).await;
         providers.shutdown_all().await;
         let outcome = outcome?;
         Ok((outcome.success, outcome.summary))
@@ -711,7 +823,7 @@ impl Remote {
     }
 
     async fn brain_command(&self, action: &str) -> Result<String> {
-        let script = self.setup.local_brain.as_ref().context("No local model is set up for remote mode")?;
+        let script = self.local_brain.as_ref().context("No local model is set up for remote mode")?;
         let out = tokio::time::timeout(
             Duration::from_secs(100),
             tokio::process::Command::new(script).arg(action).stdin(std::process::Stdio::null()).output(),
@@ -842,9 +954,10 @@ impl Drop for StayAwake {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn models_come_from_the_mac_settings() {
-        use super::*;
         let mut cfg = AppConfig { provider: ProviderKind::Claude, model: "a".into(), ..AppConfig::default() };
         cfg.accounts.clear();
         cfg.default_models = [(ProviderKind::Codex, ("b".into(), cfg.reasoning_effort))].into();
@@ -855,8 +968,6 @@ mod tests {
         assert_eq!((cfg.provider.clone(), cfg.model.as_str()), (ProviderKind::Codex, "b"));
         assert!(use_choice(&mut cfg, "grok", None).is_err());
     }
-
-    use super::*;
 
     #[test]
     fn the_key_has_to_match_exactly() {
@@ -871,5 +982,138 @@ mod tests {
     fn clip_respects_character_boundaries() {
         assert_eq!(clip("héllo", 2), "hé…");
         assert_eq!(clip("héllo", 5), "héllo");
+    }
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Sends `sent`, keeps the connection open and returns the reply.
+    async fn reply_to(sent: &str, access: &Access) -> String {
+        let (mut phone, mac) = tokio::io::duplex(64 * 1024);
+        phone.write_all(sent.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        let handler = |path: String, body: Value| async move { Ok(Reply::ok(json!({ "path": path, "body": body }))) };
+        tokio::join!(serve(mac, access, handler), async { phone.read_to_string(&mut reply).await.unwrap() });
+        reply
+    }
+
+    fn request(key: &str, extra: &str, body: &str) -> String {
+        format!("POST /v1/x HTTP/1.1\r\nHost: mac\r\nAuthorization: Bearer {key}\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_right_key_reaches_the_handler() {
+        let access = Access::new(KEY.into());
+        let reply = reply_to(&request(KEY, "", r#"{"a":1}"#), &access).await;
+        assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(r#""path":"/v1/x""#) && reply.contains(r#""a":1"#), "{reply}");
+        assert!(reply_to(&request("wrong", "", ""), &access).await.starts_with("HTTP/1.1 401"));
+        assert!(reply_to("POST /v1/x HTTP/1.1\r\n\r\n", &access).await.starts_with("HTTP/1.1 401"));
+        assert!(reply_to(&request(KEY, "Origin: http://a\r\n", ""), &access).await.starts_with("HTTP/1.1 403"));
+        access.revoke();
+        assert!(reply_to(&request(KEY, "", ""), &access).await.starts_with("HTTP/1.1 401"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wrong_key_is_refused_before_the_body_arrives() {
+        let access = Access::new(KEY.into());
+        let started = tokio::time::Instant::now();
+        let reply = reply_to("POST /v1/x HTTP/1.1\r\nAuthorization: Bearer wrong\r\nContent-Length: 200000\r\n\r\n", &access).await;
+        assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_requests_are_refused() {
+        let access = Access::new(KEY.into());
+        let long = format!("X-Long: {}\r\n", "a".repeat(MAX_HEAD));
+        assert!(reply_to(&request(KEY, &long, ""), &access).await.starts_with("HTTP/1.1 400"));
+        let head = format!("POST /v1/x HTTP/1.1\r\nAuthorization: Bearer {KEY}\r\nContent-Length: {}\r\n\r\n", MAX_REQUEST + 1);
+        assert!(reply_to(&head, &access).await.starts_with("HTTP/1.1 400"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_trickling_client_is_dropped() {
+        let (mut phone, mac) = tokio::io::duplex(1024);
+        let access = Access::new(KEY.into());
+        let started = tokio::time::Instant::now();
+        let trickle = async {
+            while phone.write_all(b"P").await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::join!(serve(mac, &access, |_, _| async { unreachable!() }), trickle);
+        assert!(started.elapsed() <= READ_TIMEOUT + Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    /// Starting several UI Automation engines at once fails, so the tests share one.
+    fn test_remote(local_brain: Option<String>) -> Arc<Remote> {
+        static UIA: std::sync::OnceLock<UiaEngine> = std::sync::OnceLock::new();
+        let uia = UIA.get_or_init(|| UiaEngine::start().unwrap()).clone();
+        Remote::new(None, uia, Some("local-test".into()), local_brain)
+    }
+
+    fn task(id: u64, access: &Arc<Access>) -> Task {
+        Task { id, goal: "Check the first item".into(), brain: "local".into(), access: Arc::clone(access) }
+    }
+
+    #[tokio::test]
+    async fn stop_empties_the_queue_and_refuses_the_waiting_approval() {
+        let (remote, access) = (test_remote(None), Access::new(KEY.into()));
+        let (_, epoch) = remote.accept(task(1, &access)).ok().flatten().unwrap();
+        assert!(remote.accept(task(2, &access)).ok().unwrap().is_none());
+        let (tx, rx) = mpsc::channel();
+        *remote.pending.lock() = Some(Pending { id: 9, action: "click".into(), target: "Send".into(), answer: tx });
+        remote.stop();
+        assert_eq!(rx.try_recv(), Ok(false));
+        assert_ne!(epoch, remote.hub.cancel_epoch());
+        assert!(remote.next_task().is_none());
+        assert!(!remote.running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn stopping_one_task_leaves_the_next_one_alone() {
+        let (remote, access) = (test_remote(None), Access::new(KEY.into()));
+        remote.accept(task(1, &access)).ok().flatten().unwrap();
+        assert!(remote.accept(task(2, &access)).ok().unwrap().is_none());
+        remote.hub.request_cancel();
+        let (next, epoch) = remote.next_task().unwrap();
+        assert_eq!((next.id, epoch), (2, remote.hub.cancel_epoch()));
+    }
+
+    #[tokio::test]
+    async fn nothing_from_a_phone_that_was_cut_off_starts() {
+        let remote = test_remote(None);
+        let (gone, other) = (Access::new(KEY.into()), Access::new(KEY.into()));
+        remote.accept(task(1, &other)).ok().flatten().unwrap();
+        assert!(remote.accept(task(2, &gone)).ok().unwrap().is_none());
+        assert!(remote.accept(task(3, &other)).ok().unwrap().is_none());
+        gone.revoke();
+        assert_eq!(remote.next_task().unwrap().0.id, 3);
+        for path in ["/v1/act", "/v1/pointer", "/v1/focus", "/v1/run", "/v1/screen"] {
+            let reply = remote.handle(&gone, path, &json!({ "goal": "x" })).await.unwrap();
+            assert_eq!(reply.status, "401 Unauthorized", "{path}");
+        }
+        for path in ["/v1/run/approve", "/v1/run/stop", "/v1/brain"] {
+            let reply = route(&remote, &gone, path, json!({ "id": 1 })).await.unwrap();
+            assert_eq!(reply.status, "401 Unauthorized", "{path}");
+        }
+        assert_eq!(remote.accept(task(4, &gone)).err().unwrap().status, "401 Unauthorized");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_while_the_local_model_loads_ends_the_task() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = std::env::temp_dir().join(format!("buadive-slow-model-{}", std::process::id()));
+        std::fs::write(&script, "#!/bin/sh\nsleep 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (remote, access) = (test_remote(Some(script.display().to_string())), Access::new(KEY.into()));
+        let (task, epoch) = remote.accept(task(1, &access)).ok().flatten().unwrap();
+        let run = Arc::clone(&remote).run_goal(AppConfig::default(), task, epoch, TraceStore::new());
+        let (result, ()) = tokio::join!(run, async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            remote.stop();
+        });
+        std::fs::remove_file(script).unwrap();
+        assert!(result.unwrap_err().to_string().contains("Cancelled"));
     }
 }
