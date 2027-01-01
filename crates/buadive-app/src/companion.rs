@@ -3556,6 +3556,23 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[test]
+    fn speaking_speed_and_volume_appear_once_replies_are_read() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 1;
+        let mut rt = preview_runtime(state, (1140., 1600.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("seg-speech-volume").is_none());
+        rt.update(|s, _| s.cfg_snapshot.voice.feedback_mode = buadive_core::VoiceFeedbackMode::Conversational);
+        rt.frame(0.3);
+        rt.try_click_by_role_in("seg-speech-speed", "radio", "1.5×").unwrap();
+        rt.frame(0.3);
+        rt.try_click_by_role_in("seg-speech-volume", "radio", "50%").unwrap();
+        assert_eq!((rt.state.cfg_snapshot.voice.speech_speed, rt.state.cfg_snapshot.voice.speech_volume), (150, 50));
+    }
+
     #[test]
     fn voice_tab_shows_model_names_with_languages_and_retires_moonshine_to_legacy_dropdown() {
         let mut state = CompanionState::preview_demo();

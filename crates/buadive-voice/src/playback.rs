@@ -13,6 +13,7 @@ struct Samples {
     phase: u64,
     left: f32,
     right: f32,
+    gain: f32,
 }
 
 impl Samples {
@@ -24,6 +25,7 @@ impl Samples {
             phase: u64::from(rate),
             left: 0.,
             right: 0.,
+            gain: 1.,
         }
     }
 
@@ -39,31 +41,31 @@ impl Samples {
         }
         let sample = self.left + (self.right - self.left) * self.phase as f32 / rate as f32;
         self.phase += u64::from(self.source_rate);
-        Ok(sample)
+        Ok(sample * self.gain)
     }
 }
 
-pub fn play_speech(incoming: Receiver<Vec<i16>>, guard: SpeechFeedbackGuard) -> Result<()> {
-    play_at_rate(incoming, guard, 16_000)
+pub fn play_speech(incoming: Receiver<Vec<i16>>, guard: SpeechFeedbackGuard, gain: f32) -> Result<()> {
+    play_at_rate(incoming, guard, 16_000, gain)
 }
 
 #[cfg(target_os = "linux")]
-pub fn play_kokoro(pcm: Vec<i16>, guard: SpeechFeedbackGuard) -> Result<()> {
+pub fn play_kokoro(pcm: Vec<i16>, guard: SpeechFeedbackGuard, gain: f32) -> Result<()> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     tx.try_send(pcm)?;
     drop(tx);
-    play_at_rate(rx, guard, 24_000)
+    play_at_rate(rx, guard, 24_000, gain)
 }
 
-fn play_at_rate(incoming: Receiver<Vec<i16>>, guard: SpeechFeedbackGuard, source_rate: u32) -> Result<()> {
+fn play_at_rate(incoming: Receiver<Vec<i16>>, guard: SpeechFeedbackGuard, source_rate: u32, gain: f32) -> Result<()> {
     let device = cpal::default_host()
         .default_output_device()
         .ok_or_else(|| anyhow!("No audio output device"))?;
     let config = device.default_output_config()?;
     match config.sample_format() {
-        cpal::SampleFormat::F32 => play::<f32>(device, config.into(), incoming, guard, source_rate),
-        cpal::SampleFormat::I16 => play::<i16>(device, config.into(), incoming, guard, source_rate),
-        cpal::SampleFormat::U16 => play::<u16>(device, config.into(), incoming, guard, source_rate),
+        cpal::SampleFormat::F32 => play::<f32>(device, config.into(), incoming, guard, source_rate, gain),
+        cpal::SampleFormat::I16 => play::<i16>(device, config.into(), incoming, guard, source_rate, gain),
+        cpal::SampleFormat::U16 => play::<u16>(device, config.into(), incoming, guard, source_rate, gain),
         format => bail!("Unsupported audio output: {format}"),
     }
 }
@@ -74,10 +76,12 @@ fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(
     incoming: Receiver<Vec<i16>>,
     guard: SpeechFeedbackGuard,
     source_rate: u32,
+    gain: f32,
 ) -> Result<()> {
     let channels = config.channels as usize;
     let rate = config.sample_rate.0;
     let mut samples = Samples::new(incoming, rate, source_rate);
+    samples.gain = gain;
     let (done, rx) = mpsc::sync_channel(1);
     let failed = done.clone();
     let mut ended = false;
@@ -135,6 +139,16 @@ fn interpolation_survives_a_gap_between_blocks() {
     assert_eq!(samples.next(32000), Ok(0.5));
     assert_eq!(samples.next(32000), Ok(0.25));
     assert_eq!(samples.next(32000), Err(TryRecvError::Disconnected));
+}
+
+#[test]
+fn volume_scales_the_speech() {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.try_send(vec![16384, 16384]).unwrap();
+    let mut samples = Samples::new(rx, 16_000, 16_000);
+    samples.gain = 0.5;
+    assert_eq!(samples.next(16_000), Ok(0.));
+    assert_eq!(samples.next(16_000), Ok(0.25));
 }
 
 #[test]

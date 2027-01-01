@@ -73,7 +73,8 @@ impl Kokoro {
         })
     }
 
-    pub fn synthesize(&mut self, text: &str) -> Result<Vec<i16>> {
+    /// 24 kHz samples of the text, spoken at `speed` times the voice's pace.
+    pub fn synthesize(&mut self, text: &str, speed: f32) -> Result<Vec<i16>> {
         if text.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -95,7 +96,7 @@ impl Kokoro {
         while !remaining.is_empty() {
             let end = chunk_end(remaining, space);
             let chunk = &remaining[..end];
-            self.synthesize_chunk(chunk, &mut pcm)?;
+            self.synthesize_chunk(chunk, speed, &mut pcm)?;
             remaining = &remaining[end..];
             while remaining.first() == Some(&space) {
                 remaining = &remaining[1..];
@@ -104,7 +105,7 @@ impl Kokoro {
         Ok(pcm)
     }
 
-    fn synthesize_chunk(&mut self, tokens: &[i64], pcm: &mut Vec<i16>) -> Result<()> {
+    fn synthesize_chunk(&mut self, tokens: &[i64], speed: f32, pcm: &mut Vec<i16>) -> Result<()> {
         // The voice table is indexed by unpadded phoneme count minus one.
         let style_offset = (tokens.len() - 1) * STYLE_WIDTH;
         let style = self.voice[style_offset..style_offset + STYLE_WIDTH].to_vec();
@@ -115,7 +116,7 @@ impl Kokoro {
 
         let tokens = Tensor::from_array(([1, padded.len()], padded))?;
         let style = Tensor::from_array(([1, STYLE_WIDTH], style))?;
-        let speed = Tensor::from_array(([1usize], vec![1.0_f32]))?;
+        let speed = Tensor::from_array(([1usize], vec![speed]))?;
         let outputs = self
             .session
             .run(ort::inputs!["tokens" => tokens, "style" => style, "speed" => speed])
