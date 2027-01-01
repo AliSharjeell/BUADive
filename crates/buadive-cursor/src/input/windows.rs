@@ -103,6 +103,12 @@ fn same_process_hwnd(a: HWND, b: HWND) -> bool {
     pid_a != 0 && pid_a == pid_b
 }
 
+/// Whether (x, y) is on `window` or one of its own popups, not on the taskbar or another
+/// window lying over it.
+pub fn on_window(window: isize, x: i32, y: i32) -> bool {
+    PointerTarget::at(window, x, y).is_ok()
+}
+
 /// The taskbar or desktop that would take a click meant for `window` at (x, y), as
 /// (left, top, right, bottom). None when the window itself, or one of its popups, is hit.
 pub fn shell_covering(window: isize, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {

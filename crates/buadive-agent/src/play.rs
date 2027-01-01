@@ -9,7 +9,7 @@ use anyhow::{anyhow, Result};
 use buadive_core::SteeringHub;
 use buadive_cursor::{
     capture_region_bgra, emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
-    foreground_window_rect, hover_point, mouse_click, mouse_drag_cancellable, set_key, BatchCursorScope,
+    foreground_window_rect, hover_point, mouse_click, mouse_drag_cancellable, on_window, set_key, BatchCursorScope,
     DragOptions,
 };
 use buadive_providers::is_consequential_label;
@@ -39,6 +39,10 @@ pub trait PlayIo {
     fn drag(&mut self, from: (i32, i32), to: (i32, i32), ms: u64) -> Result<()>;
     /// Why play must end now, if it must.
     fn interrupted(&mut self) -> Option<String>;
+    /// Whether something lies over the game at this point, so a click there would miss it.
+    fn covered(&mut self, _x: i32, _y: i32) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +70,8 @@ pub struct PlayReport {
     pub frames: u64,
     pub taps: u64,
     pub clicks: u64,
+    /// Clicks and drags not sent because something else covers the game there.
+    pub covered: u64,
     pub log: VecDeque<String>,
     pub ended: String,
 }
@@ -85,6 +91,9 @@ impl std::fmt::Display for PlayReport {
         // A slow script reacts late, and the model cannot see that from the score alone.
         if secs >= 3.0 && (self.frames as f64 / secs) < 15.0 {
             write!(f, "\nIt looked only a few times a second: keep drags short (20 ms), avoid long sleeps and do less per frame.")?;
+        }
+        if self.covered > 0 {
+            write!(f, "\n{} clicks or drags were not sent: something covers the game there (the taskbar or another window), so search only the game itself.", self.covered)?;
         }
         for line in &self.log {
             write!(f, "\nprint: {line}")?;
@@ -492,6 +501,10 @@ fn register(engine: &mut Engine, session: &Rc<RefCell<Session>>) {
     on!("click", |s, x: Dynamic, y: Dynamic| -> () {
         s.input()?;
         let (x, y) = s.point(num(&x)?, num(&y)?);
+        if s.io.covered(x, y) {
+            s.report.covered += 1;
+            return Ok(());
+        }
         s.io.click(x, y).map_err(|e| fail(e.to_string()))?;
         s.clicked.push((x as i64, y as i64));
         s.clicked_at = Instant::now();
@@ -501,6 +514,10 @@ fn register(engine: &mut Engine, session: &Rc<RefCell<Session>>) {
     on!("hover", |s, x: Dynamic, y: Dynamic| -> () {
         s.input()?;
         let (x, y) = s.point(num(&x)?, num(&y)?);
+        if s.io.covered(x, y) {
+            s.report.covered += 1;
+            return Ok(());
+        }
         s.io.hover(x, y).map_err(|e| fail(e.to_string()))
     });
     on!("drag", |s, x1: Dynamic, y1: Dynamic, x2: Dynamic, y2: Dynamic, ms: Dynamic| -> () {
@@ -508,6 +525,10 @@ fn register(engine: &mut Engine, session: &Rc<RefCell<Session>>) {
         let from = s.point(num(&x1)?, num(&y1)?);
         let to = s.point(num(&x2)?, num(&y2)?);
         let ms = num(&ms)?.clamp(20, 2_000) as u64;
+        if s.io.covered(from.0, from.1) || s.io.covered(to.0, to.1) {
+            s.report.covered += 1;
+            return Ok(());
+        }
         s.io.drag(from, to, ms).map_err(|e| fail(e.to_string()))?;
         s.paused = Instant::now();
         Ok(())
@@ -647,6 +668,11 @@ impl PlayIo for Desktop {
         mouse_drag_cancellable(self.window, fx, fy, tx, ty, &options, None, || self.cancelled())
     }
 
+    fn covered(&mut self, x: i32, y: i32) -> bool {
+        let (x, y) = self.area.to_screen_point(x as f64, y as f64);
+        !on_window(self.window, x, y)
+    }
+
     fn interrupted(&mut self) -> Option<String> {
         if self.cancelled() {
             return Some("stopped by the user".into());
@@ -755,6 +781,10 @@ mod tests {
         fn interrupted(&mut self) -> Option<String> {
             None
         }
+        // A taskbar lies over the right-hand edge.
+        fn covered(&mut self, x: i32, _y: i32) -> bool {
+            x >= 115
+        }
     }
 
     fn play(
@@ -829,6 +859,14 @@ mod tests {
             short(),
         );
         assert_eq!(report.log, ["true"], "{report}");
+    }
+
+    #[test]
+    fn clicks_on_what_covers_the_game_are_not_sent() {
+        let (report, events) = play(r#"click(117, 10); drag(10, 10, 119, 10, 20); hover(116, 1); click(10, 10);"#, runner, short());
+        assert_eq!(events, ["click 10 10"]);
+        assert_eq!(report.covered, 3, "{report}");
+        assert!(report.to_string().contains("covers the game"), "{report}");
     }
 
     #[test]

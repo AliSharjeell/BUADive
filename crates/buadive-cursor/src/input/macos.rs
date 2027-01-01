@@ -294,6 +294,11 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
     perform_click(x, y, false, false)
 }
 
+/// Whether (x, y) is on `window`.
+pub fn on_window(window: isize, x: i32, y: i32) -> bool {
+    check_target(window, x, y).is_ok()
+}
+
 /// The Dock is not clicked through by mistake here; see the Windows version.
 pub fn shell_covering(_window: isize, _x: i32, _y: i32) -> Option<(i32, i32, i32, i32)> {
     None
