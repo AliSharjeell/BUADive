@@ -33,6 +33,12 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
         return Err(anyhow!("empty model response"));
     }
 
+    // DeepSeek's DSML markup instead of JSON. Checked first, because a parameter such as
+    // `{"text":"hello"}` would otherwise read as a reply.
+    if let Some(decision) = parse_dsml(trimmed) {
+        return Ok(decision);
+    }
+
     // 0. A plan followed by a done in the same reply: run the plan.
     if let Some(plan) = plan_before_done(trimmed) {
         return Ok(plan);
@@ -182,6 +188,62 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
         "could not parse JSON decision from model output: {}",
         &trimmed.chars().take(240).collect::<String>()
     ))
+}
+
+/// Tool calls written in DeepSeek's DSML markup, which some OpenAI-compatible endpoints pass
+/// through as plain text: `<｜DSML｜invoke name="…">` with `<｜DSML｜parameter name="…">` inside.
+fn parse_dsml(text: &str) -> Option<AgentDecision> {
+    let start = text.match_indices('<').map(|(at, _)| at).find(|&at| is_dsml_tag(&text[at + 1..]))?;
+    // A JSON reply that only quotes the markup is not a tool call.
+    if text[..start].contains('{') {
+        return None;
+    }
+    let mut steps = Vec::new();
+    for invoke in text[start..].split("invoke name=\"").skip(1) {
+        let (tool, body) = invoke.split_once('"')?;
+        steps.push(serde_json::json!({ "tool": tool, "args": dsml_args(body) }));
+    }
+    if steps.is_empty() {
+        return None;
+    }
+    parse_decision_value(&serde_json::json!({ "steps": steps }))
+}
+
+/// Whether a `<` is followed by `｜DSML`, with one or more full-width or plain bars.
+fn is_dsml_tag(after: &str) -> bool {
+    let name = after.trim_start_matches(['｜', '|']);
+    name.len() < after.len() && name.starts_with("DSML")
+}
+
+/// The parameters of one DSML call. A parameter named `args` holds the whole argument object.
+fn dsml_args(body: &str) -> Value {
+    let mut args = serde_json::Map::new();
+    for parameter in body.split("parameter name=\"").skip(1) {
+        let Some((name, rest)) = parameter.split_once('"') else {
+            continue;
+        };
+        // Usually `>value` after the attributes. Some replies write `:value` instead.
+        let (attributes, value) = match rest.trim_start().strip_prefix(':') {
+            Some(value) => ("", value),
+            None => rest.split_once('>').unwrap_or(("", "")),
+        };
+        let end = value.match_indices("</").find(|(at, _)| is_dsml_tag(&value[at + 2..]));
+        let value = end.map_or(value, |(at, _)| &value[..at]);
+        let parsed = if attributes.contains("string=\"true\"") {
+            None
+        } else {
+            // Only the first JSON value: a reply cut off early can trail stray braces.
+            serde_json::Deserializer::from_str(value).into_iter::<Value>().next().and_then(Result::ok)
+        };
+        let value = parsed.unwrap_or_else(|| Value::String(value.to_string()));
+        match value {
+            Value::Object(whole) if name == "args" => args.extend(whole),
+            value => {
+                args.insert(name.to_string(), value);
+            }
+        }
+    }
+    Value::Object(args)
 }
 
 /// Some models send a plan and then a `{"done"}` in the same reply (seen with
@@ -530,6 +592,28 @@ mod tests {
         let AgentDecision::Steps { steps, .. } = extract_decision(batch).unwrap() else { panic!() };
         assert_eq!(steps[1].args["quiet"], true);
         assert!(steps[0].args.get("quiet").is_none());
+    }
+
+    #[test]
+    fn reads_deepseek_dsml_tool_calls() {
+        // Both forms from issue #168, with the replies' full-width bars.
+        let closed = "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"screenshot\">\n<｜｜DSML｜｜ parameter name=\"args\" string=\"false\">{\"resolution\": \"720p\", \"scope\": \"full\"}</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+        let cut = "<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"screenshot\">\n<｜｜DSML｜｜ parameter name=\"args\":{\"resolution\":\"720p\"}}";
+        for (reply, args) in [(closed, serde_json::json!({"resolution": "720p", "scope": "full"})), (cut, serde_json::json!({"resolution": "720p"}))] {
+            let AgentDecision::Steps { steps, .. } = extract_decision(reply).unwrap() else { panic!("{reply}") };
+            assert_eq!(steps, [PlannedStep { tool: "screenshot".into(), args }]);
+        }
+        // Separate parameters, text kept as written, and a parameter that looks like a reply.
+        let typed = "Typing it now.\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"type_text\">\n<｜DSML｜parameter name=\"text\" string=\"true\"> </b> {x}\n</｜DSML｜parameter>\n<｜DSML｜parameter name=\"press_enter\" string=\"false\">true</｜DSML｜parameter>\n</｜DSML｜invoke>\n<|DSML|invoke name=\"wait\">\n<|DSML|parameter name=\"ms\" string=\"false\">300</|DSML|parameter>\n</|DSML|invoke>\n</｜DSML｜function_calls>";
+        let AgentDecision::Steps { steps, .. } = extract_decision(typed).unwrap() else { panic!() };
+        assert_eq!(steps[0].args, serde_json::json!({"text": " </b> {x}\n", "press_enter": true}));
+        assert_eq!((steps[1].tool.as_str(), &steps[1].args["ms"]), ("wait", &serde_json::json!(300)));
+        let done = "<｜DSML｜invoke name=\"done\">\n<｜DSML｜parameter name=\"summary\" string=\"true\">Opened it.</｜DSML｜parameter>\n</｜DSML｜invoke>";
+        assert!(matches!(extract_decision(done), Ok(AgentDecision::Done { summary, .. }) if summary == "Opened it."));
+        // A reply that only mentions the markup stays a reply, and markup without a call is an error.
+        let quoted = r#"{"done":"It wrote <｜DSML｜invoke name=\"x\"> instead of JSON."}"#;
+        assert!(matches!(extract_decision(quoted), Ok(AgentDecision::Done { .. })));
+        assert!(extract_decision("<｜｜DSML｜｜ calls>").is_err());
     }
 
     #[test]
