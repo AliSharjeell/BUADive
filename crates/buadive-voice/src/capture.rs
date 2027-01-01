@@ -1271,6 +1271,16 @@ fn run_continuous_listening(
                         hub.request_cancel();
                     } else if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
+                    } else if hub.awaiting_clarification() && speech_epoch == hub.cancel_epoch() {
+                        // A single word can be a complete answer to a question.
+                        // Preserve the usual speaker/echo/Stop checks above without
+                        // interpreting the answer as a new desktop or app command.
+                        let words = chosen.split_whitespace().count();
+                        if words != 0 {
+                            hub.send(SteerEvent::voice_final(chosen.clone(), words)
+                                .in_session(session).in_utterance(utterance)
+                                .with_intent_generation(hub.intent_generation()));
+                        }
                     } else if let Some(commands) = buadive_core::app_command::parse(&chosen_raw)
                         .filter(|_| !steerer.has_started())
                     {

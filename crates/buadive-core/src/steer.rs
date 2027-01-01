@@ -858,14 +858,14 @@ mod clarification_route_tests {
         let hub = SteeringHub::new();
         let mut normal = hub.subscribe();
         let q = hub.begin_clarification(hub.intent_generation(), Some((1, None)), true).unwrap();
-        hub.send(SteerEvent::text_final("old request".into(), 2).in_session(1));
+        hub.send(SteerEvent::text_final("old request", 2).in_session(1));
         assert!(q.try_answer().is_none());
-        hub.send(SteerEvent::text_final("Wax vault".into(), 2).in_session(2));
+        hub.send(SteerEvent::text_final("Wax vault", 2).in_session(2));
         assert_eq!(q.try_answer().as_deref(), Some("Wax vault"));
         assert!(normal.try_recv().is_err());
         assert!(!q.choose("duplicate"));
         drop(q);
-        hub.send(SteerEvent::text_final("next task".into(), 2).in_session(3));
+        hub.send(SteerEvent::text_final("next task", 2).in_session(3));
         assert_eq!(normal.try_recv().unwrap().text, "next task");
     }
 }
