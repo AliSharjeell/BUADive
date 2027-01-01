@@ -20,6 +20,8 @@ pub use types::{
     UiSnapshot, WindowInfo,
 };
 pub use watcher::{UiaChangeSignal, UiaEventWatcher};
+#[cfg(windows)]
+pub use engine::foreground_window;
 #[cfg(target_os = "macos")]
 pub use engine::{
     foreground_window, is_system_hud_at, is_system_hud_owner, is_verified_system_hud_owner,

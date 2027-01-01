@@ -391,7 +391,11 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: if cfg.automatic_updates {
+                "Automatic updates enabled".into()
+            } else {
+                "Automatic updates disabled".into()
+            },
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -551,7 +555,11 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: if cfg.automatic_updates {
+                "Automatic updates enabled".into()
+            } else {
+                "Automatic updates disabled".into()
+            },
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -877,9 +885,13 @@ impl CompanionState {
         });
     }
 
-    fn check_updates(&mut self) {
+    fn check_updates(&mut self, force: bool) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.checking { return; }
+        if !force && !self.cfg_snapshot.automatic_updates {
+            self.update_status = "Automatic updates disabled".into();
+            return;
+        }
         self.checking = true;
         deps.runtime.spawn(async move {
             let result = crate::updates::check().await;
@@ -2094,7 +2106,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let updates = ready_handle.clone();
             ready_deps.runtime.spawn(async move {
                 loop {
-                    updates.update(|s, _| s.check_updates());
+                    updates.update(|s, _| s.check_updates(false));
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
                 }
             });
@@ -2881,6 +2893,37 @@ mod tests {
             assert_eq!(s.cfg_snapshot.hotkeys.toggle_notch, expected);
             assert_eq!(s.hotkey_edit.text, expected);
         }
+    }
+
+    #[test]
+    fn welcome_switches_to_an_already_signed_in_provider() {
+        let mut state = CompanionState::preview_demo();
+        state.setup_page = Some(2);
+        let cfg = &mut state.cfg_snapshot;
+        cfg.add_account(ProviderKind::Codex, "Work", "saved-codex-model").unwrap();
+        let work = cfg.account_id(&ProviderKind::Codex).unwrap();
+        cfg.select_account(ProviderKind::Antigravity, None, "gemini-helium");
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+
+        assert_eq!(rt.state.cfg_snapshot.provider, ProviderKind::Antigravity);
+        assert!(rt.find_by_role("button", "Signed in  ·  Antigravity").unwrap().disabled);
+        assert!(!rt.find_by_role("button", "Use provider  ·  Codex").unwrap().disabled);
+        rt.click("welcome-codex");
+        rt.frame(0.1);
+
+        let cfg = &rt.state.cfg_snapshot;
+        assert_eq!(cfg.provider, ProviderKind::Codex);
+        assert_eq!(cfg.account_id(&ProviderKind::Codex), Some(work));
+        assert_eq!(cfg.model, "saved-codex-model");
+        assert_eq!(rt.state.setup_page, Some(2));
+        assert!(rt.find_by_role("button", "Signed in  ·  Codex").unwrap().disabled);
+        assert!(!rt.find_by_role("button", "Use provider  ·  Antigravity").unwrap().disabled);
+
+        rt.state.discovering_providers = true;
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.find_by_role("button", "Use provider  ·  Antigravity").unwrap().disabled);
     }
 
     #[test]

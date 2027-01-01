@@ -43,9 +43,9 @@ Speed isn't just a benchmark metric — once action latency crosses the **Dohert
 ### Phase D5.0 — Cross-Platform Zero-Preamble & Zero-Bloat Foundation
 **Target:** Cut warm turn prefill by `> 85%` (`~4,500` → `<= 500` tokens) and `first_complete_action_ms` by `>= 35%` across Windows, macOS, and Linux.
 
-- **Un-gate `cli_isolation` on Windows & macOS** (`crates/buadive-core/src/config.rs`, `crates/buadive-providers/src/{engine,codex_app,claude_stream}.rs`, `crates/buadive-app/src/companion.rs`):
+- **Un-gate `cli_isolation` on Windows & macOS** (`crates/buadive-core/src/config.rs`, `crates/buadive-providers/src/{engine.rs,byos/codex_app.rs,byos/claude_stream.rs}`, `crates/buadive-app/src/companion.rs`):
   - Skip personal Codex/Claude skills, MCP manifests, and hooks on all OSes (default ON for new profiles, toggleable in Settings).
-- **Un-gate `steps_first` Zero-Preamble Streaming Cross-Platform** (`crates/buadive-agent/src/{context/prompt.rs,harness.rs}`, `crates/buadive-providers/src/stream_parser.rs`):
+- **Un-gate `steps_first` Zero-Preamble Streaming Cross-Platform** (`crates/buadive-agent/src/{context/prompt.rs,harness.rs}`, `crates/buadive-providers/src/parsing/stream_parser.rs`):
   - Use `{"steps":[{"tool":...}]}` (no leading `"thought"` key) on Windows, macOS, and Linux for `Off` and `Low` effort.
   - Enable `StreamingActionParser::steps_first()` across all streaming providers; derive the Notch status caption directly from the streamed tool + target label.
 - **Modular Core Kernel + Lazy App Addenda** (`crates/buadive-agent/src/context/prompt.rs`):
@@ -55,7 +55,7 @@ Speed isn't just a benchmark metric — once action latency crosses the **Dohert
 ### Phase D5.1 — Hard Anti-Thinking Locks, OpenAI WebSocket & Speculative Thought-Stream Execution
 **Target:** `0` thinking tokens in **Off** mode; `<= 450 ms` p50 `first_complete_action_ms` on fast BYOK; zero idle dead-time when reasoning models think.
 
-- **OpenAI Persistent WebSocket Responses API (`crates/buadive-providers/src/openai_ws.rs`):**
+- **OpenAI Persistent WebSocket Responses API** *(planned — no file in the tree yet; would live under `crates/buadive-providers/src/byok/`)*:
   - Persistent duplex `wss://api.openai.com/v1/responses` with `reasoning: { effort: "none" }`, `previous_response_id` delta chaining (sending ONLY new screen deltas), strict JSON schema, and `max_output_tokens` caps (`280` routine / `2048` creative).
 - **Strict No-Think Locks & Fast BYOK Presets:**
   - Gemini BYOK: `thinkingBudget: 0` (Flash/Lite), `responseMimeType: "application/json"`, `maxOutputTokens`.
@@ -93,7 +93,7 @@ flowchart TD
   - **`Dive-Ground-0.5B`** (`LFM2-VL-450M` / `FastVLM-0.5B` shootout, Q4_K_M + `mmproj`, `384×384` dirty crops + Set-of-Mark) — gives even text-only or ultra-cheap cloud LLMs instant local visual clicking.
   - **`Earlybird-29M`** (17 MB 4-bit streaming ASR from FlashCUA) — optional 80 ms audio cadence + next-word speculation (`guess`) to slash speech-to-action latency.
 - **FlashCUA Live RIL + Character-by-Character Typing:**
-  - Upgrade [ril.rs](crates/buadive-providers/src/ril.rs) to stream live character chunks during `type!"..."` into [draft_stream.rs](crates/buadive-agent/src/runtime/draft_stream.rs) and promote RIL as the native wire format of `Dive-Reflex-0.6B` and verified System 1 models.
+  - Upgrade [ril.rs](crates/buadive-providers/src/parsing/ril.rs) to stream live character chunks during `type!"..."` into [draft_stream.rs](crates/buadive-agent/src/runtime/draft_stream.rs) and promote RIL as the native wire format of `Dive-Reflex-0.6B` and verified System 1 models.
 - **First-Class Dual-Brain Settings:**
   - Promote `stuck_escalation_model` into dedicated **System 1 (Fast Reflex)** and **System 2 (Deep Planner)** slots in Settings → Model; port Linux's fast game/board controller (`linux_gameplay.rs`) cross-platform.
 
