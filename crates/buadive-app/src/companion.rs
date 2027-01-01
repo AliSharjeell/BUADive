@@ -1379,8 +1379,13 @@ impl CompanionState {
         match store.clear_all() {
             Ok(_) => {
                 if let Some(ref deps) = self.deps {
-                    deps.harness.traces.clear();
+                    let result = deps.harness.traces.clear();
+                    // The saved session was cleared separately from recent activity.
                     deps.new_session_signal.store(true, Ordering::SeqCst);
+                    if let Err(e) = result {
+                        self.toast = Some(i18n::could_not_clear_recent_activity(lang, e));
+                        return;
+                    }
                 }
                 self.runs.clear();
                 self.selected_run_id = None;

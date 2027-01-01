@@ -114,6 +114,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Copy update command", "Güncelleme komutunu kopyala"),
     ("Copy {short_name} update command", "{short_name} güncelleme komutunu kopyala"),
     ("Could not clear memory: {err}", "Bellek temizlenemedi: {err}"),
+    ("Could not clear recent activity: {err}", "Son etkinlik temizlenemedi: {err}"),
     ("Could not delete it: {error}", "Silinemedi: {error}"),
     ("Could not install the voice. {message}", "Ses yüklenemedi. {message}"),
     ("Could not remember setup: {err}", "Kurulum hatırlanamadı: {err}"),
