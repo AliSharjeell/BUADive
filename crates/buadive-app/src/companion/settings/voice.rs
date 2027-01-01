@@ -264,8 +264,23 @@ pub(in crate::companion) fn has_hebrew_voice() -> bool {
 fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let lang = s.lang();
     let on = s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent;
-    let mut block = col().w_full().gap(6.).child(english_replies(s, k, stack));
-    if s.hebrew_voice && !matches!(s.speech_pack, SpeechPack::Ready) {
+    let selected = usize::from(s.cfg_snapshot.voice.speech_output == SpeechOutput::ElevenLabs);
+    let choice = SegmentedControl::new(&[tr(lang, "On-device Piper"), tr(lang, "ElevenLabs")], Some(selected))
+        .key("seg-speech-output")
+        .fit()
+        .on_pick(|s: &mut CompanionState, idx: usize, _| {
+            s.cfg_snapshot.voice.speech_output = if idx == 0 { SpeechOutput::Piper } else { SpeechOutput::ElevenLabs };
+            s.read_replies(false);
+        })
+        .build(k);
+    let cloud = selected == 1;
+    let replies = if cloud {
+        elevenlabs_replies(s, k, choice)
+    } else {
+        col().w_full().gap(10.).child(choice).child(english_replies(s, k, stack))
+    };
+    let mut block = col().w_full().gap(6.).child(replies);
+    if !cloud && s.hebrew_voice && !matches!(s.speech_pack, SpeechPack::Ready) {
         block = block.child(toggle_row(
             tr(lang, "Read Hebrew replies aloud"),
             tr(lang, "Uses the Hebrew voice installed in Windows. Say “שקט” to silence it."),
@@ -279,6 +294,34 @@ fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
         })));
     }
     block
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn elevenlabs_replies(s: &CompanionState, k: &Kit, choice: El) -> El {
+    let lang = s.lang();
+    let on = s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent;
+    col().w_full().gap(10.)
+        .child(field_label(tr(lang, "Spoken replies · ElevenLabs Flash v2.5 (0.5 credit per character). Requires internet.")))
+        .child(choice)
+        .child(TextInput::new(&s.elevenlabs_key_edit)
+            .secure().width(None).placeholder(tr(lang, "ElevenLabs API key"))
+            .on_edit(|s: &mut CompanionState| &mut s.elevenlabs_key_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .label(tr(lang, "API key")).build(k))
+        .child(TextInput::new(&s.elevenlabs_voice_edit)
+            .width(None).placeholder(tr(lang, "Voice Design voice ID"))
+            .on_edit(|s: &mut CompanionState| &mut s.elevenlabs_voice_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .label(tr(lang, "Voice ID")).build(k))
+        .child(field_label(tr(lang, "On the free plan, create a voice with ElevenLabs Voice Design and copy its ID from My Voices. Saved Voice Library voices require a paid plan for API use. Reply text is sent to ElevenLabs.")))
+        .child(toggle_row(tr(lang, "Read replies aloud"), tr(lang, "Speak each completed reply."), on,
+            "sw-read-replies", move |s| {
+                if !on && (s.elevenlabs_key_edit.text.trim().is_empty() || s.elevenlabs_voice_edit.text.trim().is_empty()) {
+                    s.toast = Some(tr(lang, "Add an ElevenLabs API key and voice ID first").into());
+                } else {
+                    s.read_replies(!on);
+                }
+            }, k))
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

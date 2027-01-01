@@ -1,5 +1,5 @@
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
-use crate::types::{TurnDelta, TurnRequest, TurnResponse};
+use crate::types::{ContextFill, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
@@ -87,6 +87,8 @@ pub struct WarmAcpClient {
     prompt_done_notify: Arc<Notify>,
     child: Arc<Mutex<Option<Child>>>,
     active_session_id: Arc<Mutex<Option<String>>>,
+    /// What the agent last reported about each session's size.
+    session_fills: Arc<Mutex<HashMap<String, ContextFill>>>,
     standby_session: Arc<Mutex<Option<StandbySession>>>,
     current_model: Arc<Mutex<String>>,
     current_effort: Arc<Mutex<ReasoningEffort>>,
@@ -106,6 +108,15 @@ impl WarmAcpClient {
         let cmd_name = command_for_provider(&kind);
         let exe = resolve_executable(cmd_name)
             .ok_or_else(|| anyhow!("CLI '{}' not found in PATH", cmd_name))?;
+        Self::launch(kind, exe, account, isolated).await
+    }
+
+    async fn launch(
+        kind: ProviderKind,
+        exe: PathBuf,
+        account: Option<uuid::Uuid>,
+        isolated: bool,
+    ) -> Result<Self> {
         let workspace = AcpWorkspace::new(&kind, isolated)?;
         let mut cmd = spawn_cli_command(&exe, workspace.args());
         cmd.current_dir(workspace.path())
@@ -130,6 +141,8 @@ impl WarmAcpClient {
         let inflight_prompt_id = Arc::new(AtomicU64::new(0));
         let prompt_done_notify = Arc::new(Notify::new());
         let active_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let session_fills: Arc<Mutex<HashMap<String, ContextFill>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
         // Background stdout reader dispatching JSON-RPC responses, per-session streaming
         // `session/update` notifications, and rejecting unsolicited native tool permissions.
@@ -139,6 +152,7 @@ impl WarmAcpClient {
         let stdin_bg = Arc::clone(&stdin);
         let inflight_bg = Arc::clone(&inflight_prompt_id);
         let notify_bg = Arc::clone(&prompt_done_notify);
+        let fills_bg = Arc::clone(&session_fills);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -224,6 +238,11 @@ impl WarmAcpClient {
                             .or_else(|| upd.get("type"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        if kind == "usage_update" {
+                            if let (Some(sid), Some(fill)) = (&msg_sid, context_fill(upd)) {
+                                fills_bg.lock().await.insert(sid.clone(), fill);
+                            }
+                        }
                         let text = upd
                             .pointer("/content/text")
                             .and_then(|v| v.as_str())
@@ -267,6 +286,7 @@ impl WarmAcpClient {
             prompt_done_notify,
             child: Arc::new(Mutex::new(Some(child))),
             active_session_id,
+            session_fills,
             standby_session: Arc::new(Mutex::new(None)),
             current_model: Arc::new(Mutex::new(String::new())),
             current_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
@@ -405,13 +425,21 @@ impl WarmAcpClient {
     }
 
     pub async fn cancel_active_turn(&self) {
-        // Detach active session immediately (<1ms) and fire `session/cancel` asynchronously so
-        // mid-way Stop or voice redirect never stalls 800-1300ms waiting on the cancelled turn.
-        // Trailing chunks for the detached sessionId are dropped by `session_streams`, and the
-        // next turn seamlessly pops the pre-warmed `standby_session` in 0ms!
-        let prev_sid = self.active_session_id.lock().await.take();
-        self.inflight_prompt_id.store(0, Ordering::SeqCst);
-        self.prompt_done_notify.notify_waiters();
+        // Fire `session/cancel` asynchronously so mid-way Stop or voice redirect never stalls on
+        // the cancelled turn. Trailing chunks are dropped by `session_streams`.
+        //
+        // OpenCode keeps its session: the redirected turn belongs to the same conversation, and a
+        // new session for each cancel loses its history and fills the user's session list.
+        // `send_turn` waits for the cancelled prompt to end, and moves to another session only if
+        // it does not. Other providers detach at once and pop the pre-warmed `standby_session`.
+        let prev_sid = if matches!(self.kind, ProviderKind::OpenCode) {
+            self.active_session_id.lock().await.clone()
+        } else {
+            let detached = self.active_session_id.lock().await.take();
+            self.inflight_prompt_id.store(0, Ordering::SeqCst);
+            self.prompt_done_notify.notify_waiters();
+            detached
+        };
         if let Some(session_id) = prev_sid {
             self.session_streams.lock().await.remove(&session_id);
             let payload = json!({
@@ -706,7 +734,7 @@ impl WarmAcpClient {
                         raw_text: text,
                         thoughts,
                         elapsed_ms: started.elapsed().as_millis() as u64,
-                        context: None,
+                        context: self.session_fills.lock().await.get(&session_id).copied(),
                     });
                 }
                 Err(err) if attempts < 3 && is_session_busy_or_cancelling(&err) => {
@@ -938,6 +966,13 @@ impl WarmAcpClient {
     }
 }
 
+/// The size of a session from an ACP `usage_update`: the tokens it holds and its model's window.
+fn context_fill(update: &Value) -> Option<ContextFill> {
+    let used = update.get("used").and_then(Value::as_u64).filter(|n| *n > 0)?;
+    let window = update.get("size").and_then(Value::as_u64).filter(|n| *n > 0);
+    Some(ContextFill { used, window })
+}
+
 fn is_session_busy_or_cancelling(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
     msg.contains("being cancelled")
@@ -995,4 +1030,96 @@ fn isolation_uses_a_private_workspace_agent_only_for_antigravity() -> Result<()>
     drop(workspace);
     assert!(!path.exists());
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::byos::claude_stream::tests::python_shim;
+
+    /// An ACP server that answers each prompt with its session's id. A prompt containing `HANG`
+    /// stays open until it is cancelled.
+    const MOCK_ACP: &str = r#"
+import json, sys
+def send(message):
+    sys.stdout.write(json.dumps(dict(message, jsonrpc="2.0")) + "\n")
+    sys.stdout.flush()
+sessions, held = 0, {}
+for line in sys.stdin:
+    message = json.loads(line)
+    method, ident, params = message.get("method"), message.get("id"), message.get("params", {})
+    session = params.get("sessionId")
+    if method == "session/new":
+        sessions += 1
+        send({"id": ident, "result": {"sessionId": "ses_%d" % sessions}})
+    elif method == "session/prompt":
+        hang = "HANG" in params["prompt"][0]["text"]
+        kind = "agent_thought_chunk" if hang else "agent_message_chunk"
+        update = {"sessionUpdate": kind, "content": {"type": "text", "text": session}}
+        send({"method": "session/update", "params": {"sessionId": session, "update": update}})
+        usage = {"sessionUpdate": "usage_update", "used": 1200, "size": 200000}
+        send({"method": "session/update", "params": {"sessionId": session, "update": usage}})
+        if hang:
+            held[session] = ident
+        else:
+            send({"id": ident, "result": {"stopReason": "end_turn"}})
+    elif method == "session/cancel":
+        if session in held:
+            send({"id": held.pop(session), "result": {"stopReason": "cancelled"}})
+    elif ident is not None:
+        send({"id": ident, "result": {}})
+"#;
+
+    pub(crate) async fn mock_client(kind: ProviderKind, dir: &Path) -> Result<WarmAcpClient> {
+        let script = dir.join("acp_mock.py");
+        std::fs::write(&script, MOCK_ACP)?;
+        WarmAcpClient::launch(kind, python_shim(&script), None, false).await
+    }
+
+    fn turn(prompt: &str, new_session: bool) -> TurnRequest {
+        TurnRequest {
+            system_prompt: "You can use the computer.".into(),
+            prompt: prompt.into(),
+            images: vec![],
+            model: "demo".into(),
+            effort: ReasoningEffort::Low,
+            codex_fast: false,
+            new_session,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_reports_how_full_its_session_is() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let client = mock_client(ProviderKind::OpenCode, dir.path()).await?;
+        let reply = client.send_turn(&turn("open the browser", true), None).await?;
+        assert_eq!(reply.context, Some(ContextFill { used: 1200, window: Some(200000) }));
+        client.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_opencode_keeps_its_session_when_a_turn_is_cancelled() -> Result<()> {
+        for (kind, after_cancel) in [(ProviderKind::OpenCode, "ses_1"), (ProviderKind::Cursor, "ses_2")] {
+            let dir = tempfile::tempdir()?;
+            let client = Arc::new(mock_client(kind.clone(), dir.path()).await?);
+            let first = client.send_turn(&turn("open the browser", true), None).await?;
+            assert_eq!(first.raw_text, "ses_1", "{kind:?}");
+
+            // Stop, or a voice redirect, part way through the next turn.
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let running = tokio::spawn({
+                let client = Arc::clone(&client);
+                async move { client.send_turn(&turn("HANG", false), Some(tx)).await }
+            });
+            rx.recv().await.context("the turn never started")?;
+            running.abort();
+            client.cancel_active_turn().await;
+
+            let next = client.send_turn(&turn("search for rust", false), None).await?;
+            assert_eq!(next.raw_text, after_cancel, "{kind:?}");
+            client.shutdown().await;
+        }
+        Ok(())
+    }
 }

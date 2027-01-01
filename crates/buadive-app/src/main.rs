@@ -708,7 +708,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                             tracing::trace!(target: "buadive_echo_probe", published_to_queue_ms = published_at.elapsed().as_millis(), "reply queued for read aloud");
                             #[cfg(windows)]
                             let _ = published_at;
-                            speaker.read(&live.output_text);
+                            speaker.read(&live.output_text, &settings.read().voice);
                         }
                     }
                     // Already handed over, so the next command need not do it again.

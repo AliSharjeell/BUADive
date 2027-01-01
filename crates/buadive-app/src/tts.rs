@@ -1,8 +1,11 @@
-//! Optional local speech for replies and macOS action acknowledgments.
+//! Optional speech for replies and macOS action acknowledgments.
 //! On Windows, replies the English voice can't read use a voice installed in Windows instead.
 #[cfg(windows)]
 use crate::install::piper;
 use anyhow::{Result, anyhow, ensure};
+use buadive_core::VoiceConfig;
+#[cfg(windows)]
+use buadive_core::SpeechOutput;
 #[cfg(windows)]
 use buadive_voice::windows_voice;
 use buadive_voice::{SpeechFeedbackGuard, VoiceEngine};
@@ -28,12 +31,22 @@ mod echo_probe;
 /// A single consumer owns the speaker. A new request supersedes the previous answer.
 #[derive(Clone)]
 pub struct Speaker {
+    #[cfg(target_os = "macos")]
     pending: watch::Sender<Option<String>>,
+    #[cfg(windows)]
+    pending: watch::Sender<Option<SpeechRequest>>,
     #[cfg(target_os = "macos")]
     actions: watch::Sender<Option<String>>,
     #[cfg(target_os = "macos")]
     config: Arc<RwLock<AppConfig>>,
     guard: SpeechFeedbackGuard,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct SpeechRequest {
+    text: String,
+    config: VoiceConfig,
 }
 
 impl Speaker {
@@ -42,7 +55,10 @@ impl Speaker {
         voice: VoiceEngine,
         #[cfg(target_os = "macos")] config: Arc<RwLock<AppConfig>>,
     ) -> Self {
+        #[cfg(target_os = "macos")]
         let (pending, mut requests) = watch::channel::<Option<String>>(None);
+        #[cfg(windows)]
+        let (pending, mut requests) = watch::channel::<Option<SpeechRequest>>(None);
         #[cfg(target_os = "macos")]
         let (actions, mut action_requests) = watch::channel::<Option<String>>(None);
         let guard = voice.speech_guard().clone();
@@ -61,13 +77,17 @@ impl Speaker {
                 #[cfg(windows)]
                 let selected = requests.changed().await.map(|_| &mut requests);
                 let Ok(selected) = selected else { break };
-                let Some(text) = selected.borrow_and_update().clone() else {
+                let Some(request) = selected.borrow_and_update().clone() else {
                     continue;
                 };
                 #[cfg(target_os = "macos")]
                 if !mac_output_enabled(&live_config, action) {
                     continue;
                 }
+                #[cfg(target_os = "macos")]
+                let text = &request;
+                #[cfg(windows)]
+                let text = &request.text;
                 let guard = voice.speech_guard();
                 #[cfg(windows)]
                 let Ok(dir) = piper::directory() else {
@@ -75,20 +95,33 @@ impl Speaker {
                 };
                 // Piper's English voice skips Hebrew, Arabic and Russian letters.
                 #[cfg(windows)]
-                let language = windows_voice::language_of(&text);
+                let language = windows_voice::language_of(text);
+                // ElevenLabs Flash reads Arabic and Russian but not Hebrew.
                 #[cfg(windows)]
-                let text = match language {
+                let cloud = request.config.speech_output == SpeechOutput::ElevenLabs && language != Some("he");
+                #[cfg(windows)]
+                if cloud
+                    && (request.config.elevenlabs_api_key.trim().is_empty()
+                        || request.config.elevenlabs_voice_id.trim().is_empty())
+                {
+                    continue;
+                }
+                #[cfg(windows)]
+                let readable = match language {
+                    _ if cloud => text.clone(),
                     Some(language) => {
                         if !windows_voice::spoken_languages().iter().any(|l| l == language) {
                             tracing::info!("No Windows voice can read this reply ({language})");
                             continue;
                         }
-                        windows_voice::readable(&text)
+                        windows_voice::readable(text)
                     }
-                    None if piper::ready(&dir) => text,
+                    None if piper::ready(&dir) => text.clone(),
                     None => continue,
                 };
-                let Some(spoken) = guard.begin_utterance(&text, 0) else {
+                #[cfg(windows)]
+                let text = &readable;
+                let Some(spoken) = guard.begin_utterance(text, 0) else {
                     continue;
                 };
                 // A new task may have replaced the reply during the disk checks.
@@ -111,7 +144,11 @@ impl Speaker {
                     }
                 }
                 #[cfg(windows)]
-                play_on_windows(&dir, &spoken, language, guard).await;
+                if cloud {
+                    play_elevenlabs(&request.config, &spoken, guard).await;
+                } else {
+                    play_on_windows(&dir, &spoken, language, guard).await;
+                }
                 guard.finish_utterance();
                 crate::notch::wake();
             }
@@ -141,13 +178,22 @@ impl Speaker {
         }
     }
 
-    pub fn read(&self, answer: &str) {
+    pub fn read(&self, answer: &str, config: &VoiceConfig) {
         #[cfg(target_os = "macos")]
         let enabled = mac_output_enabled(&self.config, false);
         #[cfg(windows)]
         let enabled = self.guard.mode() != buadive_core::VoiceFeedbackMode::Silent;
         if enabled && !answer.trim().is_empty() {
-            self.pending.send_replace(Some(answer.to_owned()));
+            #[cfg(target_os = "macos")]
+            {
+                let _ = config;
+                self.pending.send_replace(Some(answer.to_owned()));
+            }
+            #[cfg(windows)]
+            self.pending.send_replace(Some(SpeechRequest {
+                text: answer.to_owned(),
+                config: config.clone(),
+            }));
         }
     }
 }
@@ -210,8 +256,8 @@ async fn play_on_windows(
         }
     };
     let result = tokio::select! {
-     result = voice => result,
-     _ = interrupted(guard, || true) => Ok(()),
+        result = voice => result,
+        _ = interrupted(guard) => Ok(()),
     };
     if let Err(e) = result {
         tracing::warn!("Local speech synthesis failed: {e:#}");
@@ -221,8 +267,138 @@ async fn play_on_windows(
     }
 }
 
+#[cfg(target_os = "macos")]
 async fn interrupted(guard: &SpeechFeedbackGuard, enabled: impl Fn() -> bool) {
     while guard.is_speaking() && enabled() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(windows)]
+async fn play_elevenlabs(config: &VoiceConfig, spoken: &str, guard: &SpeechFeedbackGuard) {
+    let (tx, rx) = mpsc::channel(6);
+    let active = guard.clone();
+    let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active));
+    let result = tokio::select! {
+        result = synthesize_elevenlabs(config, spoken, tx) => result,
+        _ = interrupted(guard) => Ok(()),
+    };
+    if let Err(e) = result {
+        tracing::warn!("ElevenLabs speech synthesis failed: {e:#}");
+    }
+    if let Ok(Err(e)) = device.await {
+        tracing::warn!("ElevenLabs speech playback failed: {e:#}");
+    }
+}
+
+#[cfg(windows)]
+async fn synthesize_elevenlabs(config: &VoiceConfig, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
+    let voice_id = config.elevenlabs_voice_id.trim();
+    ensure!(voice_id.chars().all(|c| c.is_ascii_alphanumeric()), "Invalid ElevenLabs voice ID");
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .build()?;
+    for chunk in speech_chunks(text, 10_000) {
+        let mut response = client
+            .post(format!("https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format=pcm_16000"))
+            .header("xi-api-key", config.elevenlabs_api_key.trim())
+            .json(&serde_json::json!({"text": chunk, "model_id": "eleven_flash_v2_5"}))
+            .send().await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(elevenlabs_error(status, &body));
+        }
+        let mut spare = None;
+        let mut received = false;
+        while let Some(bytes) = response.chunk().await? {
+            let mut samples = Vec::with_capacity((bytes.len() + 1) / 2);
+            let mut iter = bytes.iter().copied();
+            if let Some(low) = spare.take() {
+                if let Some(high) = iter.next() {
+                    samples.push(i16::from_le_bytes([low, high]));
+                } else {
+                    spare = Some(low);
+                }
+            }
+            while let Some(low) = iter.next() {
+                if let Some(high) = iter.next() {
+                    samples.push(i16::from_le_bytes([low, high]));
+                } else {
+                    spare = Some(low);
+                }
+            }
+            if !samples.is_empty() {
+                received = true;
+                audio.send(samples).await.map_err(|_| anyhow!("Playback closed"))?;
+            }
+        }
+        ensure!(received && spare.is_none(), "Missing or incomplete ElevenLabs audio");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn elevenlabs_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let detail = serde_json::from_str::<serde_json::Value>(body).ok();
+    let code = detail.as_ref()
+        .and_then(|value| value.pointer("/detail/code"))
+        .and_then(|value| value.as_str());
+    match code {
+        Some("paid_plan_required") => anyhow!(
+            "ElevenLabs HTTP {status}: Free accounts cannot use Voice Library voices through the API. Choose a voice you created with Voice Design."
+        ),
+        Some("insufficient_credits") => anyhow!(
+            "ElevenLabs HTTP {status}: This account has insufficient credits for speech."
+        ),
+        _ => anyhow!("ElevenLabs returned HTTP {status} ({})", code.unwrap_or("unknown error")),
+    }
+}
+
+#[cfg(windows)]
+fn speech_chunks(text: &str, max: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + max).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < text.len() {
+            if let Some(split) = text[start..end].rfind(char::is_whitespace) {
+                if split > 0 {
+                    end = start + split + text[start + split..].chars().next().unwrap().len_utf8();
+                }
+            }
+        }
+        chunks.push(&text[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn elevenlabs_chunks_preserve_unicode_and_whitespace() {
+    let input = format!("{}{}", "Hello world. ".repeat(900), "語".repeat(500));
+    let chunks = speech_chunks(&input, 10_000);
+    assert!(chunks.len() > 1);
+    assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 10_000));
+    assert_eq!(chunks.concat(), input);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn elevenlabs_free_voice_restriction_has_actionable_error() {
+    let body = r#"{"detail":{"type":"payment_required","code":"paid_plan_required"}}"#;
+    let error = elevenlabs_error(reqwest::StatusCode::PAYMENT_REQUIRED, body).to_string();
+    assert!(error.contains("Voice Design"));
+}
+
+#[cfg(windows)]
+async fn interrupted(guard: &SpeechFeedbackGuard) {
+    while guard.is_speaking() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
