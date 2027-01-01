@@ -857,7 +857,7 @@ mod clarification_route_tests {
     fn answer_is_scoped_and_not_broadcast_as_a_new_task() {
         let hub = SteeringHub::new();
         let mut normal = hub.subscribe();
-        let q = hub.begin_clarification(hub.intent_generation(), Some((1, None)), true).unwrap();
+        let q = hub.begin_clarification(hub.intent_generation(), Some((1, Some(1))), true).unwrap();
         hub.send(SteerEvent::text_final("old request", 2).in_session(1));
         assert!(q.try_answer().is_none());
         hub.send(SteerEvent::text_final("Wax vault", 2).in_session(2));
