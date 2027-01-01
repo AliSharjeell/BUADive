@@ -1250,10 +1250,15 @@ impl ToolExecutor {
                         || (!independent && is_explorer_file_item)
                         || !independent && last_snap.is_some_and(|s| {
                             is_chromium_or_browser(&s.window.process_name)
-                                && !matches!(
+                                && (!matches!(
                                     node.role.as_str(),
                                     "btn" | "link" | "tab" | "menu" | "chk" | "rad"
                                 )
+                                // macOS Chromium can report AXPress on a link as done without
+                                // opening it, so click the link itself while it is in view.
+                                || (cfg!(target_os = "macos")
+                                    && node.role == "link"
+                                    && s.window.rect.contains_point(live_center.0, live_center.1)))
                         });
                     if !prefer_hw_click {
                         // Prefer instant UIA pattern first, fall back cleanly to a real hardware click.
