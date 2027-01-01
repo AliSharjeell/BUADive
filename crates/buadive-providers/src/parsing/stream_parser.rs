@@ -520,6 +520,13 @@ impl StreamingActionParser {
             return;
         }
 
+        // The buffered planner handles questions. A question ends early dispatch; in
+        // particular a click streamed after ask_user must never run before the answer.
+        if tool == "ask_user" {
+            self.last_seq = seq;
+            self.terminal_seen = true;
+            return;
+        }
         if let Err(reason) = validate_tool_schema(&tool, &args) {
             self.failed = true;
             out.push(StreamParseEvent::Rejected { reason });
@@ -1008,6 +1015,15 @@ mod tests {
         }
         assert!(parser.finish().is_empty());
         assert!(!parser.has_failed());
+    }
+
+    #[test]
+    fn clarification_is_a_streaming_barrier() {
+        let mut parser = StreamingActionParser::new();
+        let events = parser.push_chunk(r#"{"steps":[{"tool":"ask_user","args":{"question":"Which?"}},{"tool":"open_url","args":{"url":"https://example.com"}}]}"#);
+        assert!(!events.iter().any(|e| matches!(e, StreamParseEvent::Action(_))));
+        assert!(parser.push_chunk(r#"{"tool":"open_url","args":{"url":"https://example.com"}}"#).iter()
+            .all(|e| !matches!(e, StreamParseEvent::Action(_))));
     }
 
     #[test]

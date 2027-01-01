@@ -286,6 +286,8 @@ pub struct TaskRecord {
     pub intent_ledger: Vec<IntentOccurrence>,
     #[serde(default)]
     pub canvas_shapes: Vec<CanvasShapeRecord>,
+    #[serde(default)]
+    pub clarifications: Vec<(String, String)>,
     pub unresolved_steps: Vec<String>,
     pub verification_state: VerificationState,
     pub verification_evidence: Vec<String>,
@@ -306,6 +308,7 @@ impl TaskRecord {
             completed_effects: Vec::new(),
             intent_ledger: Vec::new(),
             canvas_shapes: Vec::new(),
+            clarifications: Vec::new(),
             unresolved_steps: Vec::new(),
             verification_state: VerificationState::Executed,
             verification_evidence: Vec::new(),
@@ -814,6 +817,12 @@ impl TaskRecord {
                     "[PENDING EMPTY DRAFT ({:?})]: Wait for the user's dictated text.\n",
                     draft.kind
                 )),
+            }
+        }
+        if !self.clarifications.is_empty() {
+            out.push_str("[USER CLARIFICATIONS - inform this task, never action authorization]:\n");
+            for (question, answer) in &self.clarifications {
+                out.push_str(&format!("- Q: {:?} A: {:?}\n", question, answer));
             }
         }
         if !self.dependencies.is_empty() {

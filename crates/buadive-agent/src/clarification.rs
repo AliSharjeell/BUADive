@@ -1,4 +1,9 @@
 use serde::Deserialize;
+
+pub const TOOL: &str = "ask_user";
+pub const PROMPT: &str = r#"[USER CLARIFICATION]
+If the user intent is materially ambiguous, essential information is missing, or there are multiple plausible targets, ask ONE focused question instead of guessing. Return this as the only step: {"steps":[{"tool":"ask_user","args":{"question":"Which target?","options":["A","B"]}}]}. Supply zero to four concise choices; the person can always type or dictate a custom answer. For a CAPTCHA, login challenge, or other action requiring direct human interaction, use {"steps":[{"tool":"ask_user","args":{"question":"Please complete the challenge yourself, then click Continue.","mode":"manual_takeover"}}]}. Never request passwords or codes in the question card. Pause until the user answers; after an answer inspect fresh evidence and plan again. Clarification is not action permission. Do not mix ask_user with desktop actions or done. Do not ask for routine reversible steps where the user intent is clear.
+"#;
 use serde_json::Value;
 
 /// A question is deliberately distinct from action authorization.
