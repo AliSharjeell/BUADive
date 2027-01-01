@@ -203,17 +203,21 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             ))
-            .child(toggle_row(
-                tr(lang, "Mouse override"),
-                tr(lang, "Cancel when you move the mouse quickly during a glide."),
+            .children(cfg!(target_os = "macos").then(|| toggle_row(
+                tr(lang, "Human takeover"),
+                tr(lang, "Pause when you click, scroll, or type. Say Continue to resume."),
                 s.cfg_snapshot.human_override_enabled,
                 "sw-override",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.human_override_enabled = !s.cfg_snapshot.human_override_enabled;
                     s.commit_config(true);
+                    #[cfg(target_os = "macos")]
+                    if s.cfg_snapshot.human_override_enabled {
+                        buadive_cursor::input::request_takeover_access();
+                    }
                 },
                 k,
-            ))
+            )))
             .child(toggle_row(
                 tr(lang, "Stream actions incrementally"),
                 tr(lang, "Dispatch validated actions as tokens arrive instead of waiting for full replies."),

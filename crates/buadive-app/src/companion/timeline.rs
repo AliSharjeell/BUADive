@@ -58,6 +58,24 @@ pub(super) fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     top_row = top_row.child(mic_btn).child(run_btn);
 
     if s.live_status.running {
+        #[cfg(target_os = "macos")]
+        {
+            let suspended = s.live_status.human_suspended;
+            let control = Button::new(tr(lang, if suspended { "Resume" } else { "Pause" }))
+                .control_size(ControlSize::Large)
+                .on_press(move |s: &mut CompanionState| {
+                    if let Some(deps) = &s.deps {
+                        if suspended {
+                            deps.hub.send(buadive_core::SteerEvent::text_final("continue", 1));
+                        } else {
+                            buadive_cursor::input::request_takeover(&deps.hub);
+                        }
+                    }
+                })
+                .build(k)
+                .key("btn-pause-resume");
+            top_row = top_row.child(control);
+        }
         let stop_btn = Button::new(tr(lang, "Stop"))
             .icon(&ICON_STOP)
             .skin(ButtonSkin::for_variant(k, ButtonVariant::Neutral)

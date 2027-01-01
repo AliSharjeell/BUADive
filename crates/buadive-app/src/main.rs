@@ -457,6 +457,18 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         }
         buadive_cursor::lens::user_pointer()
     });
+    #[cfg(target_os = "macos")]
+    {
+        if cfg.read().human_override_enabled {
+            buadive_cursor::input::request_takeover_access();
+        }
+        let takeover_cfg = Arc::clone(&cfg);
+        if let Err(error) = buadive_cursor::input::start_takeover_listener(hub.clone(), move || {
+            takeover_cfg.try_read().is_some_and(|cfg| cfg.human_override_enabled)
+        }) {
+            tracing::warn!(%error, "Could not start human takeover listener");
+        }
+    }
     let traces = TraceStore::new_persistent();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();

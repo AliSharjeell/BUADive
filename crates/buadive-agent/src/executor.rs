@@ -9,7 +9,7 @@ use buadive_cursor::{
     foreground_window_rect, format_som_legend, generate_arc_points, generate_ellipse_points,
     generate_star_points, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_screen_annotations,
-    type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
+    wait_for_visual_transition, wait_for_visual_transition_cancellable,
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction, shell_covering,
 };
@@ -314,8 +314,12 @@ impl ToolExecutor {
         snapshot_is_current: bool,
     ) -> Result<ExecutedAction> {
         let independent = cfg.pointer_independent_mode;
+        let generation = cancel_hub.as_ref().map(SteeringHub::intent_generation);
+        let interrupted = || cancel_hub.as_ref().is_some_and(|hub| {
+            hub.is_cancelled() || hub.is_suspended() || Some(hub.intent_generation()) != generation
+        });
         let check_cancel = || -> Result<()> {
-            anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()), "Cancelled by user");
+            anyhow::ensure!(!interrupted(), "Action interrupted");
             Ok(())
         };
         let check_pointer_fallback = || -> Result<()> {
@@ -1366,7 +1370,9 @@ impl ToolExecutor {
                         let is_browser_editor = last_snap
                             .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                         if clear && node.role == "edit" && !press_enter && !is_browser_editor {
+                            check_cancel()?;
                             value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
+                            check_cancel()?;
                         }
                         if !value_set {
                             let fg_hwnd = foreground_window_rect().map(|(fg, ..)| fg);
@@ -1417,19 +1423,22 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else {
-                    #[cfg(target_os = "linux")]
                     check_cancel()?;
                     if clear && !value_set {
                         send_hotkey(SELECT_ALL)?;
-                        if text.is_empty() { send_hotkey("backspace")?; }
+                        if text.is_empty() {
+                            check_cancel()?;
+                            send_hotkey("backspace")?;
+                        }
                     }
                     if !value_set && !text.is_empty() {
-                        #[cfg(target_os = "linux")]
                         check_cancel()?;
-                        type_unicode_text(text)?;
+                        #[cfg(target_os = "macos")]
+                        buadive_cursor::input::type_unicode_text_interruptible(text, interrupted)?;
+                        #[cfg(not(target_os = "macos"))]
+                        buadive_cursor::type_unicode_text(text)?;
                     }
                     if press_enter {
-                        #[cfg(target_os = "linux")]
                         check_cancel()?;
                         send_hotkey("enter")?;
                     }
@@ -1562,14 +1571,17 @@ impl ToolExecutor {
                         "Active window changed before keyboard input");
                     check_cancel()?;
                 }
+                check_cancel()?;
                 if window != 0 && !frame_follows_keys {
                     let _ = focus_window_by_hwnd(window);
                 }
                 if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                     let _scope = BatchCursorScope::enter();
                     let _ = hover_point(window, hx, hy);
+                    check_cancel()?;
                     send_hotkey(keys)?;
                 } else {
+                    check_cancel()?;
                     send_hotkey(keys)?;
                 }
                 if last_snap.is_some_and(is_3d_viewport_app) {
@@ -1720,7 +1732,7 @@ impl ToolExecutor {
                 };
                 cue(Some((req.fx, req.fy)), &format!("{} drag", req.button.label()), false)?;
                 let res = mouse_drag_cancellable(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor, || {
-                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
+                    interrupted()
                 });
                 if res.is_err() {
                     let _ = emergency_release_all_inputs();
@@ -1748,7 +1760,7 @@ impl ToolExecutor {
                     .clamp(20, 5000);
                 summary = format!("Holding '{}' ({}ms)", key, duration_ms);
                 let res = hold_key(window, key, duration_ms, || {
-                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
+                    interrupted()
                 });
                 if res.is_err() {
                     let _ = emergency_release_all_inputs();
@@ -1775,7 +1787,7 @@ impl ToolExecutor {
                     .unwrap_or(EaseCurve::EaseInOut);
                 summary = format!("Moving pointer ({:+},{:+})", dx, dy);
                 relative_move(window, dx, dy, duration_ms, easing, || {
-                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
+                    interrupted()
                 })?;
                 output = format!("Moved pointer relatively by ({:+},{:+}) over {}ms.", dx, dy, duration_ms);
                 need_dom_refresh = false;
@@ -2018,7 +2030,7 @@ impl ToolExecutor {
                 cue(strokes.iter().flatten().next().copied(), "Drawing", false)?;
                 let browser = last_snap.is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                 let drawn = draw_paced(window, &strokes, smooth, cursor, browser,
-                    || cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()))?;
+                    || interrupted())?;
                 output = format!("Drew {} smooth stroke(s) on canvas.", drawn);
                 need_dom_refresh = true;
                 settle_ms = 24;

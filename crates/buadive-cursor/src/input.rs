@@ -16,11 +16,21 @@ mod platform;
 #[cfg(target_os = "linux")]
 pub use platform::{independent_score_tap, independent_tap};
 
+#[cfg(target_os = "macos")]
+mod takeover;
+#[cfg(target_os = "macos")]
+pub use takeover::{request_takeover, request_takeover_access, start_takeover_listener};
+#[cfg(target_os = "macos")]
+pub use platform::type_unicode_text_interruptible;
+
 pub use platform::{
     draw_paced, foreground_window_rect, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, mouse_scroll,
     relative_move, send_hotkey, shell_covering, type_unicode_text, window_tap,
 };
+
+#[cfg(target_os = "macos")]
+static POINTER_TAKEOVER: AtomicU64 = AtomicU64::new(0);
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
@@ -177,6 +187,8 @@ pub fn is_synthetic_pointer_active() -> bool {
 /// hover focus for subsequent hover-scoped hotkeys, and restores the user's exact physical cursor on drop!
 pub struct BatchCursorScope {
     active: bool,
+    #[cfg(target_os = "macos")]
+    takeover: u64,
 }
 
 impl BatchCursorScope {
@@ -192,7 +204,11 @@ impl BatchCursorScope {
                 *guard = Some((1, pt));
             }
         }
-        Self { active: true }
+        Self {
+            active: true,
+            #[cfg(target_os = "macos")]
+            takeover: POINTER_TAKEOVER.load(Ordering::Acquire),
+        }
     }
 }
 
@@ -217,6 +233,10 @@ impl Drop for BatchCursorScope {
                 None
             }
         };
+        #[cfg(target_os = "macos")]
+        if self.takeover != POINTER_TAKEOVER.load(Ordering::Acquire) {
+            return;
+        }
         if let Some((x, y)) = restore_pt {
             platform::set_cursor_pos(x, y);
         }
