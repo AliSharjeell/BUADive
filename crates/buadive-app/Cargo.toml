@@ -43,11 +43,16 @@ zip = { version = "6", default-features = false, features = ["deflate"] }
 windows.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["AVSpeechSynthesis", "std"] }
 objc2-core-foundation.workspace = true
 objc2-foundation.workspace = true
+qrcodegen = "1.8"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }

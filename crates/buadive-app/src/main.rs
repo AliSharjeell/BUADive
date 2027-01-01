@@ -14,6 +14,8 @@ mod companion;
 mod instance;
 mod mcp;
 mod notch;
+#[cfg(target_os = "macos")]
+mod phone_access;
 mod remote;
 mod startup;
 #[cfg(target_os = "linux")]
@@ -462,9 +464,13 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
-    let phone_cursor = cursor.clone();
+    let phone_host = remote::Host::new(cursor.clone());
+    #[cfg(target_os = "macos")]
+    let phone_access = phone_access::PhoneAccess::new(Arc::clone(&phone_host));
+    #[cfg(target_os = "macos")]
+    rt.spawn(Arc::clone(&phone_access).start());
     rt.spawn(async move {
-        if let Err(e) = remote::serve_if_configured(phone_cursor).await {
+        if let Err(e) = remote::serve_if_configured(&phone_host).await {
             tracing::error!("phone remote is off: {e:#}");
         }
     });

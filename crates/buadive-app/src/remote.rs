@@ -10,6 +10,7 @@
 //! approvals answered on the phone. Every request needs the bearer key, `excluded_apps` stays
 //! hidden, and an unanswered approval is a denial. This listener speaks plain HTTP, so it refuses to
 //! bind anything but loopback. Publish it with `tailscale serve`, which keeps it inside the tailnet.
+//! On macOS, `phone_access.rs` serves the same API to phones paired from Settings.
 
 use crate::mcp::{constant_time_eq, parse_http_request_full};
 use anyhow::{anyhow, Context, Result};
@@ -63,21 +64,22 @@ struct Task {
 
 /// One listener's key. Every request and task carries it, so cutting the phones off also reaches
 /// work that was let in just before.
-struct Access {
-    key: String,
+pub(crate) struct Access {
+    pub(crate) key: String,
     live: AtomicBool,
 }
 
 impl Access {
-    fn new(key: String) -> Arc<Self> {
+    pub(crate) fn new(key: String) -> Arc<Self> {
         Arc::new(Self { key, live: AtomicBool::new(true) })
     }
 
-    fn live(&self) -> bool {
+    pub(crate) fn live(&self) -> bool {
         self.live.load(Ordering::SeqCst)
     }
 
-    fn revoke(&self) {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn revoke(&self) {
         self.live.store(false, Ordering::SeqCst);
     }
 }
@@ -159,7 +161,7 @@ struct Run {
     result: Option<(bool, String)>,
 }
 
-struct Remote {
+pub(crate) struct Remote {
     local_model: Option<String>,
     local_brain: Option<String>,
     hub: SteeringHub,
@@ -170,6 +172,8 @@ struct Remote {
     shown: Mutex<Option<(u64, UiSnapshot)>>,
     run: Mutex<Option<Run>>,
     running: AtomicBool,
+    /// Whose task is running. Changes only under the queue's lock.
+    working_for: Mutex<Option<Arc<Access>>>,
     /// Tasks waiting their turn. Its lock also guards the handover to the next one.
     queue: Mutex<VecDeque<Task>>,
     done: Mutex<VecDeque<Value>>,
@@ -178,7 +182,7 @@ struct Remote {
     kept_awake: Mutex<Option<Instant>>,
 }
 
-struct Reply {
+pub(crate) struct Reply {
     status: &'static str,
     content_type: &'static str,
     headers: String,
@@ -189,16 +193,16 @@ impl Reply {
     fn json(status: &'static str, body: Value) -> Self {
         Self { status, content_type: "application/json", headers: String::new(), body: body.to_string().into_bytes() }
     }
-    fn ok(body: Value) -> Self {
+    pub(crate) fn ok(body: Value) -> Self {
         Self::json("200 OK", body)
     }
-    fn error(status: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn error(status: &'static str, message: impl Into<String>) -> Self {
         Self::json(status, json!({ "error": message.into() }))
     }
     fn conflict(message: impl Into<String>) -> Self {
         Self::error("409 Conflict", message)
     }
-    fn unauthorized() -> Self {
+    pub(crate) fn unauthorized() -> Self {
         Self::error("401 Unauthorized", "Wrong or missing key")
     }
 }
@@ -211,12 +215,41 @@ struct Setup {
     local_brain: Option<String>,
 }
 
+impl Setup {
+    fn load() -> Result<Option<Self>> {
+        let Ok(setup) = std::fs::read(AppConfig::config_path().with_file_name("remote.json")) else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&setup).context("Cannot read remote.json").map(Some)
+    }
+}
+
+/// Makes the one `Remote` every listener shares, the first time a listener needs it.
+pub(crate) struct Host {
+    cursor: Option<CursorAnimator>,
+    remote: Mutex<Option<Arc<Remote>>>,
+}
+
+impl Host {
+    pub(crate) fn new(cursor: Option<CursorAnimator>) -> Arc<Self> {
+        Arc::new(Self { cursor, remote: Mutex::new(None) })
+    }
+
+    pub(crate) fn remote(&self) -> Result<Arc<Remote>> {
+        let mut remote = self.remote.lock();
+        if let Some(remote) = &*remote {
+            return Ok(Arc::clone(remote));
+        }
+        let (model, brain) = Setup::load().ok().flatten().map_or((None, None), |s| (s.local_model, s.local_brain));
+        Ok(Arc::clone(remote.insert(Remote::new(self.cursor.clone(), UiaEngine::start()?, model, brain))))
+    }
+}
+
 /// Serves until the app quits. Returns at once when the remote is not set up.
-pub async fn serve_if_configured(cursor: Option<CursorAnimator>) -> Result<()> {
-    let Ok(setup) = std::fs::read(AppConfig::config_path().with_file_name("remote.json")) else {
+pub(crate) async fn serve_if_configured(host: &Host) -> Result<()> {
+    let Some(setup) = Setup::load()? else {
         return Ok(());
     };
-    let setup: Setup = serde_json::from_slice(&setup).context("Cannot read remote.json")?;
     anyhow::ensure!(setup.bind.ip().is_loopback(), "Remote mode only listens on loopback. Publish it with `tailscale serve`.");
     let key = std::fs::read_to_string(&setup.key_file)
         .with_context(|| format!("Cannot read the key file {}", setup.key_file))?
@@ -226,7 +259,7 @@ pub async fn serve_if_configured(cursor: Option<CursorAnimator>) -> Result<()> {
 
     let addr = setup.bind;
     let access = Access::new(key);
-    let remote = Remote::new(cursor, UiaEngine::start()?, setup.local_model, setup.local_brain);
+    let remote = host.remote()?;
     let listener = TcpListener::bind(addr).await.with_context(|| format!("Failed to bind {addr}"))?;
     tracing::info!("phone remote listening on http://{addr}");
     loop {
@@ -241,19 +274,20 @@ pub async fn serve_if_configured(cursor: Option<CursorAnimator>) -> Result<()> {
         let (remote, access) = (Arc::clone(&remote), Arc::clone(&access));
         tokio::spawn(async move {
             let (remote, held) = (&remote, &access);
-            serve(stream, held, |path, body| async move { route(remote, held, &path, body).await }).await;
+            serve(stream, held, None, |path, body| async move { route(remote, held, &path, body).await }).await;
         });
     }
 }
 
-/// Answers one request. `handle` gets the path and body once the key has been checked.
-async fn serve<S, F, Fut>(mut stream: S, access: &Access, handle: F)
+/// Answers one request. `handle` gets the path and body once the key has been checked. Only the
+/// path `keyless` may come without one.
+pub(crate) async fn serve<S, F, Fut>(mut stream: S, access: &Access, keyless: Option<&str>, handle: F)
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(String, Value) -> Fut,
     Fut: Future<Output = Result<Reply>>,
 {
-    let request = tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream, access)).await;
+    let request = tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream, access, keyless)).await;
     let (reply, unread) = match request.unwrap_or_else(|_| Err(malformed())) {
         Err(refused) => (refused, true),
         Ok((path, body)) => {
@@ -285,7 +319,11 @@ fn malformed() -> Reply {
 }
 
 /// Reads the path and body. The key is checked from the headers, before any of the body is read.
-async fn read_request<S: AsyncRead + Unpin>(stream: &mut S, access: &Access) -> Result<(String, Vec<u8>), Reply> {
+async fn read_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    access: &Access,
+    keyless: Option<&str>,
+) -> Result<(String, Vec<u8>), Reply> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let split = loop {
@@ -306,7 +344,8 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S, access: &Access) -> 
     if req.origin.is_some() {
         return Err(Reply::error("403 Forbidden", "Browser requests are not allowed"));
     }
-    if !access.live() || !authorized(req.authorization.as_deref(), &access.key) {
+    let admitted = keyless == Some(req.path.as_str()) || authorized(req.authorization.as_deref(), &access.key);
+    if !access.live() || !admitted {
         return Err(Reply::unauthorized());
     }
     if req.method != "POST" {
@@ -335,7 +374,7 @@ fn authorized(header: Option<&str>, key: &str) -> bool {
         .is_some_and(|given| constant_time_eq(given.trim().as_bytes(), key.as_bytes()))
 }
 
-async fn route(remote: &Arc<Remote>, access: &Arc<Access>, path: &str, body: Value) -> Result<Reply> {
+pub(crate) async fn route(remote: &Arc<Remote>, access: &Arc<Access>, path: &str, body: Value) -> Result<Reply> {
     // The phone may have been cut off while its request was still arriving.
     if !access.live() {
         return Ok(Reply::unauthorized());
@@ -381,6 +420,7 @@ impl Remote {
             shown: Mutex::new(None),
             run: Mutex::new(None),
             running: AtomicBool::new(false),
+            working_for: Mutex::new(None),
             queue: Mutex::new(VecDeque::new()),
             done: Mutex::new(VecDeque::new()),
             pending: Mutex::new(None),
@@ -417,6 +457,24 @@ impl Remote {
             self.hub.request_cancel();
         }
         self.answer(None, false);
+    }
+
+    /// Ends what one listener's phones started, and leaves the other's alone. Revoke `access` first.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn cut_off(&self, access: &Arc<Access>) {
+        let mut queue = self.queue.lock();
+        queue.retain(|t| !Arc::ptr_eq(&t.access, access));
+        if self.working_for.lock().as_ref().is_some_and(|a| Arc::ptr_eq(a, access)) {
+            self.hub.request_cancel();
+            self.answer(None, false);
+        }
+    }
+
+    /// Whether a task from this listener is running or waiting.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn busy_for(&self, access: &Arc<Access>) -> bool {
+        let queue = self.queue.lock();
+        queue.iter().map(|t| &t.access).chain(self.working_for.lock().as_ref()).any(|a| Arc::ptr_eq(a, access))
     }
 
     fn answer(&self, id: Option<u64>, approve: bool) -> bool {
@@ -715,6 +773,7 @@ impl Remote {
             return Err(Reply::unauthorized());
         }
         if !self.running.swap(true, Ordering::SeqCst) {
+            *self.working_for.lock() = Some(Arc::clone(&task.access));
             return Ok(Some((task, self.hub.cancel_epoch())));
         }
         if queue.len() >= MAX_QUEUE {
@@ -730,9 +789,11 @@ impl Remote {
         let mut queue = self.queue.lock();
         while let Some(task) = queue.pop_front() {
             if task.access.live() {
+                *self.working_for.lock() = Some(Arc::clone(&task.access));
                 return Some((task, self.hub.cancel_epoch()));
             }
         }
+        *self.working_for.lock() = None;
         self.running.store(false, Ordering::SeqCst);
         None
     }
@@ -953,7 +1014,7 @@ impl Drop for StayAwake {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -992,7 +1053,7 @@ mod tests {
         phone.write_all(sent.as_bytes()).await.unwrap();
         let mut reply = String::new();
         let handler = |path: String, body: Value| async move { Ok(Reply::ok(json!({ "path": path, "body": body }))) };
-        tokio::join!(serve(mac, access, handler), async { phone.read_to_string(&mut reply).await.unwrap() });
+        tokio::join!(serve(mac, access, Some("/v1/open"), handler), async { phone.read_to_string(&mut reply).await.unwrap() });
         reply
     }
 
@@ -1040,15 +1101,19 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
-        tokio::join!(serve(mac, &access, |_, _| async { unreachable!() }), trickle);
+        tokio::join!(serve(mac, &access, None, |_, _| async { unreachable!() }), trickle);
         assert!(started.elapsed() <= READ_TIMEOUT + Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
     /// Starting several UI Automation engines at once fails, so the tests share one.
-    fn test_remote(local_brain: Option<String>) -> Arc<Remote> {
+    pub(crate) fn test_remote(local_brain: Option<String>) -> Arc<Remote> {
         static UIA: std::sync::OnceLock<UiaEngine> = std::sync::OnceLock::new();
         let uia = UIA.get_or_init(|| UiaEngine::start().unwrap()).clone();
         Remote::new(None, uia, Some("local-test".into()), local_brain)
+    }
+
+    pub(crate) fn test_host() -> Arc<Host> {
+        Arc::new(Host { cursor: None, remote: Mutex::new(Some(test_remote(None))) })
     }
 
     fn task(id: u64, access: &Arc<Access>) -> Task {
@@ -1097,6 +1162,34 @@ mod tests {
             assert_eq!(reply.status, "401 Unauthorized", "{path}");
         }
         assert_eq!(remote.accept(task(4, &gone)).err().unwrap().status, "401 Unauthorized");
+    }
+
+    #[tokio::test]
+    async fn cutting_off_one_listener_leaves_the_other_alone() {
+        let remote = test_remote(None);
+        let (gone, other) = (Access::new(KEY.into()), Access::new(KEY.into()));
+        let (_, epoch) = remote.accept(task(1, &other)).ok().flatten().unwrap();
+        assert!(remote.accept(task(2, &gone)).ok().unwrap().is_none());
+        assert!(remote.busy_for(&gone));
+        gone.revoke();
+        remote.cut_off(&gone);
+        assert!(!remote.busy_for(&gone));
+        assert_eq!(epoch, remote.hub.cancel_epoch());
+        other.revoke();
+        remote.cut_off(&other);
+        assert_ne!(epoch, remote.hub.cancel_epoch());
+    }
+
+    #[tokio::test]
+    async fn only_the_open_path_works_without_a_key() {
+        let access = Access::new(KEY.into());
+        let open = "POST /v1/open HTTP/1.1\r\nHost: mac\r\nContent-Length: 2\r\n\r\n{}";
+        assert!(reply_to(open, &access).await.starts_with("HTTP/1.1 200"));
+        assert!(reply_to(&open.replace("open", "run"), &access).await.starts_with("HTTP/1.1 401"));
+        access.revoke();
+        assert!(reply_to(open, &access).await.starts_with("HTTP/1.1 401"));
+        let paired = test_remote(None).handle(&Access::new(KEY.into()), "/v1/pair", &json!({})).await.unwrap();
+        assert_eq!(paired.status, "404 Not Found");
     }
 
     #[cfg(unix)]
