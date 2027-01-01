@@ -381,6 +381,7 @@ impl TaskRecord {
         ) || buadive_core::indonesian::command(body).is_some()
             || buadive_core::bengali::is_control(body)
             || buadive_core::romanian::is_control(body)
+            || buadive_core::hebrew::is_control(body)
             || buadive_core::french::is_control(body)
             || buadive_core::chinese::is_control(body)
         {

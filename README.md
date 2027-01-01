@@ -115,6 +115,24 @@ Keys are stored in Windows Credential Manager, macOS Keychain or a Linux Secret 
 
 | Option | What it does |
 | --- | --- |
+| “Open Downloads” | The [local command router](crates/buadive-agent/src/local.rs) recognizes a clear destination and opens it locally after the model check. |
+| “Select the Save button” | [Windows UI Automation](crates/buadive-uia/src/types.rs) gives the model a compact, DOM-like list of controls with short IDs, positions, state and supported actions. Rust can invoke the control directly. |
+| “Wait until Uploading disappears” | [Semantic waits](crates/buadive-agent/src/executor.rs) check a specific element, value or phrase locally. The model can move on as soon as the condition is observed, without spending turns asking if the screen changed. |
+| “Draw a house with a red roof” | The [agent loop](crates/buadive-agent/src/harness.rs) batches drawing commands, skips redundant checks between strokes, then sends a 360p verification frame so the model can spot and repair mistakes. |
+
+### Three words at a time
+
+The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn.
+
+### Ask about something under your pointer
+
+Open **Settings → Voice → Voice and pointer**. Point at a button, label or warning and ask **“What does this mean?”** The app uses the physical mouse position when the question arrives. The selected provider can receive the coordinates, control label and help text. You can turn **Use my pointer for questions** off. If the control has no accessible label, include its name or describe the area.
+
+- **Wake with “Hey Dive”** is off by default. Install speech recognition first. Say **“Hey Dive”** to start normal listening, or **“Hey Dive, what does this mean?”** in one breath. Wait for the first pause so the app can verify the wake phrase. Use the shortcut again or say **“stop listening”** to return to standby. Standby keeps the mic and local recognizer running. Turn wake off to end standby.
+- **Read replies aloud** is off by default. On Windows x64, choose **Install and enable** for the local English Piper Lessac voice and runtime (86 MB download). During playback, speech recognition uses the mic for local controls even when wake is off. Say **“quiet”** or **“shush”**, or click the stop button next to **Reading aloud**. This leaves the answer visible. If your speakers drown out your voice, try headphones.
+- **Read at your own pace.** The notch keeps the latest reply visible. On Windows, click the notch text area and press **Up Arrow** to reopen a hidden reply or look back at the preceding reply. **Down Arrow** returns to the newer reply or closes the drawer. Your draft stays untouched. Use **Previous** and **Next** on long answers. Click **Hide**, type **“hide the output”**, or say **“done reading”** while listening or in wake standby. This dismisses the reply.
+
+### Interrupt a task and come back to it
 | **Ultra-fast mode** | Less reasoning, no cursor glide, early navigation |
 | **Real-time mode** | No cursor glide, and actions start while the model is still replying |
 | **Codex Fast** (`--fast`) | Priority processing on supported Codex models. Can use more credits |
@@ -126,12 +144,13 @@ Keys are stored in Windows Credential Manager, macOS Keychain or a Linux Secret 
 
 - **Start and stop:** **Alt+Shift+Space** toggles the mic (change it under **Settings → Controls**). **Esc** or the square on the notch stops a run.
 - **Hold to talk** (Windows and macOS): hold the shortcut, speak, release.
-- **Hey Dive** (off by default): say “Hey Dive, what does this mean?” to start hands-free. Other greetings work too, such as “Bonjour Dive” or “你好 Dive”.
+- **Hey Dive** (off by default): say “Hey Dive, what does this mean?” to start hands-free. Other greetings work too, such as “Bonjour Dive”, “你好 Dive” or “היי דייב”.
 - **Steer mid-task:** “make it red”, “scratch that”, “don't do the previous task”, “after that, open Maps”.
 - **Interrupt and come back:** say “Open Calculator” while it is drawing. It does that, checks the screen, then finishes the drawing.
 - **Control the app:** “stop listening”, “hide the notch”, “show the notch”, “open BUA Dive”.
 - **Dive Lens:** **Alt+Shift+L** pins the spot under your pointer, so you can ask about it or act on it.
-- **Read replies aloud** (off by default): a local Piper voice on Windows x64, built-in voices on macOS. Say “quiet” to stop it.
+- **Read replies aloud** (off by default): a local Piper voice on Windows x64, built-in voices on macOS. On Windows, replies in Hebrew, Arabic or Russian use a voice installed under **Windows Settings → Time & language → Speech**. Say “quiet” (or “שקט”) to stop it.
+- **ElevenLabs replies** (Windows x64): choose ElevenLabs under **Settings → Voice**, add an API key and a Voice Design voice ID, then turn on **Read replies aloud**. On a free account, saved Voice Library voices return HTTP 402 when used through the API. BUA Dive sends each completed reply to ElevenLabs, which uses your credits; the API key stays in the OS credential store. Hebrew replies still use the Windows voice, because ElevenLabs Flash does not read Hebrew.
 - **Filter other voices** (experimental): record your voice and it tries to ignore everyone else. It is not a security check.
 
 ## Languages
@@ -149,6 +168,7 @@ Speech is transcribed on your computer. **Cohere Transcribe 2 Nano** (14 languag
 | Indonesian | Qwen3-ASR | “Berhenti”, “Batalkan” |
 | Romanian | Parakeet Ultra | “Oprește”, “Deschide calculatorul” |
 | Turkish | Whisper Medium, TinyASR | “dur”, “hesap makinesini aç” |
+| Hebrew | ivrit.ai Whisper Turbo (845 MiB, Hebrew only, best with a GPU) | “עצור”, “תפתח את המחשבון” |
 | Bengali | Whisper Medium, Indic-Transcribe-Flex, TinyASR | “থামো”, “নতুন ট্যাব” |
 | Urdu | Whisper Small | |
 | Sindhi | Whisper Small Sindhi (the text appears at each pause) | |
@@ -265,6 +285,7 @@ cargo test --locked --workspace
 .\target\release\buadive.exe run "open youtube and" --steer-after "find a Rust tutorial" --steer-delay-ms 1200
 .\target\release\buadive.exe test-stt
 .\target\release\buadive.exe uia-dump
+.\target\release\buadive.exe snap --out elevenlabs-voice.png --tab voice-elevenlabs
 ```
 
 On a Mac the same `cargo` commands need only the Rust toolchain and Xcode Command Line Tools. Grant Accessibility and Screen Recording to the terminal you run from.

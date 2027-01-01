@@ -33,6 +33,7 @@ fn extras(s: &CompanionState, k: &Kit) -> El {
                 .width(None)
                 .placeholder(format!("{} {}", tr(lang, "Fallback key"), i + 1))
                 .on_edit(move |s: &mut CompanionState| &mut s.gemini_fallback_edits[i])
+                .on_change(|s: &mut CompanionState, _| s.reset_byok_test())
                 .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
                 .label(format!("{} {}", tr(lang, "Fallback key"), i + 1))
                 .build(k)

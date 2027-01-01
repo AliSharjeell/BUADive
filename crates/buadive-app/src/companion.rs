@@ -14,8 +14,8 @@ use buadive_agent::{
 };
 use buadive_core::trace::CompletedRun;
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
-    SteerEvent, SteeringHub, TraceEventKind, UiLanguage,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SpeechOutput,
+    SteerEvent, SteeringHub, TraceEventKind, UiLanguage, Uuid,
 };
 use buadive_providers::{
     discovery::fallback_models, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
@@ -293,13 +293,15 @@ pub struct CompanionState {
     gemini_key_edit: TextEdit,
     gemini_fallback_edits: [TextEdit; GEMINI_FALLBACKS],
     freebuff_key_edit: TextEdit,
+    elevenlabs_key_edit: TextEdit,
+    elevenlabs_voice_edit: TextEdit,
     gemini_url_edit: TextEdit,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
 
     recording_hotkey: bool,
     hotkey_error: Option<String>,
-    byok_testing: bool,
+    byok_test_id: Option<Uuid>,
     byok_test_status: Option<(bool, String)>,
     trace_engine: providers::trace_engine::TraceEngineState,
     network_checking: bool,
@@ -345,6 +347,9 @@ pub struct CompanionState {
     confirm_delete: Option<crate::install::storage::Downloaded>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     speech_pack: SpeechPack,
+    /// Windows can read Hebrew replies aloud
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    hebrew_voice: bool,
     onejev_installing: Option<u8>,
     onejev_error: Option<String>,
     reflex_installing: Option<u8>,
@@ -391,12 +396,14 @@ impl CompanionState {
             gemini_key_edit: gemini_key_field(cfg.api(), 0),
             gemini_fallback_edits: std::array::from_fn(|i| gemini_key_field(cfg.api(), i + 1)),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
+            elevenlabs_key_edit: TextEdit::new(&cfg.voice.elevenlabs_api_key),
+            elevenlabs_voice_edit: TextEdit::new(&cfg.voice.elevenlabs_voice_id),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
             hotkey_error: None,
-            byok_testing: false,
+            byok_test_id: None,
             byok_test_status: None,
             trace_engine: Default::default(),
             network_checking: false,
@@ -437,6 +444,8 @@ impl CompanionState {
             setup_error: None,
             downloads: crate::install::storage::downloaded(),
             confirm_delete: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            hebrew_voice: settings::voice::has_hebrew_voice(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             speech_pack: if crate::install::piper::directory().is_ok_and(|p| crate::install::piper::ready(&p)) {
                 SpeechPack::Ready
@@ -557,12 +566,14 @@ impl CompanionState {
             gemini_key_edit: TextEdit::new(""),
             gemini_fallback_edits: std::array::from_fn(|_| TextEdit::new("")),
             freebuff_key_edit: TextEdit::new(""),
+            elevenlabs_key_edit: TextEdit::new(""),
+            elevenlabs_voice_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
             hotkey_error: None,
-            byok_testing: false,
+            byok_test_id: None,
             byok_test_status: None,
             trace_engine: Default::default(),
             network_checking: false,
@@ -603,6 +614,8 @@ impl CompanionState {
             setup_error: None,
             downloads: Vec::new(),
             confirm_delete: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            hebrew_voice: false,
             #[cfg(all(windows, target_arch = "x86_64"))]
             speech_pack: SpeechPack::Missing,
             onejev_installing: None,
@@ -1286,6 +1299,7 @@ impl CompanionState {
             self.gemini_key_edit = TextEdit::new(&keys.join(","));
             self.gemini_fallback_edits = std::array::from_fn(|_| TextEdit::new(""));
             self.commit_config(true);
+            self.reset_byok_test();
         }
         self.byok_test_status = Some(if skipped > 0 {
             (false, format!("{} {added}. {} {skipped}.", tr(lang, "Keys added:"), tr(lang, "No room for:")))
@@ -1301,32 +1315,46 @@ impl CompanionState {
         self.add_gemini_keys(&text);
     }
 
+    fn reset_byok_test(&mut self) {
+        self.byok_test_id = None;
+        if let Some((_, message)) = self.byok_test_status.take()
+            && self.toast.as_ref() == Some(&message)
+        {
+            self.toast = None;
+        }
+    }
+
+    fn begin_byok_test(&mut self) -> Uuid {
+        let id = Uuid::new_v4();
+        self.byok_test_id = Some(id);
+        self.byok_test_status = None;
+        id
+    }
+
     fn test_current_byok(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
-        if self.byok_testing { return; }
+        if self.byok_test_id.is_some() { return; }
         self.commit_config(true);
+        let id = self.begin_byok_test();
         let kind = self.cfg_snapshot.provider.clone();
         let byok = self.cfg_snapshot.api().clone();
         let model = self.cfg_snapshot.model.clone();
-        self.byok_testing = true;
-        self.byok_test_status = None;
         deps.runtime.spawn(async move {
             let res = test_byok_connection(&kind, &byok, &model).await;
-            handle.update(move |s, _| {
-                s.byok_testing = false;
-                match res {
-                    Ok(msg) => {
-                        s.byok_test_status = Some((true, msg.clone()));
-                        s.toast = Some(msg);
-                    }
-                    Err(e) => {
-                        let emsg = format!("{e:#}");
-                        s.byok_test_status = Some((false, emsg.clone()));
-                        s.toast = Some(emsg);
-                    }
-                }
-            });
+            handle.update(move |s, _| s.finish_byok_test(id, res));
         });
+    }
+
+    fn finish_byok_test(&mut self, id: Uuid, result: anyhow::Result<String>) {
+        // An edit can invalidate this request and let the user start another one.
+        if self.byok_test_id != Some(id) { return; }
+        self.byok_test_id = None;
+        let (ok, message) = match result {
+            Ok(msg) => (true, msg),
+            Err(e) => (false, format!("{e:#}")),
+        };
+        self.byok_test_status = Some((ok, message.clone()));
+        self.toast = Some(message);
     }
 
     fn start_recording_hotkey(&mut self) {
@@ -1490,7 +1518,7 @@ impl CompanionState {
                 if let Some(ref deps) = self.deps {
                     let result = deps.harness.traces.clear();
                     // The saved session was cleared separately from recent activity.
-                    deps.new_session_signal.store(true, Ordering::SeqCst);
+                    self.reset_session();
                     if let Err(e) = result {
                         self.toast = Some(i18n::could_not_clear_recent_activity(lang, e));
                         return;
@@ -1569,7 +1597,27 @@ impl CompanionState {
         true
     }
 
+    // The notch thread can move or lock the panel between companion updates.
+    // Only explicit placement controls should replace those live preferences.
+    fn change_notch_placement(&mut self, change: impl FnOnce(&mut AppConfig)) {
+        if let Some(deps) = &self.deps {
+            let mut cfg = deps.config.write();
+            change(&mut cfg);
+            self.cfg_snapshot.notch_anchor = cfg.notch_anchor;
+            self.cfg_snapshot.notch_locked = cfg.notch_locked;
+            self.cfg_snapshot.bottom_notch = cfg.bottom_notch;
+            self.cfg_snapshot.floating_notch = cfg.floating_notch;
+            self.toast = cfg.save().err().map(|e| i18n::save_error(self.lang(), e));
+            drop(cfg);
+            crate::notch::wake();
+        } else {
+            change(&mut self.cfg_snapshot);
+        }
+    }
+
     fn commit_config(&mut self, save_to_disk: bool) {
+        self.cfg_snapshot.voice.elevenlabs_api_key = self.elevenlabs_key_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.elevenlabs_voice_id = self.elevenlabs_voice_edit.text.trim().to_string();
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         self.cfg_snapshot.normalize_model_variant();
         self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
@@ -1604,15 +1652,15 @@ impl CompanionState {
                 .providers
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
-            *deps.config.write() = self.cfg_snapshot.clone();
-            crate::notch::wake();
-        }
-        // Headless previews exercise real switches without a live profile.
-        if save_to_disk && self.deps.is_some() {
-            match self.cfg_snapshot.save() {
-                Ok(_) => self.toast = None,
-                Err(e) => self.toast = Some(i18n::save_error(self.lang(), e)),
+            let mut cfg = deps.config.write();
+            self.cfg_snapshot.notch_anchor = cfg.notch_anchor;
+            self.cfg_snapshot.notch_locked = cfg.notch_locked;
+            *cfg = self.cfg_snapshot.clone();
+            if save_to_disk {
+                self.toast = cfg.save().err().map(|e| i18n::save_error(self.lang(), e));
             }
+            drop(cfg);
+            crate::notch::wake();
         }
     }
 
@@ -2310,7 +2358,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut last_meter = (0u8, String::new(), false, false);
                 let notch_visibility = || {
                     let cfg = pulse_deps.config.read();
-                    (cfg.hide_notch, cfg.speech_only_notch)
+                    (cfg.hide_notch, cfg.speech_only_notch, cfg.notch_locked, cfg.notch_anchor)
                 };
                 let mut notch_hidden = notch_visibility();
                 loop {
@@ -2336,12 +2384,15 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     if voice_changed { crate::notch::wake(); }
                     voice_state = Some(next);
-                    // Voice can change this setting. Without this, the next save here would undo it.
+                    // Voice, dragging the notch and its tray menu change these settings.
+                    // Without this, the next save here would undo them.
                     let hidden = notch_visibility();
                     if std::mem::replace(&mut notch_hidden, hidden) != hidden {
                         pulse_handle.update(move |s, _| {
                             s.cfg_snapshot.hide_notch = hidden.0;
                             s.cfg_snapshot.speech_only_notch = hidden.1;
+                            s.cfg_snapshot.notch_locked = hidden.2;
+                            s.cfg_snapshot.notch_anchor = hidden.3;
                         });
                     }
                     #[cfg(target_os = "linux")]
@@ -2532,10 +2583,16 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
                 providers::trace_engine::preview_waiting(&mut state);
             }
         }
-        "voice" | "voice-ready" => {
+        "voice" | "voice-ready" | "voice-elevenlabs" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 1;
             state.live_status.running = false;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if screen == "voice-elevenlabs" {
+                state.cfg_snapshot.voice.speech_output = SpeechOutput::ElevenLabs;
+                state.cfg_snapshot.voice.feedback_mode = buadive_core::VoiceFeedbackMode::Conversational;
+                state.elevenlabs_voice_edit = TextEdit::new("demo123456789");
+            }
             if screen == "voice-ready" {
                 state.cfg_snapshot.voice.wake_on_hey_dive = true;
                 state.voice_ui.monitoring = true;
@@ -2674,6 +2731,95 @@ mod tests {
         assert_eq!(step("updating"), (false, true, "--version\n".into()));
         assert_eq!(step("codex-cli 0.180.0"), (true, false, "--version\nlogin status\n".into()));
         assert_eq!(step("codex-cli 0.180.0"), (false, false, "--version\nlogin status\n".into()));
+    }
+
+    fn byok_card() -> rune::Runtime<CompanionState> {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 0;
+        state.choose_account(ProviderKind::OpenAiByok, None);
+        state.openai_url_edit = TextEdit::new("https://a.example/v1");
+        state.commit_config(false);
+        let mut rt = preview_runtime(state, (1140., 1000.), 1.);
+        rt.frame(0.);
+        rt
+    }
+
+    #[test]
+    fn byok_test_result_clears_on_edit_before_the_endpoint_is_saved() {
+        let mut rt = byok_card();
+        rt.update(|s, _| {
+            s.byok_test_status = Some((true, "Connected".into()));
+            s.toast = Some("Connected".into());
+        });
+        rt.frame(0.1);
+        rt.click_by_role("textbox", "Custom endpoint");
+        rt.key(Key::Command('a').into());
+        assert!(rt.state.byok_test_status.is_some());
+        rt.paste("https://b.example/v1");
+        rt.frame(0.2);
+        assert_eq!(rt.state.openai_url_edit.text, "https://b.example/v1");
+        assert_eq!(rt.state.cfg_snapshot.api().openai_base_url, "https://a.example/v1");
+        assert!(rt.state.byok_test_status.is_none());
+        assert!(rt.state.toast.is_none());
+        rt.click_by_role("textbox", "Model ID");
+        assert_eq!(rt.state.cfg_snapshot.api().openai_base_url, "https://b.example/v1");
+    }
+
+    #[test]
+    fn byok_test_key_and_model_edits_clear_only_the_test_error() {
+        let mut rt = byok_card();
+        let failed = |s: &mut CompanionState, _: &mut Tx| {
+            s.byok_test_status = Some((false, "Offline".into()));
+            s.toast = Some("Saved settings".into());
+        };
+        rt.update(failed);
+        rt.frame(0.1);
+        rt.click("byok-access-key");
+        rt.paste("replacement");
+        rt.frame(0.2);
+        assert_eq!(rt.state.openai_key_edit.text, "replacement");
+        assert!(rt.state.byok_test_status.is_none());
+        assert_eq!(rt.state.toast.as_deref(), Some("Saved settings"));
+
+        rt.update(failed);
+        rt.frame(0.3);
+        rt.click_by_role("textbox", "Model ID");
+        rt.key(Key::Text("x".into()).into());
+        rt.frame(0.4);
+        assert!(rt.state.byok_test_status.is_none());
+    }
+
+    #[test]
+    fn byok_test_ignores_late_answers_after_a_preset_or_account_change() {
+        let mut rt = byok_card();
+        let old = rt.state.begin_byok_test();
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.find_by_role("button", "Testing…").unwrap().disabled);
+        rt.click("byok-preset-OpenRouter");
+        rt.frame(0.2);
+        assert!(!rt.find_by_role("button", "Test connection").unwrap().disabled);
+        let s = &mut rt.state;
+        let current = s.begin_byok_test();
+        s.toast = Some("Unrelated notice".into());
+        s.finish_byok_test(old, Ok("Connected".into()));
+        assert_eq!(s.byok_test_id, Some(current));
+        assert!(s.byok_test_status.is_none());
+        assert_eq!(s.toast.as_deref(), Some("Unrelated notice"));
+        s.finish_byok_test(current, Err(anyhow::anyhow!("Offline")));
+        assert!(s.byok_test_id.is_none());
+        assert_eq!(s.byok_test_status, Some((false, "Offline".into())));
+        assert_eq!(s.toast.as_deref(), Some("Offline"));
+
+        let pending = s.begin_byok_test();
+        s.use_byok_account(ProviderKind::OpenAiByok, "Work", "other-model", |_| {}).unwrap();
+        assert!(s.byok_test_id.is_none());
+        let latest = s.begin_byok_test();
+        s.finish_byok_test(latest, Ok("Connected".into()));
+        s.finish_byok_test(pending, Err(anyhow::anyhow!("Late failure")));
+        assert_eq!(s.byok_test_status, Some((true, "Connected".into())));
+        assert_eq!(s.toast.as_deref(), Some("Connected"));
     }
 
     #[test]
@@ -3207,6 +3353,58 @@ mod tests {
     }
 
     #[test]
+    fn notch_sliders_adjust_size_and_text_independently() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 2;
+        state.cfg_snapshot.overlay_scale.size_percent = 100;
+        state.cfg_snapshot.overlay_scale.text_percent = 100;
+        let mut rt = preview_runtime(state, (1140., 900.), 1.);
+        rt.frame(0.);
+        rt.click("notch-size");
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.text_percent, 100);
+        rt.frame(0.3);
+        rt.click("notch-text");
+        assert!(rt.state.cfg_snapshot.overlay_scale.text_percent > 100);
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn notch_lock_and_reset_change_only_the_notch_position() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 2;
+        state.cfg_snapshot.notch_locked = false;
+        state.cfg_snapshot.notch_anchor = None;
+        let mut rt = preview_runtime(state, (1140., 1400.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("btn-reset-notch").is_none(), "nothing to reset before a drag");
+        rt.click("sw-lock-notch");
+        assert!(rt.state.cfg_snapshot.notch_locked);
+        rt.frame(0.3);
+        rt.click("sw-lock-notch");
+        assert!(!rt.state.cfg_snapshot.notch_locked);
+
+        rt.state.cfg_snapshot.notch_anchor = Some((400, 700));
+        rt.invalidate();
+        rt.frame(0.6);
+        rt.click("btn-reset-notch");
+        assert_eq!(rt.state.cfg_snapshot.notch_anchor, None);
+        assert!(!rt.state.cfg_snapshot.notch_locked);
+
+        // Choosing an edge also puts a dragged notch back on it.
+        rt.state.cfg_snapshot.notch_anchor = Some((400, 700));
+        let bottom = rt.state.cfg_snapshot.bottom_notch;
+        rt.invalidate();
+        rt.frame(0.9);
+        rt.click("sw-bottom-notch");
+        assert_eq!(rt.state.cfg_snapshot.bottom_notch, !bottom);
+        assert_eq!(rt.state.cfg_snapshot.notch_anchor, None);
+    }
+
+    #[test]
     fn wake_and_pointer_settings_are_independent_of_reading_aloud() {
         let mut state = CompanionState::preview_demo();
         state.tab = ActiveTab::Models;
@@ -3228,6 +3426,14 @@ mod tests {
         {
             use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
             assert!(rt.find("install-piper").is_some());
+            assert!(rt.find("sw-read-hebrew").is_none());
+            rt.update(|s, _| s.hebrew_voice = true);
+            rt.frame(0.3);
+            rt.click("sw-read-hebrew");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+            rt.frame(0.3);
+            rt.click("sw-read-hebrew");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
             rt.update(|s, _| s.speech_pack = SpeechPack::Ready);
             rt.frame(0.3);
             rt.click("sw-read-replies");
@@ -3275,7 +3481,17 @@ mod tests {
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
         // Clicking Cohere switches right back to main.
-        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
+        let cohere_key = format!("speech-{}", SpeechModel::Cohere2Nano.file_name());
+        let mut clicked = false;
+        for _ in 0..12 {
+            if rt.try_click(&cohere_key).is_ok() {
+                clicked = true;
+                break;
+            }
+            rt.wheel(800., 550., -180.);
+            rt.frame(0.016);
+        }
+        assert!(clicked, "Cohere chip must be reachable by scrolling the Voice settings");
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
@@ -3306,7 +3522,16 @@ mod tests {
                 "Qwen3-ASR chip overflows window {size:?}: {:?}",
                 chip.rect
             );
-            rt.click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)");
+            let mut clicked = false;
+            for _ in 0..16 {
+                if rt.try_click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)").is_ok() {
+                    clicked = true;
+                    break;
+                }
+                rt.wheel(size.0 * 0.7, size.1 * 0.6, -180.);
+                rt.frame(0.016);
+            }
+            assert!(clicked, "Qwen3-ASR chip must be reachable by scrolling at {size:?}");
             assert_eq!(rt.state.speech_model, SpeechModel::Qwen3Asr);
         }
     }
@@ -3509,6 +3734,30 @@ mod tests {
     }
 
     #[test]
+    fn summary_messages_copy_selected_plain_text() {
+        let mut state = CompanionState::preview_demo();
+        let reply = "Files:\nα.txt\nβ.txt";
+        state.runs.last_mut().unwrap().events = vec![
+            buadive_core::TraceEvent::new(0, TraceEventKind::RunStarted, "Start", "Goal: Show files"),
+            buadive_core::TraceEvent::new(1, TraceEventKind::RunCompleted, "Done", reply),
+        ];
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.);
+        for (body, expected) in [("Show files", "Show files"), (reply, "α.txt\nβ.txt")] {
+            let message = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(body)).unwrap();
+            let start = body.len() - expected.len();
+            rt.update(|_, tx| tx.select_text(message.path, start..body.len()));
+            rt.frame(0.1);
+            rt.key(KeyEvent { key: Key::Command('c'), mods: rune::Mods { cmd: true, ..Default::default() } });
+            rt.frame(0.1);
+            assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(expected));
+        }
+        assert_eq!(rt.find_all_by_role("button", "Copy message").len(), 2);
+    }
+
+    #[test]
     fn restored_sanitized_runs_render_cleanly_in_sidebar_and_timeline() {
         let mut with_summary = RunTrace::new(
             "Open YouTube and find MrBeast",
@@ -3567,6 +3816,10 @@ mod tests {
             assert!(!rt.state.fresh_session);
             assert_eq!(rt.state.selected_run_id.as_deref(), Some(id_with.as_str()));
             assert!(rt.find("restored-run-summary").is_some());
+            rt.update(|_, tx| tx.select_all_text("restored-run-summary"));
+            rt.frame(0.1);
+            assert_eq!(rt.selected_text(), with_summary.summary);
+            assert!(rt.find_by_role_in("restored-run-summary", "button", "Copy message").is_ok());
             assert!(rt.find("restored-run-note").is_some());
 
             // Switching to Details mode must also degrade cleanly with zero events.

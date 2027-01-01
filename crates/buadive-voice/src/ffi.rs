@@ -9,6 +9,8 @@ pub const TRANSCRIBE_ERR_OUTPUT_REPETITION: c_int = 19;
 pub const TRANSCRIBE_BACKEND_AUTO: c_int = 0;
 pub const TRANSCRIBE_BACKEND_CPU: c_int = 1;
 pub const TRANSCRIBE_BACKEND_VULKAN: c_int = 3;
+/// macOS has Metal instead of Vulkan. The engine picks it by itself.
+const GPU_BACKEND: c_int = if cfg!(target_os = "macos") { TRANSCRIBE_BACKEND_AUTO } else { TRANSCRIBE_BACKEND_VULKAN };
 
 pub const TRANSCRIBE_ABI_MODEL_LOAD_PARAMS: c_int = 0;
 pub const TRANSCRIBE_ABI_SESSION_PARAMS: c_int = 1;
@@ -173,6 +175,7 @@ enum SttModelFamily {
     WhisperBengali,
     WhisperTurkish,
     IndicFlexBengali,
+    WhisperHebrew,
     TinyAsr,
     Generic,
 }
@@ -191,7 +194,7 @@ impl SttModelFamily {
             // limit or finalization decode the clause once, before any preview.
             Self::WhisperSindhi => self.max_window_len(),
             // Below about a second Qwen3 turns Indonesian speech into unrelated words.
-            Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali => 16_000,
+            Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperHebrew => 16_000,
             _ => 0,
         }
     }
@@ -199,7 +202,7 @@ impl SttModelFamily {
     /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
     fn is_windowed(self) -> bool {
         matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra
-            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali
+            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperHebrew
             | Self::TinyAsr)
     }
 
@@ -213,6 +216,8 @@ impl SttModelFamily {
             Self::WhisperSindhi => Some(c"sd"),
             Self::WhisperTurkish => Some(c"tr"),
             Self::WhisperBengali | Self::IndicFlexBengali => Some(c"bn"),
+            // Training on Hebrew weakened its language detection, so it always needs the tag.
+            Self::WhisperHebrew => Some(c"he"),
             Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
             Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra | Self::GigaAm
             | Self::Qwen3Asr | Self::TinyAsr => None,
@@ -247,6 +252,11 @@ impl SttModelFamily {
         cfg!(target_os = "linux") && self == Self::CohereTranscribe2
     }
 
+    /// Whisper Turbo needs about 5 s for each phrase on a desktop CPU and under 0.1 s on its GPU.
+    fn prefers_gpu(self) -> bool {
+        matches!(self, Self::WhisperHebrew)
+    }
+
     /// Cohere on Linux, Parakeet Ultra and Qwen3 wait for at least 1.5x as much new audio as the previous
     /// decode took, so synchronous partials don't build up a backlog on slower CPUs.
     fn decode_cadence(self, window_len: usize, last_decode: Duration) -> usize {
@@ -257,7 +267,7 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::TinyAsr) || self.uses_cohere_tail() {
+        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperHebrew | Self::TinyAsr) || self.uses_cohere_tail() {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -312,6 +322,8 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
         (SttModelFamily::WhisperTurkish, "Whisper Medium (Türkçe)".to_string())
     } else if lower.contains("bengali") {
         (SttModelFamily::WhisperBengali, "Whisper Medium (Bengali)".to_string())
+    } else if lower.contains("ivrit") {
+        (SttModelFamily::WhisperHebrew, "ivrit.ai Whisper Turbo (Hebrew)".to_string())
     } else if lower.contains("qwen3-asr") {
         (SttModelFamily::Qwen3Asr, "Qwen3-ASR".to_string())
     } else if lower.contains("parakeet-ultra") {
@@ -532,6 +544,24 @@ impl TranscribeEngine {
         if crate::tiny_asr::language_of(model_path).is_some() {
             return Self::load_tiny_asr(model_path, &model_path.with_file_name("silero_vad.onnx"), n_threads);
         }
+        let (family, _) = detect_model_family_and_label(model_path);
+        if !use_vulkan && family.prefers_gpu() && dll_path.is_file() && model_path.is_file() {
+            match Self::load_on(dll_path, model_path, n_threads, GPU_BACKEND).and_then(Self::warmed_up) {
+                Ok(engine) => return Ok(engine),
+                Err(e) => tracing::warn!("Speech model can't use the GPU, using the CPU: {e:#}"),
+            }
+        }
+        let backend = if use_vulkan { TRANSCRIBE_BACKEND_VULKAN } else { TRANSCRIBE_BACKEND_CPU };
+        Self::load_on(dll_path, model_path, n_threads, backend)
+    }
+
+    /// The first GPU run compiles shaders for a few seconds. Do it while loading, not on the first command.
+    fn warmed_up(mut self) -> Result<Self> {
+        self.run_oneshot(&[0.0; 16_000])?;
+        Ok(self)
+    }
+
+    fn load_on(dll_path: &Path, model_path: &Path, n_threads: i32, backend: c_int) -> Result<Self> {
         if !dll_path.is_file() {
             return Err(anyhow!("Speech library not found at {}", dll_path.display()));
         }
@@ -613,11 +643,7 @@ impl TranscribeEngine {
 
             let mut load_params = std::mem::zeroed::<TranscribeModelLoadParams>();
             fn_load_init(&mut load_params);
-            load_params.backend = if use_vulkan {
-                TRANSCRIBE_BACKEND_VULKAN
-            } else {
-                TRANSCRIBE_BACKEND_CPU
-            };
+            load_params.backend = backend;
 
             let mut sess_params = std::mem::zeroed::<TranscribeSessionParams>();
             fn_sess_init(&mut sess_params);
@@ -673,14 +699,14 @@ impl TranscribeEngine {
     }
 
     /// Fuzzy name matching only knows which English words to leave alone, so it could turn an
-    /// Indonesian or Romanian word into a similar app name.
+    /// Indonesian, Hebrew or Romanian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
         if let Backend::TinyAsr(tiny) = &self.backend {
             return tiny.language() == "en";
         }
         !matches!(self.model_family,
             SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu | SttModelFamily::WhisperSindhi
-                | SttModelFamily::IndicFlexBengali | SttModelFamily::WhisperTurkish | SttModelFamily::WhisperBengali)
+                | SttModelFamily::IndicFlexBengali | SttModelFamily::WhisperTurkish | SttModelFamily::WhisperBengali | SttModelFamily::WhisperHebrew)
     }
 
     fn uses_windowed_run(&self) -> bool {
@@ -782,7 +808,7 @@ impl TranscribeEngine {
                 | SttModelFamily::Qwen3Asr
                 | SttModelFamily::WhisperUrdu | SttModelFamily::WhisperSindhi
                 | SttModelFamily::IndicFlexBengali | SttModelFamily::WhisperTurkish | SttModelFamily::WhisperBengali
-                | SttModelFamily::TinyAsr | SttModelFamily::Generic => {}
+                | SttModelFamily::WhisperHebrew | SttModelFamily::TinyAsr | SttModelFamily::Generic => {}
             }
 
             let rc = (native.fn_stream_begin)(native.session, &run_params, &stream_params);
@@ -1169,6 +1195,16 @@ mod tests {
         assert_eq!(family.language(true), Some(c"bn"));
         assert_eq!(family.first_decode_len(), 16_000);
         assert_eq!(family.max_window_len(), 192_000);
+    }
+
+    #[test]
+    fn hebrew_model_always_gets_the_hebrew_tag() {
+        let (family, label) = detect_model_family_and_label(Path::new("ivrit-whisper-large-v3-turbo-Q8_0.gguf"));
+        assert_eq!(family, SttModelFamily::WhisperHebrew);
+        assert!(family.prefers_gpu() && !SttModelFamily::WhisperUrdu.prefers_gpu());
+        assert!(label.contains("Hebrew") && family.is_windowed());
+        assert_eq!(family.language(false), Some(c"he"));
+        assert_eq!(family.language(true), Some(c"he"));
     }
 
     #[test]
