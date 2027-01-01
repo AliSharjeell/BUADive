@@ -173,7 +173,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .child(nav_item("Settings", &ICON_MODELS, ActiveTab::Models, "nav-models"));
 
     let mut runs_list = col().w_full().gap(4.);
-    for run in s.runs.iter().rev().take(24) {
+    for run in s.runs.iter().rev() {
         let id = run.run_id.clone();
         let selected = !s.fresh_session && s.tab == ActiveTab::Timeline && s.selected_run_id.as_ref() == Some(&id);
         let count = run.command_count();

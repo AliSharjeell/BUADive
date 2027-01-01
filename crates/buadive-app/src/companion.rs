@@ -3208,6 +3208,33 @@ mod tests {
     }
 
     #[test]
+    fn recent_activity_can_scroll_to_and_open_the_oldest_run() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            state.runs = (1..=50)
+                .map(|i| RunTrace {
+                    run_id: i.to_string(),
+                    success: Some(true),
+                    ..RunTrace::new(format!("Run {i}"), "codex", "test", "low")
+                })
+                .collect();
+            state.selected_run_id = None;
+            state.fresh_session = true;
+
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if layout::Layout::new(size).compact {
+                rt.click("mobile-recent");
+            }
+
+            let (x, y) = rt.find("run-50").expect("newest run");
+            rt.wheel(x, y, -10_000.);
+            rt.click("run-1");
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("1"));
+        }
+    }
+
+    #[test]
     fn restored_sanitized_runs_render_cleanly_in_sidebar_and_timeline() {
         let mut with_summary = RunTrace::new(
             "Open YouTube and find MrBeast",
