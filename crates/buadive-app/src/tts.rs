@@ -12,6 +12,9 @@ use std::sync::OnceLock;
 use tokio::{io::AsyncReadExt, sync::mpsc};
 use tokio::{io::AsyncWriteExt, sync::watch};
 
+#[cfg(target_os = "linux")]
+pub const ESPEAK: &str = "/usr/bin/espeak-ng";
+
 #[cfg(target_os = "macos")]
 mod action_voice;
 
@@ -47,7 +50,7 @@ impl Speaker {
                     result = action_requests.changed() => (result.map(|_| &mut action_requests), true),
                     result = requests.changed() => (result.map(|_| &mut requests), false),
                 };
-                #[cfg(windows)]
+                #[cfg(not(target_os = "macos"))]
                 let selected = requests.changed().await.map(|_| &mut requests);
                 let Ok(selected) = selected else { break };
                 let Some(text) = selected.borrow_and_update().clone() else {
@@ -81,6 +84,14 @@ impl Speaker {
                         speak_on_mac(&spoken, cancel).await
                     };
                     if let Err(e) = result {
+                        tracing::warn!("Local speech playback failed: {e:#}");
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let mut cmd = tokio::process::Command::new(ESPEAK);
+                    cmd.args(["-b", "1", "--stdin"]);
+                    if let Err(e) = run_system_voice(cmd, &spoken, interrupted(guard)).await {
                         tracing::warn!("Local speech playback failed: {e:#}");
                     }
                 }
@@ -594,8 +605,17 @@ async fn speak_on_mac(text: &str, cancel: impl std::future::Future<Output = ()>)
         tracing::debug!(voice, "Selected macOS speech voice for non-English reply");
         cmd.args(["-v", voice]);
     }
+    cmd.args(["-f", "-"]);
+    run_system_voice(cmd, text, cancel).await
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn run_system_voice(
+    mut cmd: tokio::process::Command,
+    text: &str,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     let mut child = cmd
-        .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .kill_on_drop(true)
@@ -616,12 +636,46 @@ async fn speak_on_mac(text: &str, cancel: impl std::future::Future<Output = ()>)
             ensure!(result?.success(), "System voice playback failed");
             tracing::trace!(target: "buadive_echo_probe", "system voice finished");
         }
-        _ = &mut cancel => {
+        _ = cancel => {
             child.kill().await?;
             tracing::trace!(target: "buadive_echo_probe", "system voice interrupted");
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use std::future::pending;
+    use tokio::process::Command;
+
+    #[tokio::test]
+    async fn reply_goes_to_stdin_and_missing_synthesizer_is_an_error() {
+        let mut check = Command::new("grep");
+        check.args(["-Fx", "--", "-n café [ [test]]"]);
+        run_system_voice(check, "-n café [[test]]", pending()).await.unwrap();
+        let missing = Command::new("/nonexistent/buadive-voice");
+        assert!(run_system_voice(missing, "hello", pending()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_a_blocked_speaker() {
+        let guard = SpeechFeedbackGuard::new(buadive_core::VoiceFeedbackMode::Conversational);
+        guard.begin_utterance("hello", 0).unwrap();
+        let mut slow = Command::new("sleep");
+        slow.arg("30");
+        let text = "a".repeat(2_000_000);
+        let speak = run_system_voice(slow, &text, interrupted(&guard));
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(guard.cancel_on_barge_in());
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(speak, stop)
+        }).await.unwrap();
+        result.unwrap();
+    }
 }
 
 #[cfg(windows)]

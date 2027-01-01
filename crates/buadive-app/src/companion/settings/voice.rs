@@ -183,6 +183,15 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
 
     #[cfg(target_os = "linux")]
     let voice_card = voice_card.child(toggle_row(
+        tr(lang, "Read replies aloud"),
+        tr(lang, "Uses local eSpeak NG. During playback, speech recognition listens for “shush” or “quiet” when available."),
+        s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent,
+        "sw-read-replies",
+        |s| s.read_replies(s.cfg_snapshot.voice.feedback_mode == buadive_core::VoiceFeedbackMode::Silent),
+        k,
+    ));
+    #[cfg(target_os = "linux")]
+    let voice_card = voice_card.child(toggle_row(
         tr(lang, "Filter side conversations with Jev"),
         tr(
             lang,

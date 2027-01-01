@@ -1141,8 +1141,13 @@ impl CompanionState {
         });
     }
 
-    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
     fn read_replies(&mut self, enabled: bool) {
+        #[cfg(target_os = "linux")]
+        if enabled && !std::path::Path::new(crate::tts::ESPEAK).is_file() {
+            self.toast = Some(tr(self.lang(), "Install espeak-ng to read replies aloud.").into());
+            return;
+        }
         use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
         let mode = if enabled { Conversational } else { Silent };
         self.cfg_snapshot.voice.feedback_mode = mode;
@@ -2960,11 +2965,17 @@ mod tests {
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
             rt.frame(0.3);
             rt.click("sw-read-replies");
+            #[cfg(target_os = "linux")]
+            if !std::path::Path::new(crate::tts::ESPEAK).is_file() {
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+                assert!(rt.state.toast.as_deref().unwrap().contains("espeak-ng"));
+                return;
+            }
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
             rt.frame(0.3);
             rt.click("sw-read-replies");

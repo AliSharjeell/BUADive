@@ -40,6 +40,12 @@ cargo build --locked --release -p buadive-app
 
 The installer adds a per-user desktop entry and icon. A packaged binary can also be passed as the script's first argument. Only the executable installed at `~/.local/bin/buadive` participates in in-place updates. The Linux workflow produces build artifacts. Maintainers must attach the matching binary and any required signature to a GitHub release for the updater to find them. On older glibc systems build locally.
 
+## Read replies aloud
+
+Install the optional `espeak-ng` package, then turn on **Settings → Voice → Read replies aloud**. The companion sends reply text to `/usr/bin/espeak-ng` through standard input. Speech runs locally and is off by default.
+
+Use Stop to interrupt playback. When local speech recognition is enabled and ready, the microphone listens for interruption commands such as “shush” or “quiet” during playback, even with wake mode off. The written reply stays visible if playback fails.
+
 ## Desktop integration
 
 | Session | Capture and input | Navigation |
