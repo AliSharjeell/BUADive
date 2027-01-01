@@ -638,7 +638,7 @@ fn parse_claude_stream_line(evt: &Value) -> ClaudeStreamEvent {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
 
@@ -652,7 +652,7 @@ mod tests {
     }
 
     /// Wraps a Python script in something that can be started like the Claude CLI.
-    fn python_shim(script: &Path) -> PathBuf {
+    pub(crate) fn python_shim(script: &Path) -> PathBuf {
         #[cfg(windows)]
         {
             let shim = script.with_extension("cmd");
