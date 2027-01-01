@@ -1008,7 +1008,7 @@ impl AgentHarness {
         let mut round = 0usize;
         let mut retry_attempts = 0u8;
         let linux_independent = cfg!(target_os = "linux") && cfg.pointer_independent_mode;
-        let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
+        let readiness_ttl = cfg.readiness_ttl();
         let mut model_ready = cfg.saves_model_requests() || providers.is_ready_cached(
             &cfg.provider,
             cfg.api(),

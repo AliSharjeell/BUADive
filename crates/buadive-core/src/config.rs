@@ -1120,6 +1120,17 @@ impl AppConfig {
         self.provider == ProviderKind::GeminiByok && self.api().gemini_free_key
     }
 
+    /// How long a successful model check holds before the next one. A server on this computer is
+    /// checked at most hourly: each check is a request it has to queue, and it can push the
+    /// conversation out of its prompt cache.
+    pub fn readiness_ttl(&self) -> std::time::Duration {
+        let mut secs = self.readiness_ttl_secs.max(15);
+        if self.provider == ProviderKind::OpenAiByok && is_local_url(&self.api().openai_base_url) {
+            secs = secs.max(3600);
+        }
+        std::time::Duration::from_secs(secs)
+    }
+
     /// The model that takes over single turns of complex or stuck tasks. Empty when there is none.
     pub fn strong_model(&self) -> &str {
         let chosen = self.stuck_escalation_model.trim();
@@ -1549,6 +1560,11 @@ mod tests {
         cfg.stuck_escalation_model = "deep-model".into();
         assert_eq!(cfg.strong_model(), "deep-model");
 
+        assert_eq!(cfg.readiness_ttl().as_secs(), 120);
+        cfg.api_mut().openai_base_url = "http://127.0.0.1:1234/v1".into();
+        assert_eq!(cfg.readiness_ttl().as_secs(), 3600);
+        cfg.api_mut().openai_base_url = "https://api.example.com/v1".into();
+        assert_eq!(cfg.readiness_ttl().as_secs(), 120);
     }
 
     #[test]
