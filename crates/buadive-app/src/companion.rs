@@ -878,6 +878,10 @@ impl CompanionState {
     }
 
     fn check_updates(&mut self) {
+        if buadive_core::paths::profile_root().is_some() {
+            self.update_status = "Updates disabled in isolated development profile.".into();
+            return;
+        }
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.checking { return; }
         self.checking = true;
@@ -891,6 +895,7 @@ impl CompanionState {
     }
 
     fn restart_for_update(&mut self) {
+        if buadive_core::paths::profile_root().is_some() { return; }
         if let (Some(deps), Some(app)) = (&self.deps, &self.app_handle) {
             if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {
                 tracing::info!("restart_for_update skipped: busy");
@@ -2007,7 +2012,12 @@ fn apply_window_icon_from_exe() {
         WM_SETICON,
     };
     unsafe {
-        let hwnd = FindWindowW(PCWSTR::null(), w!("BUA Dive")).unwrap_or_default();
+        let title = if buadive_core::paths::profile_root().is_some() {
+            w!("BUA Dive (Development)")
+        } else {
+            w!("BUA Dive")
+        };
+        let hwnd = FindWindowW(PCWSTR::null(), title).unwrap_or_default();
         if hwnd.0.is_null() {
             return;
         }
@@ -2035,7 +2045,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         fonts: companion_fonts(),
         families: FAMILIES,
         ..AppSpec::new(
-            "BUA Dive",
+            if buadive_core::paths::profile_root().is_some() { "BUA Dive (Development)" } else { "BUA Dive" },
             (1140.0, 720.0),
             CompanionState::preview_demo,
             view,

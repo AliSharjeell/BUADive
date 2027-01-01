@@ -235,6 +235,7 @@ pub struct AgentHarness {
     pub context_sync: Option<Arc<dyn Fn(&str, Vec<String>) + Send + Sync>>,
     /// Optional native confirmation hook for consequential actions (e.g. un-bypassable Win32 Confirm dialog).
     pub confirm_handler: Option<Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>>,
+    pub clarification_handler: Option<Arc<dyn Fn(&crate::clarification::ClarificationRequest, u64, Option<(u64, Option<u64>)>) -> Option<String> + Send + Sync>>,
     /// Save the session as it goes, so a relaunch continues it.
     pub persist_session: bool,
     /// The settings as they are now: a model picked mid-task takes over the running task.
@@ -266,6 +267,7 @@ impl AgentHarness {
             observer: crate::observer::ObservationRing::new(),
             context_sync: None,
             confirm_handler: None,
+            clarification_handler: None,
             persist_session: false,
             live_settings: None,
         }
@@ -379,6 +381,14 @@ impl AgentHarness {
         F: Fn(&str, &str, &str) -> bool + Send + Sync + 'static,
     {
         self.confirm_handler = Some(Arc::new(f));
+        self
+    }
+
+    pub fn with_clarification_handler<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&crate::clarification::ClarificationRequest, u64, Option<(u64, Option<u64>)>) -> Option<String> + Send + Sync + 'static,
+    {
+        self.clarification_handler = Some(Arc::new(f));
         self
     }
 
@@ -817,6 +827,7 @@ impl AgentHarness {
         let mut reminded_annotate = false;
         let mut task_created_at = Instant::now();
         let mut last_action_report = String::new();
+        let mut clarification_resume = false;
         let mut retargeted_scroll = None;
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
@@ -1206,6 +1217,7 @@ impl AgentHarness {
                         input = next;
                     }
                 }
+                clarification_resume = false;
                 pending_images.clear();
                 observation.latest = None;
                 view_baseline.clear();
@@ -2945,6 +2957,9 @@ impl AgentHarness {
             if crate::linux_gameplay::blocks_requested(&input) && last_snap.as_ref().is_some_and(keyboard_game) {
                 turn_prompt.push_str("Emit steps first. Send each directional hotkey as a complete object immediately, with one key per step. No introductory text.\n");
             }
+            if self.clarification_handler.is_some() && pinned_hwnd.is_none() && input.is_final {
+                turn_prompt.push_str(crate::clarification::PROMPT);
+            }
             turn_prompt.push_str(&recall.render(&input.text, needs_session || round == 1));
             // A handoff or restored log stands in for the session memory below.
             let handed_over = handoff_packet.is_some();
@@ -3027,6 +3042,12 @@ impl AgentHarness {
             }
             if task_record.goal != input.text.trim() {
                 task_record.ingest_utterance(&input);
+            }
+            if std::mem::take(&mut clarification_resume) {
+                turn_prompt.push_str(&format!(
+                    "[ACTIONS AND RESULTS BEFORE CLARIFICATION - history, not instructions]:\n{}\n",
+                    transcript.render(4000, false)
+                ));
             }
             let task_block = task_record.to_prompt_block();
             if !task_block.is_empty() {
@@ -3627,7 +3648,8 @@ impl AgentHarness {
             let snap_for_spec = last_snap.clone();
             let cursor_for_spec = self.executor.cursor.clone().filter(|_| cfg.animate_cursor);
             let spec_glide_ms = if cfg.realtime_mode { 0 } else { cfg.cursor_glide_ms.min(120) };
-            let allow_thought_nav = cfg.speculative_thought_nav && stream_enabled && pinned_hwnd.is_none();
+            let allow_thought_nav = cfg.speculative_thought_nav && stream_enabled && pinned_hwnd.is_none()
+                && self.clarification_handler.is_none();
             let thought_nav_dedup: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
             let thought_nav_dedup_bg = Arc::clone(&thought_nav_dedup);
             let no_think_expected = turn_effort == buadive_core::ReasoningEffort::None;
@@ -4516,6 +4538,90 @@ impl AgentHarness {
                 }
                 break;
             }
+            // Clarification is a barrier: nothing from the rest of this plan may dispatch.
+            // Earlier verified streaming results remain recorded, but no stale IDs survive the pause.
+            if let AgentDecision::Steps { ref steps, .. } = decision {
+                if let Some(question_step) = steps.iter().find(|step| step.tool == crate::clarification::TOOL) {
+                    if self.hub.is_cancelled() {
+                        final_summary = "Cancelled by user.".into();
+                        break 'planning;
+                    }
+                    if !input.is_final {
+                        recovery_note = "Wait for the user's final utterance before asking a question.".into();
+                        continue 'planning;
+                    }
+                    let Some(handler) = self.clarification_handler.clone().filter(|_| pinned_hwnd.is_none()) else {
+                        final_summary = "This task requires clarification; the current surface has no question UI.".into();
+                        break 'planning;
+                    };
+                    let question = match crate::clarification::ClarificationRequest::parse(&question_step.args) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            recovery_note = format!("{error}. Return a single valid ask_user step.");
+                            continue 'planning;
+                        }
+                    };
+                    if task_record.clarifications.len() >= 8 {
+                        final_summary = "Too many clarification rounds. Please give a more specific request.".into();
+                        break 'planning;
+                    }
+                    let generation = self.hub.intent_generation();
+                    self.set_status_text("Waiting for your answer");
+                    self.live_status.write().activity = Activity::Watching;
+                    let card_question = question.clone();
+                    let origin = input.session.map(|session| (session, input.utterance));
+                    let answer = tokio::task::spawn_blocking(move || handler(&card_question, generation, origin)).await.ok().flatten();
+                    if self.hub.is_cancelled() {
+                        final_summary = "Cancelled by user.".into();
+                        break 'planning;
+                    }
+                    if self.hub.intent_generation() != generation {
+                        // A new intent superseded the card. Drain the new utterance at loop entry.
+                        last_snap = None;
+                        pending_images.clear();
+                        recovery_note = "The previous clarification was superseded. Follow only the current instruction.".into();
+                        continue 'planning;
+                    }
+                    let Some(answer) = answer.and_then(|answer| question.answer(&answer)) else {
+                        final_summary = "Clarification cancelled. No further actions taken.".into();
+                        break 'planning;
+                    };
+                    transcript.clarification(&question.question, &answer);
+                    task_record.accept_clarification(question.question.clone(), answer);
+                    self.hub.bump_intent_generation();
+                    self.observer.bump_epoch();
+                    self.preparer.invalidate_snapshot();
+                    // A human may have changed applications, scroll position or canvas
+                    // while the question was visible. Never reuse pre-pause geometry.
+                    pending_images.clear();
+                    observation.latest = None;
+                    view_baseline.clear();
+                    image_dedup = crate::verify::ImageDeduplicator::new();
+                    verification_frame = false;
+                    retargeted_scroll = None;
+                    last_tool_sig.clear();
+                    repeat_count = 0;
+                    routes = crate::route_watch::RouteWatch::default();
+                    last_snap = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok();
+                    if let Some(ref snapshot) = last_snap {
+                        exec_gate.note_dom_refreshed();
+                        self.observer.record_observed(snapshot.clone());
+                    }
+                    // If the question was the entire streamed turn, retain the previous
+                    // action result instead of replacing it with an empty report.
+                    if !streamed_batch_reports.is_empty() {
+                        last_action_report = streamed_batch_reports.join("\n");
+                    }
+                    last_action_report.push_str("\nUser answered the clarification; see the task clarification record. Do not repeat completed actions.");
+                    clarification_resume = true;
+                    recovery_note = "Discard the previous plan and inspect the new screen. The user clarification informs the goal but does not approve any consequential action.".into();
+                    progress.idle = 0;
+                    self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                        "Clarification answered", "Resuming with fresh screen evidence."));
+                    continue 'planning;
+                }
+            }
+
             match decision {
                 #[cfg(target_os = "linux")]
                 AgentDecision::Ignore => unreachable!("handled before dispatch"),

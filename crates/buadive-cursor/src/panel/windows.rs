@@ -117,7 +117,7 @@ pub(crate) fn escape_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, opacity: f32) {
+pub(crate) fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, opacity: f32) {
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
     unsafe {

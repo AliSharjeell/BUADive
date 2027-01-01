@@ -2,7 +2,7 @@ pub mod annotate;
 pub mod bubbles;
 pub mod apps;
 #[cfg(unix)]
-mod caption;
+pub mod caption;
 pub mod clipboard;
 pub mod cv_watch;
 pub mod input;
@@ -12,8 +12,11 @@ pub mod overlay;
 mod panel;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod panel;
-#[cfg(unix)]
-mod placement;
+pub mod placement;
+#[cfg(windows)]
+pub fn present_question_layer(hwnd: isize, x:i32,y:i32,pixmap:&tiny_skia::Pixmap) {
+    panel::present_layered(windows::Win32::Foundation::HWND(hwnd as *mut _),x,y,pixmap,1.0);
+}
 pub mod screenshot;
 pub mod som;
 pub mod typography;

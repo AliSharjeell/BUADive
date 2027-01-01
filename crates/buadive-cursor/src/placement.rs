@@ -120,6 +120,18 @@ mod tests {
     }
 
     #[test]
+    fn question_placement_varies_only_between_safe_low_detail_regions() {
+        let map = screen(20, 200, |_, _| false);
+        let safe = |x: usize, y: usize| x >= 12 && y >= 12;
+        let left = question_area(&map, 100, 40, 0, safe).unwrap();
+        let right = question_area(&map, 100, 40, 1, safe).unwrap();
+        assert!(left.is_blank() && right.is_blank() && left.x < right.x);
+        let busy = screen(20, 200, |x, _| x < 270);
+        let area = question_area(&busy, 100, 40, 0, safe).unwrap();
+        assert!(area.is_blank() && area.x >= 270);
+        assert!(question_area(&map, 100, 40, 0, |_, _| false).is_none());
+    }
+    #[test]
     fn a_plain_screen_uses_the_upper_middle() {
         let map = screen(20, 0, |_, _| false);
         let area = map.best(100, 40).unwrap();
@@ -152,4 +164,65 @@ mod tests {
         let map = screen(20, 200, |_, _| true);
         assert!(!map.best(100, 40).unwrap().beats(&map.at(40, 120, 100, 40).unwrap()));
     }
+}
+
+/// Find a low-detail position only among permitted regions. Vary the tie-break
+/// across quadrants, but never trade screen readability for novelty.
+fn question_area(
+    map: &ScreenMap,
+    w: usize,
+    h: usize,
+    quadrant: usize,
+    safe: impl Fn(usize, usize) -> bool,
+) -> Option<Area> {
+    if map.cols < w || map.rows < h {
+        return None;
+    }
+    let max_x = map.cols - w;
+    let max_y = map.rows - h;
+    let ideal_x = if quadrant & 1 == 0 { max_x / 5 } else { max_x * 4 / 5 };
+    let ideal_y = if quadrant & 2 == 0 { max_y / 5 } else { max_y * 4 / 5 };
+    (0..=max_y).step_by(3)
+        .flat_map(|y| (0..=max_x).step_by(3).map(move |x| (x, y)))
+        .filter(|&(x, y)| safe(x, y))
+        .filter_map(|(x, y)| map.at(x, y, w, h))
+        .min_by_key(|a| (a.covered.max(TRACE), a.x.abs_diff(ideal_x) + a.y.abs_diff(ideal_y)))
+}
+
+/// Prefer the agent's current-screen suggestion if it leaves sufficient room.
+#[cfg(windows)]
+pub fn question_spot(width: i32, height: i32, preferred: Option<(i32, i32)>) -> Option<(i32, i32)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_QUADRANT: AtomicUsize = AtomicUsize::new(0);
+    let quadrant = NEXT_QUADRANT.fetch_add(1, Ordering::Relaxed) % 4;
+    let point = preferred.or_else(crate::cursor_pos).unwrap_or((0, 0));
+    let (left, top, right, bottom) = crate::panel::monitor_at(point.0, point.1)
+        .or_else(|| crate::panel::monitor_at(0, 0))?;
+    let (cols, rows) = ((right - left) / CELL, (bottom - top) / CELL);
+    let (w, h) = (((width + CELL - 1) / CELL) as usize, ((height + CELL - 1) / CELL) as usize);
+    let map = crate::screenshot::capture_scaled_bgra(None, left, top, right - left, bottom - top, cols, rows)
+        .ok().and_then(|bgra| ScreenMap::new(&bgra, cols as usize, rows as usize));
+    let center = left + (right - left) / 2;
+    let safe = |x: i32, y: i32| {
+        x >= left + 12 && y >= top + 12
+            && x.saturating_add(width) <= right - 12 && y.saturating_add(height) <= bottom - 12
+            && !(x < center + 255 && x.saturating_add(width) > center - 255
+                && (y < top + NOTCH || y.saturating_add(height) > bottom - NOTCH))
+    };
+    let best = map.as_ref().and_then(|m| question_area(m, w, h, quadrant, |x, y| {
+        safe(left + x as i32 * CELL, top + y as i32 * CELL)
+    }));
+    if let Some((x, y)) = preferred.filter(|(x, y)| safe(*x, *y)) {
+        let candidate = map.as_ref().and_then(|m| m.at(((x - left) / CELL) as usize, ((y - top) / CELL) as usize, w, h));
+        if best.zip(candidate).is_none_or(|(b, c)| !b.beats(&c)) {
+            return Some((x, y));
+        }
+    }
+    if let Some(best) = best {
+        return Some((left + best.x as i32 * CELL, top + best.y as i32 * CELL));
+    }
+    let corners = [(left + 24, top + 24), (right - width - 24, top + 24),
+        (left + 24, bottom - height - 24), (right - width - 24, bottom - height - 24)];
+    (0..corners.len()).map(|i| corners[(i + quadrant) % corners.len()])
+        .find(|&(x, y)| safe(x, y))
 }

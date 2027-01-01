@@ -163,7 +163,9 @@ pub(super) fn save(cfg: &AppConfig, path: &Path, store: &impl Store) -> Result<(
     })();
     if result.is_err() {
         cleanup(store, staged.into_iter());
-    } else {
+    } else if crate::paths::profile_root().is_none() {
+        // A cloned development profile may reference live OS credentials.
+        // Never retire those references from the shared credential store.
         cleanup(
             store,
             old.into_values()

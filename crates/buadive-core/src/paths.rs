@@ -43,8 +43,16 @@ fn xdg(var: &str, fallback: &str) -> Option<PathBuf> {
         .or_else(|| home_dir().map(|p| p.join(fallback)))
 }
 
+/// Optional isolated profile for local development and side-by-side builds.
+pub fn profile_root() -> Option<PathBuf> {
+    std::env::var_os("BUADIVE_PROFILE_ROOT")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
 /// Parent of the settings folder. Settings can hold API keys, so temp is only a last resort.
 pub fn config_root() -> PathBuf {
+    if let Some(profile) = profile_root() { return profile.join("roaming"); }
     #[cfg(windows)]
     let root = std::env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
@@ -56,6 +64,7 @@ pub fn config_root() -> PathBuf {
 
 /// Parent of large local files such as speech models.
 pub fn local_data_root() -> Option<PathBuf> {
+    if let Some(profile) = profile_root() { return Some(profile.join("local")); }
     #[cfg(windows)]
     return std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]

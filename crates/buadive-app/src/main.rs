@@ -6,6 +6,7 @@ mod updates;
 mod package;
 mod art;
 mod confirm;
+mod clarify;
 mod connect;
 mod install;
 #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
@@ -441,7 +442,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let Some(instance) = instance::claim(&AppConfig::config_path()).map(Arc::new) else {
         return Ok(());
     };
-    updates::cleanup_stale();
+    if buadive_core::paths::profile_root().is_none() { updates::cleanup_stale(); }
     // Both calls show the system prompt once. The timeline reports a missing permission.
     #[cfg(target_os = "macos")]
     {
@@ -520,6 +521,14 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 confirm::ConfirmOutcome::Denied => false,
             }
         });
+    #[cfg(windows)]
+    {
+        let question_voice = voice.clone();
+        let question_hub = hub.clone();
+        harness = harness.with_clarification_handler(move |request, generation, origin| {
+            clarify::ask(request, question_voice.clone(), question_hub.clone(), generation, origin)
+        });
+    }
     if let Some(ref w) = watcher {
         harness = harness.with_dom_watch_flag(w.active_flag());
         let _guard = rt.enter();
@@ -753,7 +762,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .await
     });
     rt.shutdown_timeout(Duration::from_secs(1));
-    let result = updates::finish();
+    let result = if buadive_core::paths::profile_root().is_some() { Ok(()) } else { updates::finish() };
     if let Err(e) = &result {
         tracing::error!("Update finish failed: {e:#}");
         package::report_error(e);

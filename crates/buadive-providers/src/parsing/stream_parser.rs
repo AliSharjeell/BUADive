@@ -57,6 +57,7 @@ pub struct StreamingActionParser {
     last_seq: u64,
     next_implicit_seq: u64,
     terminal_seen: bool,
+    clarification_barrier: bool,
     thought_emitted: bool,
     failed: bool,
 }
@@ -78,6 +79,7 @@ impl StreamingActionParser {
             last_seq: 0,
             next_implicit_seq: 1,
             terminal_seen: false,
+            clarification_barrier: false,
             thought_emitted: false,
             failed: false,
         }
@@ -99,7 +101,7 @@ impl StreamingActionParser {
 
     /// Feeds the next streamed text chunk and immediately returns any complete, validated events.
     pub fn push_chunk(&mut self, chunk: &str) -> Vec<StreamParseEvent> {
-        if self.failed || chunk.is_empty() {
+        if self.failed || self.clarification_barrier || chunk.is_empty() {
             return Vec::new();
         }
         if self.terminal_seen {
@@ -140,7 +142,7 @@ impl StreamingActionParser {
 
     /// Flushes any final buffered line/object when the provider stream finishes cleanly.
     pub fn finish(&mut self) -> Vec<StreamParseEvent> {
-        if self.failed {
+        if self.failed || self.terminal_seen {
             return Vec::new();
         }
         self.drain_available(true)
@@ -520,6 +522,14 @@ impl StreamingActionParser {
             return;
         }
 
+        // The buffered planner handles questions. A question ends early dispatch; in
+        // particular a click streamed after ask_user must never run before the answer.
+        if tool == "ask_user" {
+            self.last_seq = seq;
+            self.terminal_seen = true;
+            self.clarification_barrier = true;
+            return;
+        }
         if let Err(reason) = validate_tool_schema(&tool, &args) {
             self.failed = true;
             out.push(StreamParseEvent::Rejected { reason });
@@ -1008,6 +1018,28 @@ mod tests {
         }
         assert!(parser.finish().is_empty());
         assert!(!parser.has_failed());
+    }
+
+    #[test]
+    fn clarification_preserves_streamed_prefix_and_blocks_suffix_even_at_eof() {
+        for mut parser in [StreamingActionParser::new(), StreamingActionParser::steps_first()] {
+            let prefix = parser.push_chunk(r#"{"steps":[{"tool":"open_url","args":{"url":"https://example.com"}}"#);
+            assert!(prefix.iter().any(|e| matches!(e, StreamParseEvent::Action(a) if a.seq == 1)));
+            let question = parser.push_chunk(r#",{"tool":"ask_user","args":{"question":"Which file?"}},{"tool":"open_url","args":{"url":"https://example.org"}}"#);
+            assert!(!question.iter().any(|e| matches!(e, StreamParseEvent::Action(_))));
+            assert!(parser.push_chunk("]}").is_empty());
+            assert!(parser.finish().is_empty());
+            assert_eq!(parser.last_seq(), 2);
+            assert!(!parser.has_failed());
+        }
+    }
+    #[test]
+    fn clarification_is_a_streaming_barrier() {
+        let mut parser = StreamingActionParser::steps_first();
+        let events = parser.push_chunk(r#"{"steps":[{"tool":"ask_user","args":{"question":"Which?"}},{"tool":"open_url","args":{"url":"https://example.com"}}]}"#);
+        assert!(!events.iter().any(|e| matches!(e, StreamParseEvent::Action(_))));
+        assert!(parser.push_chunk(r#"{"tool":"open_url","args":{"url":"https://example.com"}}"#).iter()
+            .all(|e| !matches!(e, StreamParseEvent::Action(_))));
     }
 
     #[test]

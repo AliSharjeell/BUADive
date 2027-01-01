@@ -479,12 +479,45 @@ pub fn pointing_question(request: &str) -> bool {
 
 type PointReader = dyn Fn(&str) -> Option<(i32, i32, isize)> + Send + Sync;
 
+type AnswerSlot = Arc<parking_lot::Mutex<Option<PendingAnswer>>>;
+struct PendingAnswer {
+    id: uuid::Uuid,
+    generation: u64,
+    origin: Option<(u64, Option<u64>)>,
+    accept_input: bool,
+    sender: Option<std::sync::mpsc::Sender<String>>,
+}
+
+/// One scoped reply channel. Dropping the question closes the input route;
+/// partial speech cannot start a second desktop task while this is pending.
+pub struct ClarificationInbox {
+    slot: AnswerSlot,
+    id: uuid::Uuid,
+    receiver: std::sync::mpsc::Receiver<String>,
+}
+impl ClarificationInbox {
+    pub fn try_answer(&self) -> Option<String> { self.receiver.try_recv().ok() }
+    pub fn choose(&self, text: &str) -> bool {
+        let mut slot = self.slot.lock();
+        slot.as_mut().filter(|p| p.id == self.id)
+            .and_then(|p| p.sender.take())
+            .is_some_and(|tx| tx.send(text.to_owned()).is_ok())
+    }
+}
+impl Drop for ClarificationInbox {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock();
+        if slot.as_ref().is_some_and(|p| p.id == self.id) { *slot = None; }
+    }
+}
+
 /// Coordinates real-time mid-flight steers and instant emergency abort across UI, Voice, UIA, and Agent.
 #[derive(Clone)]
 pub struct SteeringHub {
     point_reader: Option<Arc<PointReader>>,
     tx: broadcast::Sender<SteerEvent>,
     app_tx: broadcast::Sender<AppCommand>,
+    answer_slot: AnswerSlot,
     cancel_flag: Arc<AtomicBool>,
     cancel_epoch: Arc<AtomicU64>,
     intent_generation: Arc<AtomicU64>,
@@ -512,6 +545,7 @@ impl SteeringHub {
             point_reader: None,
             tx,
             app_tx,
+            answer_slot: Arc::new(parking_lot::Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             intent_generation: Arc::new(AtomicU64::new(0)),
@@ -535,7 +569,55 @@ impl SteeringHub {
         self
     }
 
+    pub fn begin_clarification(&self, generation: u64, origin: Option<(u64, Option<u64>)>, accept_input: bool) -> Option<ClarificationInbox> {
+        if self.is_cancelled() || self.intent_generation() != generation { return None; }
+        let mut slot = self.answer_slot.lock();
+        if slot.is_some() { return None; }
+        let id = uuid::Uuid::new_v4();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        *slot = Some(PendingAnswer { id, generation, origin, accept_input, sender: Some(sender) });
+        Some(ClarificationInbox { slot: self.answer_slot.clone(), id, receiver })
+    }
+
+    pub fn active_clarification_id(&self) -> Option<uuid::Uuid> {
+        self.answer_slot.lock().as_ref().map(|question| question.id)
+    }
+
+    pub fn awaiting_clarification(&self) -> bool {
+        self.active_clarification_id().is_some()
+    }
+
+    /// Input explicitly captured as an answer must never become a new desktop
+    /// command if the user clicks a choice while ASR is still finalizing.
+    pub fn send_clarification_answer(&self, id: uuid::Uuid, event: SteerEvent) {
+        self.route_clarification_input(&event, Some(id));
+    }
+
+    fn route_clarification_input(&self, event: &SteerEvent, expected: Option<uuid::Uuid>) -> bool {
+        if event.signal == SteerSignal::Stop && self.awaiting_clarification() {
+            self.request_cancel();
+            return true;
+        }
+        let mut slot = self.answer_slot.lock();
+        let Some(answer) = slot.as_mut() else { return false; };
+        if expected.is_some_and(|id| id != answer.id) { return true; }
+        let text = event.text.trim();
+        // Keep accepting input until one valid answer wins. Never replay
+        // the originating utterance or accept an answer for a cancelled plan.
+        if answer.accept_input && answer.generation == self.intent_generation()
+            && event.is_final && !text.is_empty() && text.chars().count() <= 4000
+            && !text.contains('\0')
+            && !(event.session.is_some() && answer.origin == event.session.map(|session| (session, event.utterance)))
+        {
+            if let Some(tx) = answer.sender.take() { let _ = tx.send(text.to_owned()); }
+        }
+        true
+    }
+
     pub fn send(&self, mut event: SteerEvent) {
+        if event.is_user_intent() && self.route_clarification_input(&event, None) {
+            return;
+        }
         if event.is_user_intent() && event.text_changed && event.pointer.is_none() {
             event.pointer = self.point_reader.as_ref().and_then(|read| read(&event.text));
         }
@@ -784,4 +866,59 @@ fn casual_pointing_and_unrelated_requests() {
     ] {
         assert!(!pointing_question(text), "{text}");
     }
+}
+
+#[cfg(test)]
+mod clarification_route_tests {
+    use super::*;
+    #[test]
+    fn late_voice_answer_cannot_start_a_task_or_answer_a_new_question() {
+        let hub = SteeringHub::new();
+        let mut normal = hub.subscribe();
+        let first = hub.begin_clarification(hub.intent_generation(), None, true).unwrap();
+        let first_id = hub.active_clarification_id().unwrap();
+        hub.send_clarification_answer(first_id, SteerEvent::voice_final("x".repeat(4001), 1));
+        assert!(first.try_answer().is_none());
+        assert!(first.choose("First option"));
+        assert_eq!(first.try_answer().as_deref(), Some("First option"));
+        drop(first);
+        hub.send_clarification_answer(first_id, SteerEvent::voice_final("Open settings", 2));
+        assert!(normal.try_recv().is_err());
+        let next = hub.begin_clarification(hub.intent_generation(), None, true).unwrap();
+        let next_id = hub.active_clarification_id().unwrap();
+        hub.send_clarification_answer(first_id, SteerEvent::voice_final("Old answer", 2));
+        assert!(next.try_answer().is_none());
+        hub.send_clarification_answer(next_id, SteerEvent::voice_final("New answer", 2));
+        assert_eq!(next.try_answer().as_deref(), Some("New answer"));
+        assert!(normal.try_recv().is_err());
+    }
+    #[test]
+    fn answer_is_scoped_and_not_broadcast_as_a_new_task() {
+        let hub = SteeringHub::new();
+        let mut normal = hub.subscribe();
+        let q = hub.begin_clarification(hub.intent_generation(), Some((1, Some(1))), true).unwrap();
+        hub.send(SteerEvent::text_final("old request", 2).in_session(1));
+        assert!(q.try_answer().is_none());
+        hub.send(SteerEvent::text_final("Wax vault", 2).in_session(2));
+        assert_eq!(q.try_answer().as_deref(), Some("Wax vault"));
+        assert!(normal.try_recv().is_err());
+        assert!(!q.choose("duplicate"));
+        drop(q);
+        hub.send(SteerEvent::text_final("next task", 2).in_session(3));
+        assert_eq!(normal.try_recv().unwrap().text, "next task");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn manual_question_ignores_typed_answers_and_accepts_explicit_choice() {
+    let hub = SteeringHub::new();
+    let mut normal = hub.subscribe();
+    let q = hub.begin_clarification(hub.intent_generation(), None, false).unwrap();
+    hub.send(SteerEvent::text_final("unrelated typed words", 3));
+    assert!(normal.try_recv().is_err());
+    assert!(q.try_answer().is_none());
+    assert!(q.choose("Continue"));
+    assert!(!q.choose("Second choice"));
+    assert_eq!(q.try_answer().as_deref(), Some("Continue"));
 }

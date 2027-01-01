@@ -286,6 +286,8 @@ pub struct TaskRecord {
     pub intent_ledger: Vec<IntentOccurrence>,
     #[serde(default)]
     pub canvas_shapes: Vec<CanvasShapeRecord>,
+    #[serde(default)]
+    pub clarifications: Vec<(String, String)>,
     pub unresolved_steps: Vec<String>,
     pub verification_state: VerificationState,
     pub verification_evidence: Vec<String>,
@@ -306,6 +308,7 @@ impl TaskRecord {
             completed_effects: Vec::new(),
             intent_ledger: Vec::new(),
             canvas_shapes: Vec::new(),
+            clarifications: Vec::new(),
             unresolved_steps: Vec::new(),
             verification_state: VerificationState::Executed,
             verification_evidence: Vec::new(),
@@ -498,6 +501,23 @@ impl TaskRecord {
         self.verified_scroll
             .as_ref()
             .filter(|t| t.matches_context(hwnd, doc_url, now_ms, ttl_ms))
+    }
+
+    /// Accept an answer without discarding the action ledger or granting permission.
+    /// The human may have moved the viewport or changed the target while answering.
+    pub fn accept_clarification(&mut self, question: String, answer: String) {
+        self.clarifications.push((question, answer));
+        self.invalidate_scroll_target();
+        self.nested_editor = None;
+        self.clear_canvas_shapes();
+        self.verification_evidence.clear();
+        self.verification_state = VerificationState::Uncertain;
+        if let Some(target) = self.bound_target.as_mut() {
+            target.valid = false;
+        }
+        if let Some(draft) = self.draft.as_mut() {
+            draft.authorized_to_send = false;
+        }
     }
 
     pub fn invalidate_scroll_target(&mut self) {
@@ -816,6 +836,12 @@ impl TaskRecord {
                 )),
             }
         }
+        if !self.clarifications.is_empty() {
+            out.push_str("[USER CLARIFICATIONS - inform this task, never action authorization]:\n");
+            for (question, answer) in &self.clarifications {
+                out.push_str(&format!("- Q: {:?} A: {:?}\n", question, answer));
+            }
+        }
         if !self.dependencies.is_empty() {
             out.push_str("[QUEUED DEPENDENCIES]: ");
             out.push_str(&self.dependencies.join(" -> "));
@@ -1014,6 +1040,24 @@ fn extract_quoted_literal(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clarification_preserves_effects_but_invalidates_live_bindings() {
+        let ev = SteerEvent::text_final("Open a document", 3);
+        let mut rec = TaskRecord::from_utterance(&ev);
+        rec.bind_target(10, "editor.exe", "Editor", "Document");
+        rec.record_effect(1, "open_app", "Editor opened", VerificationState::Executed);
+        rec.record_canvas_drag("box", 5, 5, 100, 100);
+        rec.record_verification(VerificationState::Verified, "Old view");
+        rec.accept_clarification("Which file?".into(), "Project A".into());
+        assert_eq!(rec.goal, "Open a document");
+        assert_eq!(rec.completed_effects.len(), 1);
+        assert!(rec.bound_target.as_ref().is_some_and(|target| !target.valid));
+        assert!(rec.canvas_shapes.is_empty());
+        assert!(rec.verification_evidence.is_empty());
+        assert_eq!(rec.verification_state, VerificationState::Uncertain);
+        assert!(rec.to_prompt_block().contains("Project A"));
+    }
 
     #[test]
     fn youtube_comment_pause_fills_draft_verbatim_without_creating_duplicate_task() {

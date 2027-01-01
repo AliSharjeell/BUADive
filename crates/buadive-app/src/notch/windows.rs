@@ -62,6 +62,23 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const RELEASE_HOTKEY: u32 = WM_APP + 20;
 const REBIND: u32 = WM_APP + 19;
 const WAKE: u32 = WM_APP + 18;
+const QUESTION_OPEN: u32 = WM_APP + 31;
+const QUESTION_CLOSE: u32 = WM_APP + 32;
+thread_local! { static QUESTION_DRAFT: std::cell::RefCell<Option<(String,bool)>> = const { std::cell::RefCell::new(None) }; }
+fn question_message(msg: u32) {
+    let raw = NOTCH_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        // Both lifecycle messages are synchronous: a posted OPEN must not
+        // arrive after a fast choice has already closed the question.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                HWND(raw as *mut _), msg, WPARAM(0), LPARAM(0),
+            );
+        }
+    }
+}
+pub fn open_question_input() { question_message(QUESTION_OPEN); }
+pub fn close_question_input() { question_message(QUESTION_CLOSE); }
 static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LENS_KEY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -507,6 +524,33 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_KILLFOCUS => {
             handle_notch_kill_focus(hwnd);
+            LRESULT(0)
+        }
+        QUESTION_OPEN => {
+            if let Some(st) = state_slot().lock().as_mut() {
+                QUESTION_DRAFT.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if slot.is_none() { *slot = Some((std::mem::take(&mut st.draft), st.typing_active)); }
+                });
+                st.typing_active = true;
+                st.expanded = true;
+                start_animation(hwnd, st);
+            }
+            sync_visibility(hwnd, false);
+            activate_focus(hwnd);
+            render_and_present(hwnd);
+            LRESULT(0)
+        }
+        QUESTION_CLOSE => {
+            if let Some(st) = state_slot().lock().as_mut() {
+                if let Some((draft, active)) = QUESTION_DRAFT.with(|slot| slot.borrow_mut().take()) {
+                    st.draft = draft;
+                    st.typing_active = active;
+                    start_animation(hwnd, st);
+                }
+            }
+            deactivate_focus(hwnd);
+            render_and_present(hwnd);
             LRESULT(0)
         }
         WAKE => {
