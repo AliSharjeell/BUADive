@@ -1,6 +1,7 @@
 //! A single, verified game target can keep receiving independent contacts while
 //! it responds. The planner still chooses the point and the harness owns consent.
-use super::{ToolExecutor, UiSnapshot};
+use crate::ToolExecutor;
+use buadive_uia::UiSnapshot;
 use anyhow::{Result, ensure};
 use buadive_core::{SteerEvent, SteerSignal, SteeringHub};
 use serde_json::Value;

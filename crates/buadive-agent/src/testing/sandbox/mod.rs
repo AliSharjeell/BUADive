@@ -7,13 +7,13 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-#[path = "sandbox/windows.rs"]
+#[path = "windows.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
-#[path = "sandbox/macos.rs"]
+#[path = "macos.rs"]
 mod platform;
 #[cfg(target_os = "linux")]
-#[path = "sandbox/linux.rs"]
+#[path = "linux.rs"]
 mod platform;
 
 pub use platform::run_sandbox_window_process;
