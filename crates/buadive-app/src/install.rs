@@ -207,6 +207,10 @@ fn build_download_client(https_only: bool) -> Result<reqwest::Client> {
         .build()?)
 }
 
+fn same_origin(a: &str, b: &str) -> bool {
+    matches!((reqwest::Url::parse(a), reqwest::Url::parse(b)), (Ok(a), Ok(b)) if a.origin() == b.origin())
+}
+
 fn verify_file_sha256_sync(path: &Path, expected_size: u64, expected_hash: &str) -> Result<bool> {
     let meta = match std::fs::metadata(path) {
         Ok(m) if m.is_file() => m,
@@ -421,6 +425,15 @@ async fn download_one_verified(
     };
 
     let result: Result<()> = if let Some((resolved_url, _)) = probed {
+        // The slices ask the redirect's target directly, so headers meant for the first host,
+        // such as a Hugging Face token, have to stay behind.
+        let anonymous;
+        let client = if same_origin(url, &resolved_url) {
+            client
+        } else {
+            anonymous = build_download_client(url.starts_with("https://"))?;
+            &anonymous
+        };
         download_ranged_to_stage(
             client,
             &resolved_url,
@@ -1075,6 +1088,83 @@ async fn parallel_ranged_downloader_assembles_verifies_retries_and_skips_existin
     assert!(!dir.join("bad.gguf.part").exists());
 
     srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model hub answers with a redirect to its CDN, and the ranged slices then ask the CDN
+/// directly. A token the client carries for the hub must not go with them.
+#[tokio::test]
+async fn ranged_slices_do_not_carry_client_headers_to_another_host() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Answers every request on the socket with `reply(request headers)`.
+    async fn serve(listener: TcpListener, reply: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) {
+        let reply = Arc::new(reply);
+        while let Ok((sock, _)) = listener.accept().await {
+            let reply = Arc::clone(&reply);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(sock);
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                let _ = reader.into_inner().write_all(&reply(&request.to_ascii_lowercase())).await;
+            });
+        }
+    }
+
+    let payload: Vec<u8> = (0..98_304usize).map(|i| (i % 251) as u8).collect();
+    let hash = format!("{:x}", Sha256::digest(&payload));
+    let cdn = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_url = format!("http://{}/file", cdn.local_addr().unwrap());
+    let url = format!("http://{}/model.gguf", hub.local_addr().unwrap());
+
+    let leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&leaked);
+    let data = payload.clone();
+    let cdn_server = tokio::spawn(serve(cdn, move |request| {
+        if request.contains("authorization:") {
+            seen.store(true, Ordering::SeqCst);
+        }
+        let range = request.split("range: bytes=").nth(1).and_then(|r| r.lines().next()).unwrap();
+        let (start, end) = range.trim().split_once('-').unwrap();
+        let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+        let slice = &data[start..=end.min(data.len() - 1)];
+        let mut reply = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len(),
+            slice.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(slice);
+        reply
+    }));
+    let hub_server = tokio::spawn(serve(hub, move |_| {
+        format!("HTTP/1.1 302 Found\r\nLocation: {cdn_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+    }));
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::AUTHORIZATION, "Bearer hub-token".parse().unwrap());
+    let client = reqwest::Client::builder().default_headers(headers).build().unwrap();
+    let dir = std::env::temp_dir().join(format!("buadive-cdn-dl-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stage = dir.join("model.gguf.part");
+    let size = payload.len() as u64;
+
+    download_one_verified(&client, "model.gguf", &url, size, Some(&hash), &stage, 0, size, 16 * 1024, &mut |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&stage).unwrap(), payload);
+    assert!(!leaked.load(Ordering::SeqCst), "the hub's token reached the CDN");
+    hub_server.abort();
+    cdn_server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
