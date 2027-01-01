@@ -87,6 +87,22 @@ class Atspi(unittest.TestCase):
         wins, nodes = self.dispatch("snapshot", None, 90, False)
         return next(w for w in wins if w["is_foreground"]), nodes
 
+    def test_pid_filter_skips_background_children_and_keeps_window_identity(self):
+        os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE")
+        desktop = self.worker["A"].get_desktop.return_value
+        active = desktop.get_child_at_index(0)
+        other = accessible("Background", "application")
+        other.get_process_id.return_value = 77
+        desktop.get_child_count.return_value = 2
+        desktop.get_child_at_index.side_effect = [other, active].__getitem__
+        self.frames.append(accessible("Second tab", "frame"))
+
+        selected = self.dispatch("windows", 42)
+        other.get_child_count.assert_not_called()
+        self.assertEqual(len(selected), 2)
+        self.assertEqual(selected, self.dispatch("windows"))
+        other.get_child_count.assert_called_once()
+
     def test_unique_frame_with_title_suffix(self):
         win, nodes = self.snapshot()
         self.assertEqual(self.calls, ["activewindow", "clients"])

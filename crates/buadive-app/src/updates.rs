@@ -423,7 +423,13 @@ pub fn ready() -> bool {
 pub fn restart() {
     RESTART.store(true, Ordering::Release);
 }
-pub fn finish() -> Result<()> {
+/// Apply a staged update on shutdown when automatic installation is enabled or the user
+/// explicitly chose “Install and restart”. Keeping the pending file untouched when automatic
+/// installation is disabled prevents a background check from changing the installed binary.
+pub fn finish(automatic_install: bool) -> Result<()> {
+    if !automatic_install && !RESTART.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let Some(next) = PENDING.lock().take() else {
         return Ok(());
     };

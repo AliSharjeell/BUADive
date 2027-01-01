@@ -207,8 +207,11 @@ pub(super) fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, p
     }
     let installed = p.installed;
     let is_signed_in = p.signed_in == Some(true);
+    let use_existing = prefix == "welcome" && installed && is_signed_in && kind != s.cfg_snapshot.provider;
     let verb = tr(lang, if s.connecting.as_ref() == Some(&kind) {
         if s.logging_out { "Signing out…" } else if installed { "Signing in…" } else { "Installing…" }
+    } else if use_existing {
+        "Use provider"
     } else if is_signed_in {
         "Signed in"
     } else if installed {
@@ -224,9 +227,15 @@ pub(super) fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, p
         verb.to_string()
     };
     Button::new(label)
-        .variant(if is_signed_in { ButtonVariant::GhostMuted } else { ButtonVariant::Neutral })
-        .disabled(is_signed_in || s.connecting.is_some() || s.discovering_providers || s.live_status.running)
-        .on_press(move |s: &mut CompanionState| s.connect_provider(kind.clone(), installed, false))
+        .variant(if is_signed_in && !use_existing { ButtonVariant::GhostMuted } else { ButtonVariant::Neutral })
+        .disabled((is_signed_in && !use_existing) || s.connecting.is_some() || s.discovering_providers || s.live_status.running)
+        .on_press(move |s: &mut CompanionState| {
+            if use_existing {
+                s.choose_account(kind.clone(), s.cfg_snapshot.account_id(&kind));
+            } else {
+                s.connect_provider(kind.clone(), installed, false);
+            }
+        })
         .build(k)
         .key(format!("{prefix}-{}", p.id))
 }

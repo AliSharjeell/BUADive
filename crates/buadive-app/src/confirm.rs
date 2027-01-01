@@ -773,13 +773,7 @@ unsafe extern "system" fn confirm_wnd_proc(
     }
 }
 
-/// Shows the sleek dark monotone confirmation popup (without voice/hub context, e.g. MCP/CLI).
-pub fn request_human_confirmation(req: &ConfirmRequest) -> ConfirmOutcome {
-    request_human_confirmation_live_with_lang(req, None, None, UiLanguage::English)
-}
-
-/// Shows the confirmation popup in English (backwards-compatible wrapper).
-#[allow(dead_code)]
+/// Shows the confirmation popup in English. Stop or Esc denies it where the platform allows.
 pub fn request_human_confirmation_live(
     req: &ConfirmRequest,
     voice: Option<VoiceEngine>,
