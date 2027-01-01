@@ -10,8 +10,8 @@ use crate::verify::VerificationTracker;
 use anyhow::Result;
 use buadive_core::{
     diagnose_provider_error, diagnose_slow_turn, fnv1a_64, AppConfig, AttemptOutcome, AttemptSpan,
-    CorrelationIds, FailureDiagnosis, ImageSourceKind, ImageTelemetry, NetworkMonitor, RunTrace, SteerEvent,
-    SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore, VerificationState,
+    is_correction, CorrelationIds, FailureDiagnosis, ImageSourceKind, ImageTelemetry, NetworkMonitor, RunTrace,
+    SteerEvent, SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore, VerificationState,
 };
 use buadive_cursor::{emergency_release_all_inputs, DiveLensStore};
 use buadive_providers::{
@@ -1567,11 +1567,14 @@ impl AgentHarness {
                 }
             }
             // Wait locally for a missing object instead of sending an incomplete drawing
-            // prompt and burning model turns inspecting an unchanged window.
+            // prompt and burning model turns inspecting an unchanged window. A correction
+            // has already stopped the work; the next plan waits until it is said in full.
             while matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial)
                 && (agenda::unfinished_request(&input.text)
-                    || (!input.is_final && last_snap.as_ref().is_some_and(|s|
-                        crate::local::competing_menu_scopes(&input.text, s)))) {
+                    || (!input.is_final && ((!committed_prefix.is_empty()
+                            && is_correction(latest_clause(&input.text, &committed_prefix)))
+                        || last_snap.as_ref().is_some_and(|s|
+                            crate::local::competing_menu_scopes(&input.text, s))))) {
                 self.live_status.write().activity = Activity::Watching;
                 tokio::select! {
                     biased;
@@ -2200,7 +2203,7 @@ impl AgentHarness {
                                         transition = Some(change);
                                         continue 'planning;
                                     }
-                                    if is_explicit_correction(&ev.text) {
+                                    if is_correction(&ev.text) {
                                         let _ = emergency_release_all_inputs();
                                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                         task_record.ingest_utterance(&input);
@@ -4197,7 +4200,7 @@ impl AgentHarness {
                                     }
                                     end
                                 };
-                                let correction = !unchanged_end && is_explicit_correction(&ev.text);
+                                let correction = !unchanged_end && is_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
                                     // D4.1 §4: Publish latest intent generation BEFORE awaiting provider cancel!
@@ -5404,7 +5407,7 @@ impl AgentHarness {
                                 if consume_unchanged_end(&mut input, &ev) {
                                     continue;
                                 }
-                                if is_explicit_correction(&ev.text) {
+                                if is_correction(&ev.text) {
                                     hard_redirect = true;
                                     self.hub.bump_intent_generation();
                                 }
@@ -6002,7 +6005,7 @@ impl AgentHarness {
                                             transition = Some(change);
                                             continue 'planning;
                                         }
-                                        if is_explicit_correction(&ev.text) {
+                                        if is_correction(&ev.text) {
                                             let _ = emergency_release_all_inputs();
                                             self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                             recovery_note = format!(
@@ -6946,10 +6949,12 @@ fn apply_cumulative_voice_update(
 ) {
     let same_session = ev.session.is_some() && ev.session == input.session;
     let same_utterance = same_session && ev.utterance.is_some() && ev.utterance == input.utterance;
-    let replace = is_explicit_correction(&ev.text);
+    // A self-contained correction ("actually, open Spotify") replaces the request. A short one
+    // ("actually, make that London") only means something beside the request it corrects.
+    let correction = is_correction(&ev.text);
+    let replace = correction && matches!(agenda::route(input, ev), Some(Change::Replace(_)));
     #[cfg(target_os = "linux")]
-    let replace = replace && (matches!(agenda::route(input, ev), Some(Change::Replace(_)))
-        || !buadive_voice::audience::follow_up(&ev.text));
+    let replace = replace || (correction && !buadive_voice::audience::follow_up(&ev.text));
     if replace {
         committed_prefix.clear();
         *input = ev.clone();
@@ -6981,27 +6986,13 @@ fn apply_cumulative_voice_update(
     }
 }
 
-fn is_explicit_correction(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
-    [
-        "actually ",
-        #[cfg(target_os = "linux")]
-        "actually, ",
-        #[cfg(target_os = "linux")]
-        "i meant ",
-        #[cfg(target_os = "linux")]
-        "i said ",
-        "instead ",
-        "never mind",
-        "nevermind",
-        "scratch that",
-        "forget that",
-        "wait no",
-        "no, ",
-        "no ",
-    ]
-    .iter()
-    .any(|p| lower.starts_with(p))
+/// What was said after the earlier clauses of a request.
+fn latest_clause<'a>(request: &'a str, earlier: &str) -> &'a str {
+    let earlier = earlier.trim().trim_end_matches(['.', '!', '?', ',']);
+    request
+        .strip_prefix(earlier)
+        .unwrap_or(request)
+        .trim_start_matches([' ', '.', ',', '!', '?'])
 }
 
 fn merge_voice_clauses(existing: &str, addition: &str) -> String {
@@ -8828,8 +8819,8 @@ mod tests {
         let m1 = merge_voice_clauses("Niko Omilana", "And play his most popular video");
         let m2 = merge_voice_clauses(&m1, "And comment Good video.");
         assert_eq!(m2, "Niko Omilana. And play his most popular video. And comment Good video.");
-        assert!(is_explicit_correction("Actually open Spotify instead"));
-        assert!(!is_explicit_correction("And play his most popular video"));
+        assert!(is_correction("Actually open Spotify instead"));
+        assert!(!is_correction("And play his most popular video"));
     }
 
     #[test]
@@ -8898,6 +8889,20 @@ mod tests {
             apply_cumulative_voice_update(&mut goal, &mut prefix, &e);
             assert_eq!(goal.text, tail);
         }
+    }
+
+    #[test]
+    fn a_short_correction_keeps_the_request_it_corrects() {
+        let mut goal = SteerEvent::voice_final("Search for flights to Dubai.", 5).in_session(1).in_utterance(1);
+        let mut prefix = String::new();
+        let part = SteerEvent::voice_partial("Actually, make that", "make that", 3).in_session(1).in_utterance(2);
+        let end = SteerEvent::voice_final("Actually, make that London.", 4).in_session(1).in_utterance(2);
+        for ev in [part, end] {
+            assert!(agenda::route(&goal, &ev).is_none());
+            apply_cumulative_voice_update(&mut goal, &mut prefix, &ev);
+        }
+        assert_eq!(goal.text, "Search for flights to Dubai. Actually, make that London.");
+        assert_eq!(latest_clause(&goal.text, &prefix), "Actually, make that London.");
     }
 
     #[test]
