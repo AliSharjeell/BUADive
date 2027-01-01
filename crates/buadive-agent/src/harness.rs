@@ -3601,7 +3601,7 @@ impl AgentHarness {
                 } else if paint_plan {
                     crate::prompt::PAINT_PLAN.to_string()
                 } else {
-                    let base = model_profile.build_system_prompt(crate::prompt::core_system_prompt());
+                    let base = model_profile.build_system_prompt(crate::prompt::planner_prompt(crate::drive::offered(&cfg)));
                     if cfg.shows_answers_on_screen() { base + crate::prompt::ON_SCREEN_ANSWERS } else { base }
                 },
                 prompt: turn_prompt,
@@ -6844,6 +6844,7 @@ impl AgentHarness {
 
     /// The planner's steps done by the local driver, with each command it gave in the trace.
     async fn drive(&self, run_id: &str, step: usize, args: &serde_json::Value, goal: &str, cfg: &AppConfig) -> Result<ExecutedAction> {
+        anyhow::ensure!(crate::drive::offered(cfg), "drive needs Dive-Vision switched on and its driver adapter");
         let steps = crate::drive::steps(args)?;
         let started = Instant::now();
         let confirm = self.confirm_handler.clone();
@@ -8347,7 +8348,7 @@ pub fn standby_system_prompt(cfg: &AppConfig) -> String {
 
 fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
     let base = crate::model_profile::ModelPromptProfile::for_model(&cfg.provider, model, effort)
-        .build_system_prompt(crate::prompt::core_system_prompt());
+        .build_system_prompt(crate::prompt::planner_prompt(crate::drive::offered(cfg)));
     if cfg.shows_answers_on_screen() {
         base + crate::prompt::ON_SCREEN_ANSWERS
     } else {

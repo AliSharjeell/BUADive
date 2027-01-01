@@ -48,6 +48,11 @@ impl std::fmt::Display for Report {
     }
 }
 
+/// Whether the planner is told about `drive`: Dive-Vision is switched on and has its adapter.
+pub(crate) fn offered(cfg: &AppConfig) -> bool {
+    (cfg.local_reflex_enabled || cfg.onejev_enabled) && buadive_providers::driver_adapter().is_some()
+}
+
 /// The steps a `drive` call asks for.
 pub(crate) fn steps(args: &Value) -> Result<Vec<String>> {
     let steps: Vec<String> = args["steps"]

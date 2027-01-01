@@ -277,31 +277,8 @@ fn both_planners_know_start_search() {
     }
 }
 
-/// Offered only when the driver adapter is installed.
-const DRIVE_TOOL: &str = "drive {\"steps\":[\"...\"]} (a local model does routine steps itself from the control list, about 10x faster than you: fill fields, tick boxes, press buttons, pick options. Give each step with the exact text to type, e.g. [\"Type London into To\",\"Tick Direct flights only\",\"Click Search flights\"]. It hands back when a step is unclear or its control is missing; check the screen after. Not for reading, games or drawing.)\n";
-
-/// Listed just before `play`, where the planner looks for ways to act.
-fn with_driver(text: String, installed: bool) -> String {
-    let before = [("- play {", "- "), ("30b. play {", "30a. ")];
-    match before.iter().find_map(|(mark, bullet)| text.find(mark).map(|at| (at, bullet))) {
-        Some((at, bullet)) if installed => format!("{}{bullet}{DRIVE_TOOL}{}", &text[..at], &text[at..]),
-        _ => text,
-    }
-}
-
-#[test]
-fn drive_is_listed_only_with_its_adapter() {
-    for prompt in [localized(CORE_KERNEL, SYSTEM_ON_MAC), localized(SYSTEM_PROMPT, SYSTEM_ON_MAC)] {
-        assert!(!with_driver(prompt.clone(), false).contains("drive {"));
-        assert!(with_driver(prompt, true).contains("drive {\"steps\""));
-    }
-}
-
 pub fn system_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| {
-        let text = localized(SYSTEM_PROMPT, SYSTEM_ON_MAC) + desktop_rules();
-        with_driver(text, buadive_providers::driver_adapter().is_some())
-    });
+    static TEXT: LazyLock<String> = LazyLock::new(|| localized(SYSTEM_PROMPT, SYSTEM_ON_MAC) + desktop_rules());
     &TEXT
 }
 
@@ -316,9 +293,26 @@ pub fn core_system_prompt() -> &'static str {
         } else {
             kernel
         };
-        with_driver(kernel + desktop_rules(), buadive_providers::driver_adapter().is_some())
+        kernel + desktop_rules()
     });
     &TEXT
+}
+
+/// Listed just before `play` when the local driver can be used.
+const DRIVE_TOOL: &str = "- drive {steps:[\"...\"]} (a local model does routine steps itself from the control list, about 10x faster than you: fill fields, tick boxes, press buttons, pick options. Give each step with the exact text to type, e.g. [\"Type London into To\",\"Tick Direct flights only\",\"Click Search flights\"]. It hands back when a step is unclear or its control is missing; check the screen after. Not for reading, games or drawing.)\n";
+
+/// The planner's instructions, with `drive` listed when it can be used.
+pub fn planner_prompt(drive: bool) -> &'static str {
+    static DRIVING: LazyLock<String> = LazyLock::new(|| {
+        core_system_prompt().replacen("- play {", &format!("{DRIVE_TOOL}- play {{"), 1)
+    });
+    if drive { &DRIVING } else { core_system_prompt() }
+}
+
+#[test]
+fn drive_is_listed_only_when_offered() {
+    assert!(!planner_prompt(false).contains("drive {"));
+    assert!(planner_prompt(true).contains("- drive {steps:"));
 }
 
 /// Returns concise lazy app-specific guidance ONLY when the foreground app or user goal matches,
