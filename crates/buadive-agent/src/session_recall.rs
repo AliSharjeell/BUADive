@@ -2,12 +2,14 @@
 //! records are references only, never an executable queue or a source of UI IDs.
 use std::collections::VecDeque;
 
-#[derive(Debug, Clone, Default)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Recall {
     entries: VecDeque<Entry>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     goal: String,
     result: Option<String>,

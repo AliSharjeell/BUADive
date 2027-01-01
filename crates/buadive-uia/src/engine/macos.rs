@@ -850,6 +850,10 @@ impl Backend {
         Ok(rows)
     }
 
+    pub fn read_page(&self, _hwnd: isize, _max_chars: usize) -> Result<String> {
+        bail!("read_page is only available on Windows; scroll to read the page")
+    }
+
     pub fn list_browser_tabs(&self, hwnd: isize) -> Result<Vec<BrowserTab>> {
         Ok(self.tabs_of(hwnd)?.into_iter().map(|(tab, _)| tab).collect())
     }

@@ -695,7 +695,8 @@ pub(crate) fn revised_clause(raw: &str) -> Option<String> {
 pub(crate) fn hold_enter(text: &str) -> bool {
     let lower = clean(text);
     ["don't press enter", "dont press enter", "do not press enter", "don't hit enter",
-        "do not hit enter", "without pressing enter", "draft only", "don't submit", "do not submit"]
+        "do not hit enter", "without pressing enter", "draft only", "don't submit", "do not submit",
+        "don't send", "dont send", "do not send", "without sending"]
         .iter().any(|phrase| lower.contains(phrase))
 }
 

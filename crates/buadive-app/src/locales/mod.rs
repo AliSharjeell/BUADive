@@ -13,6 +13,7 @@
 //! That's it — no lookup arm, message builder or formatter needs to learn the language.
 
 pub mod bn;
+pub mod tr;
 pub mod zh_cn;
 
 use buadive_core::UiLanguage;
@@ -55,6 +56,10 @@ static BENGALI: Locale = Locale {
     entries: bn::ENTRIES,
     typography: Typography::Script,
 };
+static TURKISH: Locale = Locale {
+    entries: tr::ENTRIES,
+    typography: Typography::Latin,
+};
 
 /// The catalog for a selected UI language. English has no table: its source strings are already
 /// the copy.
@@ -63,6 +68,7 @@ pub fn of(lang: UiLanguage) -> &'static Locale {
         UiLanguage::English => &ENGLISH,
         UiLanguage::ChineseSimplified => &CHINESE_SIMPLIFIED,
         UiLanguage::Bengali => &BENGALI,
+        UiLanguage::Turkish => &TURKISH,
     }
 }
 
@@ -113,6 +119,7 @@ mod tests {
         for (name, entries) in [
             ("zh_cn", zh_cn::ENTRIES),
             ("bn", bn::ENTRIES),
+            ("tr", tr::ENTRIES),
         ] {
             for pair in entries.windows(2) {
                 assert!(
@@ -144,6 +151,9 @@ mod tests {
         let missing_from_zh: Vec<_> = bn.iter().filter(|key| !zh.contains(key)).collect();
         assert!(missing_from_bn.is_empty(), "bn is missing zh keys: {missing_from_bn:?}");
         assert!(missing_from_zh.is_empty(), "zh is missing bn keys: {missing_from_zh:?}");
+        // Turkish may trail: a new string shows in English until someone translates it.
+        let stale: Vec<_> = tr::ENTRIES.iter().map(|(source, _)| *source).filter(|key| !zh.contains(key)).collect();
+        assert!(stale.is_empty(), "tr has keys zh_cn does not: {stale:?}");
     }
 
     #[test]
@@ -151,6 +161,7 @@ mod tests {
         for (name, entries) in [
             ("zh_cn", zh_cn::ENTRIES),
             ("bn", bn::ENTRIES),
+            ("tr", tr::ENTRIES),
         ] {
             for (source, translation) in entries {
                 let source = placeholders(source);

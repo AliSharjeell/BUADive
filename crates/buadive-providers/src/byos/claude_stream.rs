@@ -1,5 +1,5 @@
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
-use crate::types::{ChatImage, TurnDelta, TurnRequest, TurnResponse};
+use crate::types::{ChatImage, ContextFill, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
@@ -23,11 +23,28 @@ const MAX_CLAUDE_HISTORY_TURNS: usize = 10;
 /// A request and its reply. The reply is `None` when the turn was cancelled or failed.
 type PastTurn = (String, Option<String>);
 
+/// How full the conversation is after a `result` event: everything its call read, plus
+/// its reply.
+fn context_fill(evt: &Value) -> Option<ContextFill> {
+    let usage = evt.get("usage")?;
+    let read = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let used = read("input_tokens")
+        + read("cache_creation_input_tokens")
+        + read("cache_read_input_tokens")
+        + read("output_tokens");
+    let window = evt
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .and_then(|models| models.values().filter_map(|m| m.get("contextWindow").and_then(Value::as_u64)).max());
+    (used > 0).then_some(ContextFill { used, window })
+}
+
 #[derive(Debug)]
 struct ClaudeTurnDone {
     is_error: bool,
     result_text: String,
     fallback_text: String,
+    context: Option<ContextFill>,
 }
 
 struct ActiveClaudeTurn {
@@ -84,9 +101,12 @@ impl LiveClaudeProcess {
         let stdout = child.stdout.take().unwrap();
         let active_turn: Arc<Mutex<Option<ActiveClaudeTurn>>> = Arc::new(Mutex::new(None));
         let active_bg = Arc::clone(&active_turn);
+        let usage_model = model.to_string();
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            // The CLI reports the session's running cost, so each turn is the difference.
+            let mut spent = 0.0_f64;
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
                 if !trimmed.starts_with('{') {
@@ -95,6 +115,15 @@ impl LiveClaudeProcess {
                 let Ok(evt) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+                if evt["type"] == "result" {
+                    if let Some(mut usage) = evt.get("usage").filter(|u| u.is_object()).cloned() {
+                        if let Some(total) = evt.get("total_cost_usd").and_then(Value::as_f64) {
+                            usage["cost"] = json!((total - spent).max(0.0));
+                            spent = total;
+                        }
+                        crate::usage::record(&usage_model, usage);
+                    }
+                }
                 match parse_claude_stream_line(&evt) {
                     ClaudeStreamEvent::ThinkingDelta(th) => {
                         let guard = active_bg.lock().await;
@@ -117,6 +146,7 @@ impl LiveClaudeProcess {
                         }
                     }
                     ClaudeStreamEvent::Result { is_error, text } => {
+                        let context = context_fill(&evt);
                         let finished = active_bg.lock().await.take();
                         if let Some(mut active) = finished {
                             if let Some(done_tx) = active.done_tx.take() {
@@ -124,6 +154,7 @@ impl LiveClaudeProcess {
                                     is_error,
                                     result_text: text,
                                     fallback_text: active.fallback_text,
+                                    context,
                                 });
                             }
                         }
@@ -138,6 +169,7 @@ impl LiveClaudeProcess {
                         is_error: true,
                         result_text: "Claude stream-json process exited before result".into(),
                         fallback_text: active.fallback_text,
+                        context: None,
                     });
                 }
             }
@@ -384,6 +416,7 @@ impl WarmClaudeClient {
             raw_text: text,
             thoughts,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            context: done.context,
         })
     }
 
@@ -415,6 +448,19 @@ impl WarmClaudeClient {
         }
 
         LiveClaudeProcess::spawn(self, model, effort).await
+    }
+
+    /// Whether there is history for the next turn to continue.
+    pub async fn has_conversation(&self) -> bool {
+        !self.history.lock().await.is_empty()
+    }
+
+    /// Makes the next turn start over in a process of its own.
+    pub async fn forget_conversation(&self) {
+        self.history.lock().await.clear();
+        if let Some(proc) = self.active.lock().await.take() {
+            proc.shutdown().await;
+        }
     }
 
     pub async fn cancel_active_turn(&self) {
@@ -571,6 +617,15 @@ fn parse_claude_stream_line(evt: &Value) -> ClaudeStreamEvent {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_conversations_size_counts_cached_tokens() {
+        let evt = json!({"type": "result",
+            "usage": {"input_tokens": 5, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 900, "output_tokens": 15},
+            "modelUsage": {"claude-sonnet": {"contextWindow": 200000}, "claude-haiku": {"contextWindow": 100000}}});
+        assert_eq!(context_fill(&evt), Some(ContextFill { used: 940, window: Some(200000) }));
+        assert_eq!(context_fill(&json!({"type": "result", "usage": {}})), None);
+    }
 
     /// Wraps a Python script in something that can be started like the Claude CLI.
     fn python_shim(script: &Path) -> PathBuf {

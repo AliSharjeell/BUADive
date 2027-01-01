@@ -114,6 +114,9 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
     if let Some(approved) = buadive_core::bengali::answer(transcript) {
         return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
     }
+    if let Some(approved) = buadive_core::turkish::answer(transcript) {
+        return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
+    }
     let norm: String = transcript
         .to_ascii_lowercase()
         .replace('’', "'")

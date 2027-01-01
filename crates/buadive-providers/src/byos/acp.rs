@@ -399,6 +399,11 @@ impl WarmAcpClient {
         Ok(())
     }
 
+    /// Whether a session is open for the next turn to continue.
+    pub async fn has_conversation(&self) -> bool {
+        self.active_session_id.lock().await.is_some()
+    }
+
     pub async fn cancel_active_turn(&self) {
         // Detach active session immediately (<1ms) and fire `session/cancel` asynchronously so
         // mid-way Stop or voice redirect never stalls 800-1300ms waiting on the cancelled turn.
@@ -701,6 +706,7 @@ impl WarmAcpClient {
                         raw_text: text,
                         thoughts,
                         elapsed_ms: started.elapsed().as_millis() as u64,
+                        context: None,
                     });
                 }
                 Err(err) if attempts < 3 && is_session_busy_or_cancelling(&err) => {

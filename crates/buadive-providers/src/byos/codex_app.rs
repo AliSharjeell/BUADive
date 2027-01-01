@@ -1,6 +1,6 @@
 // not Bend: BUADive implements its Codex app-server transport and tests in Rust.
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
-use crate::types::{ChatImage, TurnDelta, TurnRequest, TurnResponse};
+use crate::types::{ChatImage, ContextFill, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
@@ -72,6 +72,9 @@ pub struct WarmCodexClient {
     active_effort: Arc<Mutex<ReasoningEffort>>,
     active_system_prompt: Arc<Mutex<String>>,
     standby_thread: Arc<Mutex<Option<StandbyThread>>>,
+    thread_models: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// How full each thread was after its latest model call.
+    contexts: Arc<std::sync::Mutex<HashMap<String, ContextFill>>>,
 }
 
 fn isolated_thread_config(config: &Value, skills: &Value) -> Result<Value> {
@@ -158,7 +161,7 @@ impl WarmCodexClient {
         Self::connect_child(child, cwd).await
     }
 
-    async fn connect_child(mut child: Child, cwd: PathBuf) -> Result<Self> {
+    pub(crate) async fn connect_child(mut child: Child, cwd: PathBuf) -> Result<Self> {
         let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
         let stdout = child.stdout.take().unwrap();
 
@@ -171,9 +174,14 @@ impl WarmCodexClient {
         let active_bg = Arc::clone(&active_turn);
         let notify_bg = Arc::clone(&turn_done_notify);
         let stdin_bg = Arc::clone(&stdin);
+        let thread_models: Arc<std::sync::Mutex<HashMap<String, String>>> = Arc::default();
+        let models_bg = Arc::clone(&thread_models);
+        let contexts: Arc<std::sync::Mutex<HashMap<String, ContextFill>>> = Arc::default();
+        let contexts_bg = Arc::clone(&contexts);
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut token_totals = HashMap::new();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
                 if !trimmed.starts_with('{') {
@@ -352,6 +360,17 @@ impl WarmCodexClient {
                             notify_bg.notify_waiters();
                         }
                     }
+                    "thread/tokenUsage/updated" => {
+                        let tid = params.get("threadId").and_then(|v| v.as_str()).unwrap_or("");
+                        if let (Some(fill), Ok(mut fills)) = (context_fill(params), contexts_bg.lock()) {
+                            fills.insert(tid.to_string(), fill);
+                        }
+                        let total = params.pointer("/tokenUsage/total").unwrap_or(&Value::Null);
+                        if let Some(call) = crate::usage::codex_call(&mut token_totals, tid, total) {
+                            let model = models_bg.lock().ok().and_then(|m| m.get(tid).cloned()).unwrap_or_default();
+                            crate::usage::record(&model, call);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -390,6 +409,8 @@ impl WarmCodexClient {
             active_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
             active_system_prompt: Arc::new(Mutex::new(String::new())),
             standby_thread: Arc::new(Mutex::new(None)),
+            thread_models,
+            contexts,
         };
 
         client
@@ -524,7 +545,22 @@ impl WarmCodexClient {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("Codex thread/start returned no thread.id"))?
             .to_string();
+        if let Ok(mut models) = self.thread_models.lock() {
+            models.insert(tid.clone(), model.to_string());
+        }
         Ok(tid)
+    }
+
+    /// Whether a thread is open for the next turn to continue.
+    pub async fn has_conversation(&self) -> bool {
+        self.active_thread_id.lock().await.is_some()
+    }
+
+    /// Makes the next turn start a new thread, unless a turn is running.
+    pub async fn forget_conversation(&self) {
+        if self.active_turn.lock().await.is_none() {
+            *self.active_thread_id.lock().await = None;
+        }
     }
 
     pub async fn cancel_active_turn(&self) {
@@ -786,6 +822,7 @@ impl WarmCodexClient {
                 raw_text: text,
                 thoughts,
                 elapsed_ms: started.elapsed().as_millis() as u64,
+                context: self.contexts.lock().ok().and_then(|fills| fills.get(&thread_id).copied()),
             });
         }
     }
@@ -795,6 +832,15 @@ impl WarmCodexClient {
             let _ = child.kill().await;
         }
     }
+}
+
+/// The size of a thread after its latest call, from a token usage notification.
+fn context_fill(params: &Value) -> Option<ContextFill> {
+    let last = params.pointer("/tokenUsage/last")?;
+    let read = |key: &str| last.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let used = read("inputTokens") + read("outputTokens");
+    let window = params.pointer("/tokenUsage/modelContextWindow").and_then(Value::as_u64);
+    (used > 0).then_some(ContextFill { used, window })
 }
 
 fn supports_ultrafast(list: &Value, model: &str) -> bool {
@@ -915,6 +961,17 @@ fn is_retryable_thread_error(msg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_threads_size_is_its_last_call() {
+        let params = json!({"tokenUsage": {
+            "last": {"inputTokens": 900, "cachedInputTokens": 700, "outputTokens": 40},
+            "total": {"inputTokens": 5000, "outputTokens": 300},
+            "modelContextWindow": 1000,
+        }});
+        assert_eq!(context_fill(&params), Some(ContextFill { used: 940, window: Some(1000) }));
+        assert_eq!(context_fill(&json!({"tokenUsage": {}})), None);
+    }
 
     #[test]
     fn ultrafast_requires_an_explicit_tier_id_on_the_matching_model() {

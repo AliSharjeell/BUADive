@@ -125,7 +125,7 @@ pub(crate) fn tool_cue(tool: &str) -> ToolCue {
         | "type_text" => ToolCue::Keyboard,
         "click" | "click_number" | "toggle" | "select" | "expand" | "scroll"
         | "drag" | "drag_drop" | "draw_strokes" | "highlight" | "annotate_screen" => ToolCue::Spatial,
-        "inspect" | "screenshot" | "snippet" | "wait" | "watch_dom" | "list_windows"
+        "inspect" | "read_page" | "screenshot" | "snippet" | "wait" | "watch_dom" | "list_windows"
         | "list_apps" | "list_files" | "read_file" | "memory_search" | "memory_read"
         | "clipboard_read" => ToolCue::Passive,
         _ => ToolCue::Status,
@@ -135,7 +135,7 @@ pub(crate) fn tool_cue(tool: &str) -> ToolCue {
 #[test]
 fn cursor_only_tracks_spatial_actions() {
     for tool in [
-        "screenshot", "snippet", "inspect", "watch_dom", "wait", "read_file", "list_apps",
+        "screenshot", "snippet", "inspect", "read_page", "watch_dom", "wait", "read_file", "list_apps",
         "list_windows", "memory_search", "clipboard_read",
     ] {
         assert_eq!(tool_cue(tool), ToolCue::Passive, "{tool}");
@@ -188,6 +188,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "click_number" => "Clicking number",
         "app_control" => "Updating BUA Dive",
         "inspect" => "Reading controls",
+        "read_page" => "Reading page",
         "wait" | "watch_dom" => "Watching for changes",
         "memory_save" => "Saving memory",
         "memory_search" => "Searching memory",
@@ -300,13 +301,17 @@ impl ToolExecutor {
         self.execute_batch_step(
             tool, args, last_snap, cfg, observe_after, cancel_hub,
             false,
+            true,
         ).await
     }
 
+    /// `snapshot_is_current` is false when an earlier step in the same batch
+    /// acted without taking a new snapshot.
     pub(crate) async fn execute_batch_step(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
         frame_follows_keys: bool,
+        snapshot_is_current: bool,
     ) -> Result<ExecutedAction> {
         let independent = cfg.pointer_independent_mode;
         let check_cancel = || -> Result<()> {
@@ -334,11 +339,14 @@ impl ToolExecutor {
         let mut image_meta: Option<ExecutedImageMeta> = None;
         #[cfg(target_os = "linux")]
         let mut opened_fallback = false;
+        #[cfg(target_os = "macos")]
+        let mut launched_app_q = None;
         let mut confirmed_site = None;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
         let mut refresh_budget = 0;
         let mut wait_until_change = false;
+        let mut change_watch = false;
         let mut dom_watch_spec: Option<DomWatchSpec> = None;
         let mut aborted_by_user = false;
         let mut cv_checked = false;
@@ -548,7 +556,7 @@ impl ToolExecutor {
                     && foreground_window_rect().is_some_and(|w| w.0 == prev.window.hwnd)
                 {
                     uia_full_snapshots += 1;
-                    confirmed_site = self.uia.snapshot_foreground(90).await.ok().filter(|s| {
+                    confirmed_site = self.uia.snapshot_foreground(VIEW_NODES).await.ok().filter(|s| {
                         s.window.hwnd == prev.window.hwnd && matches_active_site(s, &target_low, root)
                             && foreground_window_rect().is_some_and(|w| w.0 == s.window.hwnd)
                     });
@@ -664,7 +672,8 @@ impl ToolExecutor {
             }
 
             "open_app" => {
-                let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let raw_app = args.get("app").and_then(|v| v.as_str()).unwrap_or("");
+                let app = raw_app.trim();
                 let extra_args = args.get("args").and_then(|v| v.as_str());
                 if app.is_empty() {
                     return Err(anyhow!("open_app requires 'app'"));
@@ -675,20 +684,34 @@ impl ToolExecutor {
                         "BUA Dive is already running as the overlay agent — never launch or focus BUA Dive's own window; target the user's app or browser instead"
                     ));
                 }
+                #[cfg(target_os = "macos")]
+                let window_keys = app_window_keys_for(app, None);
+                #[cfg(not(target_os = "macos"))]
                 let window_keys = app_window_keys(app, &self.apps);
                 let reuse_existing = extra_args.is_none() && is_reuse_window_app(&window_keys);
+                #[cfg(target_os = "macos")]
+                let request = self.apps.macos_open_app(raw_app)?;
+                #[cfg(target_os = "macos")]
+                let reuse_existing = reuse_existing && request.reuse_names().is_some();
+                #[cfg(target_os = "macos")]
+                let matches_app = |w: &WindowInfo| request.reuse_names().as_ref().is_some_and(|q| mac_app_matches(w, q));
+                #[cfg(not(target_os = "macos"))]
+                let matches_app = |w: &WindowInfo| {
+                    !buadive_uia::is_self_window(w) && window_matches_app(w, &window_keys)
+                };
                 let existing_win = if reuse_existing {
                     self.uia.list_windows().await.ok().and_then(|wins| {
                         wins.into_iter()
-                            .filter(|w| {
-                                !buadive_uia::is_self_window(w)
-                                    && window_matches_app(w, &window_keys)
-                            })
+                            .filter(matches_app)
                             .next_back()
                     })
                 } else {
                     None
                 };
+                #[cfg(target_os = "macos")]
+                {
+                    launched_app_q = if existing_win.is_some() { request.reuse_names() } else { request.names() };
+                }
                 if let Some(existing) = existing_win {
                     let was_minimized = existing.is_minimized;
                     manage_window_hwnd(existing.hwnd, WindowAction::Focus).with_context(|| {
@@ -701,12 +724,10 @@ impl ToolExecutor {
                     // confirm it actually came to the front instead of guessing.
                     let deadline = Instant::now() + Duration::from_millis(900);
                     loop {
-                        let front = self
-                            .uia
-                            .foreground_window_info()
-                            .await
-                            .map(|w| w.hwnd)
-                            .unwrap_or(0);
+                        let front = self.uia.foreground_window_info().await;
+                        #[cfg(target_os = "macos")]
+                        let front = front.ok().filter(matches_app);
+                        let front = front.map(|w| w.hwnd).unwrap_or(0);
                         if front == existing.hwnd {
                             break;
                         }
@@ -735,6 +756,9 @@ impl ToolExecutor {
                     };
                 } else {
                     summary = format!("Opening {}", short_label(app, 22));
+                    #[cfg(target_os = "macos")]
+                    let launch = request.launch(extra_args);
+                    #[cfg(not(target_os = "macos"))]
                     let launch = self.apps.launch_app(app, extra_args);
                     #[cfg(windows)]
                     let launch = if extra_args.is_none() && !app.contains([':', '/', '\\']) {
@@ -743,6 +767,8 @@ impl ToolExecutor {
                         launch
                     };
                     output = launch?;
+                    #[cfg(target_os = "macos")]
+                    let observe_after = observe_after && launched_app_q.is_some();
                     if observe_after {
                         let wait_budget_ms = if is_slow_launch_app(&app_low) { 4500 } else { 1500 };
                         let settle_after_ms = if is_slow_launch_app(&app_low) { 500 } else { 260 };
@@ -753,10 +779,7 @@ impl ToolExecutor {
                             }
                             tokio::time::sleep(Duration::from_millis(180)).await;
                             if let Ok(wins) = self.uia.list_windows().await {
-                                if let Some(launched) = wins.into_iter().find(|w| {
-                                    !buadive_uia::is_self_window(w)
-                                        && window_matches_app(w, &window_keys)
-                                }) {
+                                if let Some(launched) = wins.into_iter().find(matches_app) {
                                     let _ = manage_window_hwnd(launched.hwnd, WindowAction::Focus);
                                     tokio::time::sleep(Duration::from_millis(settle_after_ms)).await;
                                     break;
@@ -1016,6 +1039,7 @@ impl ToolExecutor {
                     },
                 };
 
+                let looked_up: Option<UiNode>;
                 let mut matched_node: Option<&UiNode> = last_snap.and_then(|s| s.find_node(id, name));
                 let number_hit = if matched_node.is_none() {
                     args.get("number")
@@ -1030,19 +1054,38 @@ impl ToolExecutor {
                     }
                 }
                 explicit_xy = explicit_xy.or_else(|| number_hit.as_ref().map(|(_, c)| c.center()));
+                // A named control past the snapshot's node cap is still in the live tree:
+                // asking UIA takes milliseconds, visual grounding takes seconds.
+                looked_up = match name.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(label) if matched_node.is_none() && explicit_xy.is_none() && window != 0 => {
+                        let roles = ["btn", "link", "tab", "menu", "item", "chk", "rad", "combo"];
+                        self.uia
+                            .query_controls(window, roles.map(String::from).to_vec(), Some(label.into()), 24)
+                            .await
+                            .ok()
+                            .and_then(|found| only_exact_match(found, label))
+                    }
+                    _ => None,
+                };
+                matched_node = matched_node.or(looked_up.as_ref());
                 // Dive-Vision 2-Stage Foveated Local Hands: when `visual` is requested (or a `name`
                 // isn't in UIA) and local `Dive-Vision-0.8B` has vision ready, ground via 480p
                 // coarse + 1:1 native 448x448 crop zoom locally with zero cloud screenshot upload!
+                // A name missing from a full UIA tree is not on screen, so grounding it guesses
+                // a spot: seconds spent and the wrong control clicked. Pixels only when asked,
+                // or where the tree says little (canvas and sparse windows).
+                let pixels_needed = visual.is_some()
+                    || last_snap.is_none_or(|s| s.is_sparse || crate::harness::is_canvas_app_snap(s));
                 if matched_node.is_none()
                     && explicit_xy.is_none()
+                    && pixels_needed
                     && cfg.local_reflex_enabled
                     && buadive_providers::discover_dive_vision().has_vision()
                 {
                     if let Some(vis_desc) = visual.or(name) {
-                        let win_rect = last_snap
-                            .map(|s| (s.window.rect.left, s.window.rect.top, s.window.rect.right, s.window.rect.bottom))
-                            .filter(|r| r.2 > r.0 && r.3 > r.1);
-                        if let Some((pt, _ms, _zoomed)) = ground_visual_foveated(vis_desc, win_rect).await {
+                        if let Some((pt, _ms, _zoomed)) =
+                            ground_visual_foveated(vis_desc, visual_area(args, last_snap)).await
+                        {
                             explicit_xy = Some(pt);
                             if let Some(snap) = last_snap {
                                 matched_node = visual_control_at(&snap.nodes, pt)?;
@@ -1139,7 +1182,7 @@ impl ToolExecutor {
                                 // fast live exact-(role,name) re-resolution before failing!
                                 let mut rescued = None;
                                 if !independent && !node.name.trim().is_empty() {
-                                    if let Ok(fresh) = self.uia.snapshot_foreground(80).await {
+                                    if let Ok(fresh) = self.uia.snapshot_foreground(VIEW_NODES).await {
                                         let same_win = last_snap.map_or(true, |s| {
                                             s.window.hwnd == fresh.window.hwnd
                                                 || s.window.process_name.eq_ignore_ascii_case(&fresh.window.process_name)
@@ -1275,7 +1318,7 @@ impl ToolExecutor {
                     }
                 } else {
                     return Err(anyhow!(
-                        "click target not found (id={:?}, name={:?}); check latest UIA IDs or pass (x,y)",
+                        "click target not found (id={:?}, name={:?}); check latest UIA IDs, or use {{\"visual\":\"...\"}} for something only drawn on screen",
                         id,
                         name
                     ));
@@ -1416,7 +1459,10 @@ impl ToolExecutor {
                     } else {
                         match self.uia.toggle(&node.id).await {
                             Ok(res) if res.used_pattern => output = res.message,
-                            _ => {
+                            // A failed readback may follow a successful dispatch.
+                            // A fallback click could undo the change.
+                            Err(err) => return Err(err),
+                            Ok(_) => {
                                 let (cx, cy) = node.center();
                                 check_pointer_fallback()?;
                                 mouse_click(window, cx, cy, false, false)?;
@@ -2224,11 +2270,8 @@ impl ToolExecutor {
                             && buadive_providers::discover_dive_vision().has_vision()
                         {
                             if let Some(vis_desc) = visual_target.or(direct_name) {
-                                let win_rect = snap_for_parse
-                                    .map(|s| (s.window.rect.left, s.window.rect.top, s.window.rect.right, s.window.rect.bottom))
-                                    .filter(|r| r.2 > r.0 && r.3 > r.1);
                                 if let Some(((gx, gy), _ms, _zoomed)) =
-                                    ground_visual_foveated(vis_desc, win_rect).await
+                                    ground_visual_foveated(vis_desc, visual_area(args, snap_for_parse)).await
                                 {
                                     let top_color = args
                                         .get("color")
@@ -2355,7 +2398,7 @@ impl ToolExecutor {
             "show_numbers" => {
                 let snap = match last_snap {
                     Some(s) => s.clone(),
-                    None => self.uia.snapshot_foreground(90).await?,
+                    None => self.uia.snapshot_foreground(VIEW_NODES).await?,
                 };
                 if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
                     return Err(anyhow!(
@@ -2484,21 +2527,35 @@ impl ToolExecutor {
                 } else {
                     500
                 };
-                let max_ms = if has_watch || wait_until_change {
+                let asked_ms = args
+                    .get("ms")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| args.get("seconds").and_then(|v| v.as_u64()).map(|s| s * 1000))
+                    .unwrap_or(default_ms);
+                // A long wait with no condition means "until something happens". Watch the
+                // screen's text for that, instead of sleeping or asking the model to poll.
+                // Canvas apps and windows with next to no UIA tree keep the pixel watcher.
+                change_watch = !has_watch
+                    && observe_after
+                    && cv_region.is_none()
+                    && (wait_until_change || asked_ms >= CHANGE_WATCH_MIN_MS)
+                    && last_snap.is_some_and(|s| !s.is_sparse && !crate::harness::is_canvas_app_snap(s));
+                // A game or video moves on without any text changing: look again soon.
+                let moving_picture = last_snap.is_some_and(|s| crate::harness::media_region(s).is_some());
+                let max_ms = if moving_picture && !has_watch {
+                    3_000
+                } else if has_watch || wait_until_change || change_watch {
                     30_000
                 } else {
                     4_000
                 };
-                let ms = args
-                    .get("ms")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| args.get("seconds").and_then(|v| v.as_u64()).map(|s| s * 1000))
-                    .unwrap_or(default_ms)
-                    .clamp(16, max_ms);
+                let ms = asked_ms.clamp(16, max_ms);
                 summary = if let Some(ref spec) = dom_watch_spec {
                     format!("Watching DOM: {}", short_label(&spec.describe(), 24))
                 } else if wait_until_change {
                     "Watching for next reply/update".into()
+                } else if change_watch {
+                    "Watching the screen for a change".into()
                 } else {
                     "Waiting for state settle".into()
                 };
@@ -2542,11 +2599,39 @@ impl ToolExecutor {
                 settle_ms = 0;
             }
 
+            "read_page" => {
+                let find = args.get("find").and_then(Value::as_str).map(str::trim).filter(|q| !q.is_empty());
+                let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(4000).clamp(500, 12_000);
+                let snap = match last_snap {
+                    Some(s) => s.clone(),
+                    None => self.uia.snapshot_foreground(VIEW_NODES).await?,
+                };
+                if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
+                    return Err(anyhow!("Blocked: '{}' is in privacy excluded_apps", snap.window.process_name));
+                }
+                let text = self.uia.read_page(snap.window.hwnd, 40_000).await?;
+                summary = match find {
+                    Some(query) => format!("Searching the page for \"{}\"", query.chars().take(40).collect::<String>()),
+                    None => "Reading the page".into(),
+                };
+                output = page_excerpt(&text, find, max_chars as usize);
+                settle_ms = 0;
+            }
+
             "screenshot" => {
+                // A plain screenshot of a game or video page shows the picture itself.
+                let mut media = None;
+                if args.get("scope").is_none() {
+                    if let Some(snap) = last_snap {
+                        if self.uia.foreground_window_info().await.is_ok_and(|w| w.hwnd == snap.window.hwnd) {
+                            media = crate::harness::media_region(snap);
+                        }
+                    }
+                }
                 let res_str = args
                     .get("resolution")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("240p");
+                    .unwrap_or(if media.is_some() { "480p" } else { "240p" });
                 let scope_str = args
                     .get("scope")
                     .and_then(|v| v.as_str())
@@ -2577,8 +2662,12 @@ impl ToolExecutor {
                         ));
                     }
                 }
-                let scope = if let Some(reg) = parse_region_scope(args, last_snap) {
+                let explicit = parse_region_scope(args, last_snap);
+                let media = media.filter(|_| explicit.is_none());
+                let scope = if let Some(reg) = explicit {
                     reg
+                } else if let Some(r) = media {
+                    ScreenshotScope::Region { left: r.left, top: r.top, width: r.width(), height: r.height() }
                 } else if scope_str.eq_ignore_ascii_case("screen") {
                     ScreenshotScope::Screen
                 } else {
@@ -2674,6 +2763,9 @@ impl ToolExecutor {
                     if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") },
                     som_note
                 );
+                if media.is_some() {
+                    output.push_str(" This is the page's picture area only; pass \"scope\":\"window\" for the whole window.");
+                }
                 let cap_ms = cap_t0.elapsed().as_millis() as u64;
                 let b64_len = shot.base64_data.len() as u64;
                 image_meta = Some(ExecutedImageMeta {
@@ -2734,9 +2826,30 @@ impl ToolExecutor {
         }
 
         let obs_t0 = Instant::now();
-        let had_dom_watch_spec = dom_watch_spec.is_some();
+        // `until_change` gates the rest of a batch like a named condition does.
+        let had_dom_watch_spec = dom_watch_spec.is_some() || (change_watch && wait_until_change);
         let new_snapshot = if confirmed_site.is_some() {
             confirmed_site
+        } else if change_watch {
+            let watched = self
+                .watch_screen_change(
+                    last_snap,
+                    snapshot_is_current,
+                    Duration::from_millis(refresh_budget),
+                    cancel_hub.as_ref(),
+                    uia_rev_rx.as_mut(),
+                )
+                .await;
+            uia_full_snapshots += watched.snapshots;
+            let elapsed_ms = started.elapsed().as_millis();
+            output = match &watched.changes {
+                _ if watched.cancelled => format!("Watch cancelled after {elapsed_ms}ms."),
+                Some(changes) => format!("[SCREEN CHANGED after {elapsed_ms}ms]\n{changes}"),
+                None => format!("No change to the text or values on screen for {elapsed_ms}ms (running numbers aside)."),
+            };
+            aborted_by_user |= watched.cancelled;
+            dom_watch_hit = watched.changes.is_some();
+            watched.latest
         } else if let Some(spec) = dom_watch_spec.filter(|_| observe_after) {
             // Code-level parsed-DOM element-change trigger: polls UIA DOM in pure Rust with
             // zero LLM turns and triggers the EXACT millisecond the target element appears,
@@ -2744,18 +2857,34 @@ impl ToolExecutor {
             let deadline = Instant::now() + Duration::from_millis(refresh_budget.max(100));
             let mut latest: Option<UiSnapshot> = None;
             let mut triggered_msg: Option<String> = None;
+            let mut recheck = None;
+            let mut missing_once = false;
             loop {
                 if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
                     aborted_by_user = true;
                     break;
                 }
                 uia_full_snapshots += 1;
-                if let Ok(snap) = self.uia.snapshot_foreground(90).await {
-                    if let Some(hit) = eval_dom_watch_predicate(&spec, &snap, last_snap) {
-                        triggered_msg = Some(hit);
+                if let Ok(snap) = self.uia.snapshot_foreground(WATCH_NODES).await {
+                    if last_snap.is_some_and(|prior| prior.window.hwnd != snap.window.hwnd) {
+                        recheck = Some("Window changed. Resolve the original target again.");
+                        break;
+                    }
+                    let hit = eval_dom_watch_predicate(&spec, &snap, last_snap);
+                    // Pages drop elements for a frame while they redraw.
+                    if hit.is_some() && (!spec.reports_absence(&snap) || missing_once) {
+                        triggered_msg = hit;
                         dom_watch_hit = true;
                         latest = Some(snap);
                         break;
+                    }
+                    missing_once = hit.is_some();
+                    if let Some(expected) = &spec.wait_for_exact {
+                        if latest.as_ref().or(last_snap).is_some_and(|old| new_status_candidate(expected, old, &snap)) {
+                            recheck = Some("New text contains the expected status but no unique exact match. Verify the row and meaning before acting.");
+                            latest = Some(snap);
+                            break;
+                        }
                     }
                     latest = Some(snap);
                 }
@@ -2763,40 +2892,17 @@ impl ToolExecutor {
                 if now >= deadline {
                     break;
                 }
-                let sleep_dur = Duration::from_millis(60).min(deadline - now);
-                if let Some(ref hub) = cancel_hub {
-                    if let Some(ref mut rev_rx) = uia_rev_rx {
-                        tokio::select! {
-                            biased;
-                            _ = hub.cancelled() => {
-                                aborted_by_user = true;
-                                break;
-                            }
-                            _ = rev_rx.changed() => {}
-                            _ = tokio::time::sleep(sleep_dur) => {}
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = hub.cancelled() => {
-                                aborted_by_user = true;
-                                break;
-                            }
-                            _ = tokio::time::sleep(sleep_dur) => {}
-                        }
-                    }
-                } else if let Some(ref mut rev_rx) = uia_rev_rx {
-                    tokio::select! {
-                        _ = rev_rx.changed() => {}
-                        _ = tokio::time::sleep(sleep_dur) => {}
-                    }
-                } else {
-                    tokio::time::sleep(sleep_dur).await;
+                let pause = Duration::from_millis(60).min(deadline - now);
+                if !next_poll(cancel_hub.as_ref(), uia_rev_rx.as_mut(), pause).await {
+                    aborted_by_user = true;
+                    break;
                 }
             }
             let elapsed_ms = started.elapsed().as_millis();
             if aborted_by_user {
                 output = format!("DOM watch cancelled after {elapsed_ms}ms.");
+            } else if let Some(reason) = recheck {
+                output = format!("[WATCH RECHECK after {elapsed_ms}ms] {reason}");
             } else if let Some(hit) = triggered_msg {
                 output = format!("[DOM TRIGGERED in {elapsed_ms}ms]: {hit}");
             } else {
@@ -2873,7 +2979,7 @@ impl ToolExecutor {
                 last_snap.cloned()
             } else {
                 uia_full_snapshots += 1;
-                self.uia.snapshot_foreground(90).await.ok()
+                self.uia.snapshot_foreground(VIEW_NODES).await.ok()
             };
             // Browser navigation and sorting can briefly expose the old results.
             // Recheck locally only when needed (CV already settled normal clicks & waits!).
@@ -2886,6 +2992,7 @@ impl ToolExecutor {
                 || opened_url.contains("sheets.new")
                 || opened_url.contains("slides.new");
             let is_youtube_results = opened_url.contains("youtube.com/results?");
+            #[cfg(not(target_os = "macos"))]
             let launched_app_q = if tool == "open_app" {
                 args.get("app")
                     .and_then(|v| v.as_str())
@@ -2917,6 +3024,9 @@ impl ToolExecutor {
                 let Some(now) = fresh.as_ref() else { break; };
                 let still_self = matches!(tool, "open_url" | "open_app" | "open_path")
                     && buadive_uia::is_self_process(&now.window.process_name);
+                #[cfg(target_os = "macos")]
+                let app_ready = launched_app_q.as_ref().is_none_or(|q| mac_app_matches(&now.window, q));
+                #[cfg(not(target_os = "macos"))]
                 let app_ready = if let Some(ref q) = launched_app_q {
                     let q_key = match q.as_str() {
                         "calc" => "calculator",
@@ -2933,15 +3043,20 @@ impl ToolExecutor {
                 // automatically restore & focus its window instead of wasting 3 LLM turns!
                 if !app_ready && !tried_restore_existing && started.elapsed() >= Duration::from_millis(450) {
                     if let Some(ref q) = launched_app_q {
+                        #[cfg(not(target_os = "macos"))]
                         let q_key = match q.as_str() {
                             "calc" => "calculator",
                             other => other,
                         };
                         if let Ok(wins) = self.uia.list_windows().await {
-                            if let Some(found) = wins.into_iter().find(|w| {
+                            #[cfg(target_os = "macos")]
+                            let found = wins.into_iter().find(|w| mac_app_matches(w, q));
+                            #[cfg(not(target_os = "macos"))]
+                            let found = wins.into_iter().find(|w| {
                                 w.title.to_ascii_lowercase().contains(q_key)
                                     || w.process_name.to_ascii_lowercase().contains(q_key)
-                            }) {
+                            });
+                            if let Some(found) = found {
                                 tried_restore_existing = true;
                                 if found.is_minimized {
                                     let _ = manage_window_hwnd(found.hwnd, WindowAction::Restore);
@@ -2987,7 +3102,7 @@ impl ToolExecutor {
                 if !pending { break; }
                 tokio::time::sleep(Duration::from_millis(65)).await;
                 uia_full_snapshots += 1;
-                fresh = self.uia.snapshot_foreground(90).await.ok();
+                fresh = self.uia.snapshot_foreground(VIEW_NODES).await.ok();
             }
             fresh
         } else {
@@ -3035,6 +3150,7 @@ impl ToolExecutor {
                 | "read_file"
                 | "list_windows"
                 | "inspect"
+                | "read_page"
                 | "screenshot"
                 | "snippet"
                 | "clipboard_read"
@@ -3075,6 +3191,66 @@ impl ToolExecutor {
             attached_image,
             aborted_by_user,
         })
+    }
+
+    /// Waits until the screen reads differently from what the model saw, so
+    /// nothing that changed while it was thinking is missed and no model turn
+    /// is spent while the screen stays the same.
+    async fn watch_screen_change(
+        &self,
+        observed: Option<&UiSnapshot>,
+        observed_is_current: bool,
+        budget: Duration,
+        cancel_hub: Option<&SteeringHub>,
+        mut uia_rev: Option<&mut tokio::sync::watch::Receiver<u64>>,
+    ) -> ScreenWatch {
+        let deadline = Instant::now() + budget;
+        let mut watch = ScreenWatch::default();
+        let observed = observed.filter(|_| observed_is_current);
+        // The model's view was captured at VIEW_NODES: a different size would
+        // report text as appearing or disappearing.
+        let mut baseline = observed.cloned();
+        let mut readings = crate::settle::Readings::default();
+        // A difference must be seen twice, so a page caught mid-render does not count.
+        let mut seen = false;
+        loop {
+            if cancel_hub.is_some_and(SteeringHub::is_cancelled) {
+                watch.cancelled = true;
+                break;
+            }
+            watch.snapshots += 1;
+            if let Ok(snap) = self.uia.snapshot_foreground(VIEW_NODES).await {
+                match baseline.as_ref() {
+                    None => baseline = Some(snap.clone()),
+                    Some(before) => {
+                        if crate::settle::screen_changes_ignoring_counters(before, &snap).is_some() {
+                            if seen {
+                                watch.changes = crate::settle::screen_changes(before, &snap);
+                            }
+                            seen = true;
+                        } else {
+                            seen = false;
+                            let numbers = crate::settle::number_changes(before, &snap);
+                            watch.changes = readings.settled(numbers, Instant::now(), COUNTER_HOLD);
+                        }
+                    }
+                }
+                watch.latest = Some(snap);
+                if watch.changes.is_some() {
+                    break;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let pause = Duration::from_millis(if seen { 80 } else { 200 }).min(deadline - now);
+            if !next_poll(cancel_hub, uia_rev.as_deref_mut(), pause).await {
+                watch.cancelled = true;
+                break;
+            }
+        }
+        watch
     }
 
     pub fn focus_hwnd(&self, hwnd: isize) -> Result<()> {
@@ -3351,6 +3527,7 @@ const GENERIC_APP_WORDS: &[&str] = &[
 /// Keys identifying the windows of `app_query`: its significant words plus the
 /// desktop entry's executable stem (`Firefox ESR Web Browser` →
 /// `firefox-esr.desktop` → `firefox-esr`, `firefox`).
+#[cfg(not(target_os = "macos"))]
 fn app_window_keys(app_query: &str, apps: &AppCatalog) -> Vec<String> {
     let launch_target = apps
         .search(Some(app_query), 1)
@@ -3383,6 +3560,19 @@ fn push_app_window_key(keys: &mut Vec<String>, word: &str) {
     keys.push(key);
 }
 
+// Core Graphics reports the owner separately. A document title cannot identify an app.
+#[cfg(target_os = "macos")]
+fn mac_app_matches(w: &WindowInfo, &(name, full): &(&str, &str)) -> bool {
+    let owner = w.process_name.trim();
+    if owner.is_empty() || !u32::try_from(w.hwnd).is_ok_and(|id| id != 0) || buadive_uia::is_self_window(w) {
+        return false;
+    }
+    owner.eq_ignore_ascii_case(name) || owner.eq_ignore_ascii_case(full)
+        || (name.eq_ignore_ascii_case("Visual Studio Code") && owner.eq_ignore_ascii_case("Code"))
+        || (name.eq_ignore_ascii_case("OBS Studio") && owner.eq_ignore_ascii_case("OBS"))
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
 fn window_matches_app(window: &WindowInfo, keys: &[String]) -> bool {
     if keys.is_empty() || window.title.trim().is_empty() {
         return false;
@@ -4451,9 +4641,80 @@ struct DomWatchSpec {
     watch_name: Option<String>,
     watch_text: Option<String>,
     current_value: Option<String>,
+    /// The watched element as the model saw it. `eN` ids are renumbered on every snapshot.
+    anchor: Option<WatchAnchor>,
+    /// What the watched element and everything inside it said then.
+    content: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct WatchAnchor {
+    role: String,
+    name: String,
+    automation_id: String,
+    center: (i32, i32),
+}
+
+impl WatchAnchor {
+    fn of(node: &UiNode) -> Self {
+        Self {
+            role: node.role.clone(),
+            name: node.name.clone(),
+            automation_id: node.automation_id.clone(),
+            center: node.center(),
+        }
+    }
+
+    fn find<'a>(&self, snap: &'a UiSnapshot) -> Option<&'a UiNode> {
+        let distance = |n: &UiNode| {
+            let (x, y) = n.center();
+            (x - self.center.0).abs() + (y - self.center.1).abs()
+        };
+        let same = |n: &&UiNode| {
+            n.role == self.role
+                && if self.automation_id.is_empty() {
+                    n.name == self.name
+                } else {
+                    n.automation_id == self.automation_id
+                }
+        };
+        snap.nodes.iter().filter(same).min_by_key(|n| distance(n)).or_else(|| {
+            // A status line renames itself when it changes, so take what sits where it was.
+            snap.nodes
+                .iter()
+                .filter(|n| n.role == self.role && distance(n) <= 24)
+                .min_by_key(|n| distance(n))
+        })
+    }
+}
+
+/// The element and the labels drawn inside it, without running clocks. A panel
+/// keeps its own name when its text changes, so its name alone says nothing.
+fn watched_content(snap: &UiSnapshot, target: &UiNode) -> Vec<String> {
+    let line = |n: &UiNode| crate::settle::without_ticks(&node_state_signature(n));
+    let mut lines = vec![line(target)];
+    lines.extend(
+        snap.nodes
+            .iter()
+            .filter(|n| {
+                let (x, y) = n.center();
+                n.id != target.id && n.rect.area() < target.rect.area() && target.rect.contains_point(x, y)
+            })
+            .map(line),
+    );
+    lines
 }
 
 impl DomWatchSpec {
+    /// Whether a hit on this snapshot would rest on something not being there.
+    fn reports_absence(&self, snap: &UiSnapshot) -> bool {
+        self.wait_gone.is_some()
+            || (self.wait_for.is_none()
+                && self.wait_for_exact.is_none()
+                && self.wait_for_button.is_none()
+                && self.anchor.as_ref().is_some_and(|anchor| anchor.find(snap).is_none()))
+    }
+
     fn describe(&self) -> String {
         if let Some(ref s) = self.wait_for_exact {
             return format!("exact status '{s}'");
@@ -4511,39 +4772,145 @@ fn text_matches_needle(haystack: &str, needle: &str) -> bool {
     h.contains(&n)
 }
 
+/// A plain wait this long is waiting for something to happen, not for an
+/// animation to settle.
+const CHANGE_WATCH_MIN_MS: u64 = 3000;
+/// Watches read further down a page than a planning snapshot does.
+const WATCH_NODES: usize = 300;
+
+/// Controls and text the planner sees. At 90, text past the 57th node was
+/// dropped, so new chat lines and pager buttons never reached it.
+pub(crate) const VIEW_NODES: usize = 160;
+/// How long a change in bare numbers alone must hold, since counters tick each second.
+const COUNTER_HOLD: Duration = Duration::from_millis(1300);
+
+#[derive(Default)]
+struct ScreenWatch {
+    changes: Option<String>,
+    latest: Option<UiSnapshot>,
+    cancelled: bool,
+    snapshots: usize,
+}
+
+/// Sleeps one poll interval, or less when UI Automation reports a change.
+/// Returns false when the user cancelled.
+async fn next_poll(
+    cancel_hub: Option<&SteeringHub>,
+    uia_rev: Option<&mut tokio::sync::watch::Receiver<u64>>,
+    pause: Duration,
+) -> bool {
+    let woken = async {
+        match uia_rev {
+            Some(rev) => tokio::select! {
+                _ = rev.changed() => {}
+                _ = tokio::time::sleep(pause) => {}
+            },
+            None => tokio::time::sleep(pause).await,
+        }
+    };
+    match cancel_hub {
+        Some(hub) => tokio::select! {
+            biased;
+            _ = hub.cancelled() => false,
+            _ = woken => true,
+        },
+        None => {
+            woken.await;
+            true
+        }
+    }
+}
+
+/// Page text as the planner reads it: non-empty lines without image placeholders
+/// or immediate repeats. With `find`, only the matching lines and two around each.
+fn page_excerpt(text: &str, find: Option<&str>, max_chars: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.replace(['\u{fffc}', '\u{200b}'], " ");
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !line.is_empty() && lines.last() != Some(&line) {
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        return "This page has no readable text. Use screenshot.".into();
+    }
+    let shown = match find {
+        None => lines.join("\n"),
+        Some(query) => {
+            let query = query.to_lowercase();
+            let lower: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+            let matching = |needles: &[&str]| -> Vec<usize> {
+                (0..lines.len()).filter(|&i| needles.iter().any(|n| lower[i].contains(n))).collect()
+            };
+            let mut hits = matching(&[query.as_str()]);
+            if hits.is_empty() {
+                let words: Vec<&str> = query.split_whitespace().filter(|w| w.len() >= 3).collect();
+                hits = matching(&words);
+            }
+            if hits.is_empty() {
+                return format!("No line of this page mentions \"{query}\". Call read_page without find to read it all.");
+            }
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for i in hits {
+                let (from, to) = (i.saturating_sub(2), (i + 3).min(lines.len()));
+                match ranges.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = to,
+                    _ => ranges.push((from, to)),
+                }
+            }
+            ranges.iter().map(|&(from, to)| lines[from..to].join("\n")).collect::<Vec<_>>().join("\n…\n")
+        }
+    };
+    let total = shown.chars().count();
+    if total <= max_chars {
+        return format!("[PAGE TEXT, including off-screen content]\n{shown}");
+    }
+    let cut: String = shown.chars().take(max_chars).collect();
+    format!("[PAGE TEXT, including off-screen content; cut at {max_chars} of {total} chars, narrow it with find]\n{cut}")
+}
+
+/// A document or address bar URL names the page, not something shown on it.
+fn is_url(value: &str) -> bool {
+    let v = value.trim();
+    !v.contains(char::is_whitespace)
+        && (v.contains("://")
+            || v.starts_with("about:")
+            || v.starts_with("file:")
+            // Address bars usually drop the scheme: "127.0.0.1:8080/page".
+            || v.split_once('/').is_some_and(|(host, _)| host.contains(['.', ':'])))
+}
+
+/// Whether `part` shows up on the node. A URL only counts for a needle that is
+/// itself part of an address, and a developer id only for a control with no
+/// visible name, which is the one case where the model is shown that id.
+fn node_shows(node: &UiNode, part: &str, skip_value: bool) -> bool {
+    text_matches_needle(&node.name, part)
+        || (!skip_value
+            && node.value.as_deref().is_some_and(|v| {
+                (!is_url(v) || part.contains(['/', '.'])) && text_matches_needle(v, part)
+            }))
+        || (node.name.is_empty() && text_matches_needle(&node.automation_id, part))
+}
+
 /// For `wait_for` (appear), skip matching the typed `value` of a focused `edit` input so
 /// `type_text("Siam") -> wait(wait_for="Siam")` waits for real search results rather than
 /// immediately matching the search input box itself! Still matches `edit.name` (e.g. "Your answer").
 fn node_matches_wait_for(node: &UiNode, spec_pattern: &str) -> Option<String> {
     let ignore_value = node.role == "edit" && node.has_focus;
-    for part in spec_pattern.split('|').map(str::trim).filter(|s| !s.is_empty()) {
-        if text_matches_needle(&node.name, part)
-            || (!ignore_value
-                && node
-                    .value
-                    .as_deref()
-                    .is_some_and(|v| text_matches_needle(v, part)))
-            || text_matches_needle(&node.automation_id, part)
-        {
-            return Some(part.to_string());
-        }
-    }
-    None
+    spec_pattern
+        .split('|')
+        .map(str::trim)
+        .find(|part| !part.is_empty() && node_shows(node, part, ignore_value))
+        .map(str::to_string)
 }
 
 fn node_matches_any_needle(node: &UiNode, spec_pattern: &str) -> Option<String> {
-    for part in spec_pattern.split('|').map(str::trim).filter(|s| !s.is_empty()) {
-        if text_matches_needle(&node.name, part)
-            || node
-                .value
-                .as_deref()
-                .is_some_and(|v| text_matches_needle(v, part))
-            || text_matches_needle(&node.automation_id, part)
-        {
-            return Some(part.to_string());
-        }
-    }
-    None
+    spec_pattern
+        .split('|')
+        .map(str::trim)
+        .find(|part| !part.is_empty() && node_shows(node, part, false))
+        .map(str::to_string)
 }
 
 fn node_matches_substring(node: &UiNode, needle_low: &str) -> bool {
@@ -4647,12 +5014,17 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
         return None;
     }
 
-    // If caller passed watch_id/watch_name without explicit current_value, snapshot its current
-    // text/value/state from `last_snap` automatically!
-    if current_value.is_none() && (watch_id.is_some() || watch_name.is_some()) {
-        if let Some(node) = last_snap.and_then(|s| s.find_node(watch_id.as_deref(), watch_name.as_deref())) {
-            current_value = Some(node_state_signature(node));
-        }
+    // If caller passed watch_id/watch_name, remember the element the model meant and, unless
+    // it named the value to leave, what the element says right now.
+    let watched = last_snap
+        .filter(|_| watch_id.is_some() || watch_name.is_some())
+        .and_then(|s| Some((s, s.find_node(watch_id.as_deref(), watch_name.as_deref())?)));
+    let anchor = watched.map(|(_, node)| WatchAnchor::of(node));
+    let content = watched
+        .filter(|_| current_value.is_none())
+        .map(|(s, node)| watched_content(s, node));
+    if current_value.is_none() {
+        current_value = watched.map(|(_, node)| node_state_signature(node));
     }
 
     Some(DomWatchSpec {
@@ -4664,6 +5036,8 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
         watch_name,
         watch_text,
         current_value,
+        anchor,
+        content,
     })
 }
 
@@ -4675,6 +5049,17 @@ pub(crate) fn enabled_button<'a>(snap: &'a UiSnapshot, alternatives: &str) -> Op
     });
     let first = candidates.next()?;
     candidates.next().is_none().then_some(first)
+}
+
+/// Return an observation early, never a positive trigger. Dynamic labels can
+/// include subject, timestamp and status in a single accessibility node.
+fn new_status_candidate(expected: &str, before: &UiSnapshot, after: &UiSnapshot) -> bool {
+    let matches = |node: &UiNode| {
+        !node.is_protected && matches!(node.role.as_str(), "text" | "status" | "label" | "item")
+            && (text_matches_needle(&node.name, expected)
+                || node.value.as_deref().is_some_and(|s| text_matches_needle(s, expected)))
+    };
+    after.nodes.iter().any(matches) && !before.nodes.iter().any(matches)
 }
 
 /// Evaluates a semantic parsed-DOM watch condition against a live `UiSnapshot`.
@@ -4711,6 +5096,16 @@ fn eval_dom_watch_predicate(
                     "Element matching '{matched}' appeared: {} {} \"{}\"",
                     node.id, node.role, node.name
                 ));
+            }
+        }
+        // A phrase can span nodes, such as a name followed by its status.
+        let phrases = || needle.split('|').map(str::trim).filter(|p| p.contains(' '));
+        if phrases().next().is_some() {
+            for run in snap.nodes.windows(2).filter(|run| !run.iter().any(|n| n.is_protected)) {
+                let joined = format!("{} {}", run[0].name.trim(), run[1].name.trim());
+                if let Some(part) = phrases().find(|p| text_matches_needle(&joined, p)) {
+                    return Some(format!("Text matching '{part}' appeared: \"{joined}\""));
+                }
             }
         }
         return None;
@@ -4770,7 +5165,27 @@ fn eval_dom_watch_predicate(
     }
 
     // Element value/text/state change watch (`watch_id` / `watch_name` + `current_value`)
-    let target_node = snap.find_node(spec.watch_id.as_deref(), spec.watch_name.as_deref());
+    let target_node = match &spec.anchor {
+        Some(anchor) => anchor.find(snap),
+        None => snap.find_node(spec.watch_id.as_deref(), spec.watch_name.as_deref()),
+    };
+    if let (Some(node), Some(before)) = (target_node, &spec.content) {
+        let now = watched_content(snap, node);
+        return (now != *before).then(|| {
+            let fresh: Vec<&str> = now
+                .iter()
+                .filter(|line| !before.contains(line))
+                .map(|line| line.trim_end_matches('|'))
+                .take(4)
+                .collect();
+            format!(
+                "Watched {} \"{}\" changed. Now: {}",
+                node.role,
+                node.name,
+                if fresh.is_empty() { "some of its text is gone".into() } else { fresh.join("; ") }
+            )
+        });
+    }
     match (target_node, spec.current_value.as_deref()) {
         (Some(node), Some(cur)) => {
             let cur_low = cur.trim().to_ascii_lowercase();
@@ -5301,6 +5716,15 @@ mod tests {
             assert!(eval_dom_watch_predicate(&gate, &board, Some(&initial)).is_none());
         }
 
+        let mut old = UiSnapshot::default();
+        old.nodes.push(mk_node("e1", "text", "Build 12: running", None));
+        let mut new = old.clone();
+        new.nodes[0].name = "Build 12: not ready".into();
+        assert!(new_status_candidate("ready", &old, &new));
+        assert!(!new_status_candidate("ready", &new, &new));
+        let gate = parse_dom_watch_spec(&serde_json::json!({"wait_for_exact":"ready"}), None).unwrap();
+        assert!(eval_dom_watch_predicate(&gate, &new, Some(&old)).is_none());
+
         let mut round = UiSnapshot::default();
         let alternatives = serde_json::json!({"wait_for_button":["DESCEND ▼","SURFACE ▲"]});
         let spec = parse_dom_watch_spec(&alternatives, None).unwrap();
@@ -5312,6 +5736,15 @@ mod tests {
         assert!(eval_dom_watch_predicate(&spec, &round, None).unwrap().contains("e3"));
         round.nodes[1].is_enabled = true;
         assert!(eval_dom_watch_predicate(&spec, &round, None).is_none());
+
+        // A phrase split across nodes, a name then its status, still matches.
+        let mut row = UiSnapshot::default();
+        row.nodes.push(mk_node("e1", "text", "Samir Farah", None));
+        row.nodes.push(mk_node("e2", "text", "Declined", None));
+        let declined = parse_dom_watch_spec(&serde_json::json!({"wait_for":"Samir Farah declined"}), None).unwrap();
+        assert!(eval_dom_watch_predicate(&declined, &row, None).is_some());
+        row.nodes[1].name = "Pending".into();
+        assert!(eval_dom_watch_predicate(&declined, &row, None).is_none());
 
         // 1. wait_for: triggers exact moment "DESCEND" button appears
         let mut s1 = UiSnapshot::default();
@@ -5368,6 +5801,73 @@ mod tests {
         )
         .unwrap();
         assert!(eval_dom_watch_predicate(&spec_multi, &sf_snap, Some(&s1)).is_some());
+    }
+
+    #[test]
+    fn page_excerpt_keeps_matching_lines_with_their_surroundings() {
+        let text = "Orders\nOrders\n\u{fffc}\nNotes\nWindow 12:00 - 14:00\nReplaces 15:00 - 18:00\nFooter A\nFooter B\nFooter C\nFooter D\nHelp\nContact";
+        let all = page_excerpt(text, None, 4000);
+        assert!(all.starts_with("[PAGE TEXT") && all.contains("Orders\nNotes"), "{all}");
+        let found = page_excerpt(text, Some("window 12"), 4000);
+        assert!(found.contains("Notes\nWindow 12:00 - 14:00\nReplaces") && !found.contains("Footer C"), "{found}");
+        assert!(page_excerpt(text, Some("Contact details"), 4000).contains("Help\nContact"));
+        assert!(page_excerpt(text, Some("zebra"), 4000).starts_with("No line"));
+        assert!(page_excerpt(text, None, 10).contains("narrow it with find"));
+    }
+
+    #[test]
+    fn watches_read_what_the_page_shows_and_follow_renumbered_elements() {
+        let at = |id: &str, role: &str, name: &str, rect: (i32, i32, i32, i32)| UiNode {
+            id: id.into(),
+            role: role.into(),
+            name: name.into(),
+            rect: Rect { left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 },
+            is_enabled: true,
+            ..Default::default()
+        };
+        let watch = |args: serde_json::Value, snap: &UiSnapshot| parse_dom_watch_spec(&args, Some(snap)).unwrap();
+
+        // The page address mentions the event; the page does not yet.
+        let mut page = UiSnapshot::default();
+        let mut doc = at("e1", "doc", "Shop scene", (0, 0, 800, 600));
+        doc.value = Some("127.0.0.1:15091/rt_cue_at_the_door_a?episode=1".into());
+        page.nodes.push(doc);
+        let door = watch(serde_json::json!({"wait_for":"door"}), &page);
+        assert!(eval_dom_watch_predicate(&door, &page, Some(&page)).is_none());
+        let route = watch(serde_json::json!({"wait_for":"/rt_cue_at_the_door_a"}), &page);
+        assert!(eval_dom_watch_predicate(&route, &page, Some(&page)).is_some());
+
+        // A relay panel keeps its own name while its lines and ids change.
+        page.nodes.push(at("e2", "group", "Booth relay", (500, 0, 800, 200)));
+        page.nodes.push(at("e3", "text", "Stage: 0:12", (520, 20, 700, 40)));
+        let relay = watch(serde_json::json!({"watch_name":"Booth relay","until_change":true}), &page);
+        let mut later = page.clone();
+        later.nodes[1].id = "e9".into();
+        later.nodes[2].name = "Stage: 0:13".into();
+        assert!(eval_dom_watch_predicate(&relay, &later, Some(&page)).is_none(), "a clock is not news");
+        later.nodes.push(at("e10", "text", "The shop door opens.", (520, 50, 700, 70)));
+        let hit = eval_dom_watch_predicate(&relay, &later, Some(&page)).unwrap();
+        assert!(hit.contains("The shop door opens."), "{hit}");
+        assert!(!relay.reports_absence(&later));
+
+        // `e3` now names a different element; the watch still follows the text it was given.
+        let score = watch(serde_json::json!({"watch_id":"e3","current_value":"Stage: 0:12"}), &page);
+        let mut shuffled = page.clone();
+        shuffled.nodes[2].id = "e4".into();
+        shuffled.nodes.push(at("e3", "btn", "GO", (0, 500, 60, 560)));
+        assert!(eval_dom_watch_predicate(&score, &shuffled, Some(&page)).is_none());
+
+        // A developer id only counts for a control shown by that id.
+        let mut ids = UiSnapshot::default();
+        let mut button = at("e1", "btn", "Save", (0, 0, 10, 10));
+        button.automation_id = "open-door".into();
+        ids.nodes.push(button);
+        let by_id = watch(serde_json::json!({"wait_for":"door"}), &ids);
+        assert!(eval_dom_watch_predicate(&by_id, &ids, Some(&ids)).is_none());
+        ids.nodes[0].name.clear();
+        assert!(eval_dom_watch_predicate(&by_id, &ids, Some(&ids)).is_some());
+        let gone = watch(serde_json::json!({"wait_gone":"Spinner"}), &ids);
+        assert!(gone.reports_absence(&ids));
     }
 
     #[test]
@@ -5584,31 +6084,45 @@ fn compute_foveated_crop(
     (left, top, left + cw, top + ch)
 }
 
+/// Where to search for a visual target: the element named by `"in"`, else the game, video
+/// or canvas the page is mostly made of. `None` searches the whole window.
+fn visual_area(args: &Value, snap: Option<&UiSnapshot>) -> Option<buadive_uia::Rect> {
+    let snap = snap?;
+    let within = args.get("in").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    within
+        .and_then(|key| snap.find_node(Some(key), Some(key)))
+        .map(|n| n.rect)
+        .filter(|r| r.width() >= 64 && r.height() >= 64)
+        .or_else(|| crate::harness::media_region(snap))
+}
+
 /// Two-stage foveated local visual grounding via `Dive-Vision-0.8B` (Skydive-style local hands):
-/// 1. Stage 1 (Coarse): captures a crisp `480p` foreground window frame and locates coarse `(cx, cy)`.
-/// 2. Stage 2 (1:1 Native Zoom): captures a crisp `448x448` lossless-scale region centered on `(cx, cy)`
-///    (when the window is larger than 560px) and refines `(fx, fy)` for sub-5px click/highlight accuracy!
+/// 1. Stage 1 (Coarse): captures a `480p` frame of `area` (default: the foreground window)
+///    and locates coarse `(cx, cy)`.
+/// 2. Stage 2 (1:1 Native Zoom): captures a `448x448` native-pixel region centered on `(cx, cy)`
+///    when the searched area is large, and refines `(fx, fy)`.
 async fn ground_visual_foveated(
     desc: &str,
-    hint_rect: Option<(i32, i32, i32, i32)>,
+    area: Option<buadive_uia::Rect>,
 ) -> Option<((i32, i32), u64, bool)> {
-    let shot = tokio::task::spawn_blocking(|| {
-        capture_screenshot(ScreenResolution::P480, ScreenshotScope::Window, &[])
+    let scope = area.map_or(ScreenshotScope::Window, |r| ScreenshotScope::Region {
+        left: r.left,
+        top: r.top,
+        width: r.width(),
+        height: r.height(),
+    });
+    let shot = tokio::task::spawn_blocking(move || {
+        capture_screenshot(ScreenResolution::P480, scope, &[])
     })
     .await
     .ok()?
     .ok()?;
-    let win_rect = (
+    let effective_rect = (
         shot.orig_left,
         shot.orig_top,
         shot.orig_left + shot.orig_width,
         shot.orig_top + shot.orig_height,
     );
-    let effective_rect = if shot.orig_width > 0 && shot.orig_height > 0 {
-        win_rect
-    } else {
-        hint_rect?
-    };
     let (coarse_pt, ms1) = tokio::time::timeout(
         Duration::from_millis(4000),
         buadive_providers::shared_onejev().locate_visual_point(
@@ -5669,6 +6183,32 @@ fn foveated_crop_clamps_to_negative_multi_monitor_and_edge_bounds() {
     // Center point: exact 448x448 tile around center
     let mid = compute_foveated_crop((2880, -540), mon, 448);
     assert_eq!(mid, (2656, -764, 3104, -316));
+}
+
+/// The one enabled, unprotected control named exactly `label`, if there is only one.
+fn only_exact_match(found: Vec<UiNode>, label: &str) -> Option<UiNode> {
+    let mut exact = found.into_iter().filter(|n| {
+        n.is_enabled
+            && !n.is_protected
+            && !n.rect.is_empty()
+            && n.name.trim().eq_ignore_ascii_case(label)
+    });
+    let first = exact.next()?;
+    exact.next().is_none().then_some(first)
+}
+
+#[test]
+fn a_looked_up_control_must_match_exactly_and_uniquely() {
+    let node = |name: &str, is_enabled: bool| UiNode {
+        name: name.into(),
+        is_enabled,
+        rect: buadive_uia::Rect { left: 0, top: 0, right: 10, bottom: 10 },
+        ..Default::default()
+    };
+    let found = |nodes: Vec<UiNode>| only_exact_match(nodes, "Next page").map(|n| n.name);
+    assert_eq!(found(vec![node("Next page of orders", true), node("Next Page", true)]).as_deref(), Some("Next Page"));
+    assert_eq!(found(vec![node("Next page", true), node("Next page", true)]), None);
+    assert_eq!(found(vec![node("Next page", false)]), None);
 }
 
 // A scrollable document is interactive in UIA, but its center is unrelated
@@ -5738,6 +6278,47 @@ fn independent_click_respects_hit_bounds_and_protection() {
     nodes[1].rect.right = 40;
     nodes[1].is_protected = true;
     assert!(independent_target(&nodes, 20, 30).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn open_app_mac_owner() {
+    for (query, owner, title, hwnd, expected) in [
+        ("Dia", "BUAMediaProbe", "Blender Manual", 1, false),
+        ("Blender", "BUAMediaProbe", "Blender Manual", 1, false),
+        ("Slack", "BUAMediaProbe", "Blender Manual", 1, false),
+        ("Dia", "Dia", "Schedule", 1, true),
+        ("Files.app", "Files", "", 1, true),
+        ("Files.app", "Finder", "", 1, false),
+        ("files", "Finder", "", 1, true),
+        ("Dia.app", "Dia", "", 1, true),
+        ("Dia", "Obsidian", "Dia", 1, false),
+        ("OBS Studio", "OBS", "", 1, true),
+        ("VS Code", "Visual Studio Code", "", 1, true),
+        ("Dia", "Dia Helper", "Schedule", 1, false),
+        ("Dia", "MyDia", "Schedule", 1, false),
+        ("Blender", "", "Blender", 1, false),
+        ("Slack", "Slack", "", 1, true),
+        ("Slack", "Slack", "Schedule", 0, false),
+        ("Slack", "Slack", "Schedule", -1, false),
+        ("Slack", "Slack", "Schedule", u32::MAX as isize + 1, false),
+        ("Slack", "Slack", "BUADive Cursor", 1, false),
+        ("Chrome", "Google Chrome", "Schedule", 1, true),
+        ("Google Chrome.app", " Google Chrome ", "", 1, true),
+        ("vs code", "Code", "Schedule", 1, true),
+        ("calc", "Calculator", "Schedule", 1, true),
+        ("wt", "Terminal", "Schedule", 1, true),
+        ("msedge", "Microsoft Edge", "Schedule", 1, true),
+        ("Teams", "Microsoft Teams", "Schedule", 1, true),
+        ("OBS", "OBS Studio", "Schedule", 1, true),
+        ("Brave", "Brave Browser", "Schedule", 1, true),
+    ] {
+        let w = WindowInfo {
+            hwnd, process_name: owner.into(), title: title.into(), ..Default::default()
+        };
+        let request = AppCatalog::default().macos_open_app(query).unwrap();
+        assert_eq!(mac_app_matches(&w, &request.names().unwrap()), expected, "{query}: {w:?}");
+    }
 }
 
 #[test]

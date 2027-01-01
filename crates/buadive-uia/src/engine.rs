@@ -39,6 +39,11 @@ enum UiaCommand {
         element_id: String,
         reply: oneshot::Sender<Result<Vec<String>>>,
     },
+    ReadPage {
+        hwnd: isize,
+        max_chars: usize,
+        reply: oneshot::Sender<Result<String>>,
+    },
     QueryFocused {
         reply: oneshot::Sender<Result<Option<UiNode>>>,
     },
@@ -154,6 +159,9 @@ impl UiaEngine {
                         UiaCommand::ReadTextRows { element_id, reply } => {
                             let _ = reply.send(backend.read_text_rows(&element_id));
                         }
+                        UiaCommand::ReadPage { hwnd, max_chars, reply } => {
+                            let _ = reply.send(backend.read_page(hwnd, max_chars));
+                        }
                         UiaCommand::QueryFocused { reply } => {
                             let _ = reply.send(backend.query_focused());
                         }
@@ -248,6 +256,14 @@ impl UiaEngine {
         self.tx.send(UiaCommand::ReadTextRows { element_id, reply })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "read_text_rows", Duration::from_millis(2500)).await
+    }
+
+    /// The whole text of window `hwnd` (`0` = foreground), including what is scrolled out of view.
+    pub async fn read_page(&self, hwnd: isize, max_chars: usize) -> Result<String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(UiaCommand::ReadPage { hwnd, max_chars, reply })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "read_page", Duration::from_millis(4000)).await
     }
 
     /// Instant O(1) query for the currently keyboard-focused control across Windows.

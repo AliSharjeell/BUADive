@@ -1,3 +1,4 @@
+// not Bend: upstream BUADive voice capture and its tests are written in Rust.
 use buadive_core::SteerSignal;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,6 +24,7 @@ pub struct IncrementalWordSteerer {
     has_started: bool,
     revision: u64,
     prepared_emitted: bool,
+    emitted_unspaced: bool,
 }
 
 /// Complete final utterance result carrying the strictly monotonic revision allocated
@@ -80,6 +82,7 @@ impl IncrementalWordSteerer {
             has_started: false,
             revision: 0,
             prepared_emitted: false,
+            emitted_unspaced: false,
         }
     }
 
@@ -90,6 +93,7 @@ impl IncrementalWordSteerer {
         self.has_started = false;
         self.revision = 0;
         self.prepared_emitted = false;
+        self.emitted_unspaced = false;
     }
 
     pub fn revision(&self) -> u64 {
@@ -118,9 +122,18 @@ impl IncrementalWordSteerer {
     /// - "Wait" / "Actually..." -> Hold pending action
     /// - "Uh, can you..." -> PrepareSession once per utterance (0 planning turns!)
     /// - Complete 2-word local commands ("Open Calculator ", "Scroll down.") -> dispatch early!
+    /// - Unspaced Chinese local commands wait for sentence punctuation or an exact repeat.
     /// - Ordinary speech -> stride (~3 words) with clean revision numbering.
     pub fn on_partial_adaptive(&mut self, raw_text: &str, require_word_boundary: bool) -> (SteerDecision, SteerSignal) {
         let trimmed = raw_text.trim();
+        // A hold, correction or other early return must break agreement too.
+        if !self.has_started
+            && let [previous] = self.prev_hypothesis_words.as_slice()
+            && previous != trimmed
+            && buadive_core::chinese::has_chinese(previous)
+        {
+            self.prev_hypothesis_words.clear();
+        }
         if trimmed.is_empty() {
             return (SteerDecision::None, SteerSignal::Speech);
         }
@@ -145,12 +158,17 @@ impl IncrementalWordSteerer {
                 return (SteerDecision::None, SteerSignal::PrepareSession);
             }
             SteerSignal::DirectLocal if !self.has_started => {
-                let has_boundary = raw_text.ends_with(char::is_whitespace)
-                    || raw_text.ends_with(['.', '!', '?', ',']);
                 let words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
-                let agreed_twice = !words.is_empty()
-                    && normalized_tokens_eq(&words, &self.prev_hypothesis_words);
-                if (has_boundary || agreed_twice) && words.len() >= 2 && words.len() < self.stride {
+                let ready = if words.len() == 1 {
+                    unspaced_chinese_form(trimmed, words == self.prev_hypothesis_words)
+                } else {
+                    words.len() < self.stride
+                        && (raw_text.ends_with(char::is_whitespace)
+                            || raw_text.ends_with(['.', '!', '?', ','])
+                            || normalized_tokens_eq(&words, &self.prev_hypothesis_words))
+                };
+                if ready {
+                    self.emitted_unspaced = words.len() == 1;
                     self.prev_hypothesis_words = words.clone();
                     self.stable_prefix_words = words.clone();
                     self.last_steered_words = words.clone();
@@ -171,6 +189,11 @@ impl IncrementalWordSteerer {
             _ => {}
         }
 
+        // A longer Chinese hypothesis is still one token. Don't dispatch an
+        // arbitrary replacement as a same-length revision; wait for the final.
+        if self.emitted_unspaced {
+            return (SteerDecision::None, signal);
+        }
         let decision = self.on_partial(raw_text, require_word_boundary);
         if matches!(decision, SteerDecision::EmitPartial { .. }) {
             self.revision += 1;
@@ -396,8 +419,29 @@ impl IncrementalWordSteerer {
     }
 }
 
+// Only alongside DirectLocal. Check the original spelling: the Chinese matcher
+// deliberately strips quotes, commas and other punctuation for final speech.
+pub(crate) fn unspaced_chinese_form(raw: &str, repeated: bool) -> bool {
+    let body = match raw.strip_suffix(['。', '！', '.', '!']) {
+        Some(body) => body,
+        None if repeated => raw,
+        None => return false,
+    };
+    // Some otherwise valid targets have side effects (open docs creates a
+    // document). Never navigate to a site or split an app name from a partial.
+    let command = body.strip_prefix("请").unwrap_or(body);
+    let command = command.strip_prefix("帮我").unwrap_or(command);
+    matches!(command.to_ascii_lowercase().as_str(),
+        "打开计算器" | "启动计算器" | "打开calculator" | "打开calc"
+        | "打開計算機" | "開啟計算機" | "打開計算器" | "開啟計算器"
+        | "往上滑" | "往下滑" | "往左滑" | "往右滑"
+        | "向上滑" | "向下滑" | "向上滚动" | "向下滚动"
+    ) && !buadive_core::app_command::may_become(raw)
+}
+
 fn norm_token(w: &str) -> String {
     w.trim()
+        .trim_end_matches(['。', '！'])
         .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '“' | '”'))
         .replace('’', "'")
         .to_ascii_lowercase()
@@ -503,7 +547,12 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         .trim_end_matches(['.', '!', '?', ','])
         .to_ascii_lowercase()
         .replace('’', "'");
-    let translated = buadive_core::to_english(&clean);
+    // Preserve the original question marks and quotes for the Chinese matcher.
+    let translated = if buadive_core::chinese::has_chinese(raw) {
+        buadive_core::to_english(raw)
+    } else {
+        buadive_core::to_english(&clean)
+    };
     let clean = translated.as_deref().unwrap_or(&clean);
     let text = clean.strip_prefix("please ").unwrap_or(clean).trim();
 
@@ -1454,6 +1503,66 @@ mod tests {
             ("সংগীত থামাও", SteerSignal::Speech),
         ] {
             assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+    }
+
+    #[test]
+    fn unspaced_chinese_actions_keep_the_original_transcript() {
+        // 往下滑 is shared by Traditional and Simplified Chinese.
+        for text in ["打開計算機。", "開啟計算機！", "打开计算器。", "往下滑！", "请帮我打开Calc。", "向上滚动!"] {
+            let mut s = IncrementalWordSteerer::new(3);
+            let (decision, signal) = s.on_partial_adaptive(text, true);
+            assert_eq!(signal, SteerSignal::DirectLocal);
+            assert_eq!(decision, SteerDecision::EmitPartial {
+                full: text.into(), delta: text.into(), word_count: 1, is_initial: true,
+            });
+            assert_eq!(s.stable_prefix(), text);
+            assert!(s.provisional_tail().is_empty());
+            assert_eq!(s.on_partial_adaptive(text, true).0, SteerDecision::None);
+            let fin = s.finalize_utterance(text).unwrap();
+            assert_eq!(fin.revision, 2);
+            assert!(!fin.text_changed && !fin.is_initial && fin.delta.is_none());
+        }
+    }
+
+    #[test]
+    fn unspaced_chinese_needs_consecutive_agreement_without_a_sentence_end() {
+        let mut s = IncrementalWordSteerer::new(3);
+        for text in ["打开计", "打开计算器 ", "不要打开计算器", "打开计算器", "打开Calc"] {
+            assert_eq!(s.on_partial_adaptive(text, false).0, SteerDecision::None, "{text}");
+        }
+        assert!(matches!(s.on_partial_adaptive("打开Calc", false).0,
+            SteerDecision::EmitPartial { full, .. } if full == "打开Calc"));
+        let fin = s.finalize_utterance("打开Calc。").unwrap();
+        assert!(!fin.text_changed && fin.delta.is_none());
+
+        assert!(matches!(s.on_partial_adaptive("往下滑。", true).0, SteerDecision::EmitPartial { .. }));
+        assert_eq!(s.on_partial_adaptive("往下滑一点。", false).0, SteerDecision::None);
+        let changed = s.finalize_utterance("往下滑一点。").unwrap();
+        assert_eq!(changed.delta.as_deref(), Some("往下滑一点。"));
+        assert!(changed.text_changed && !changed.is_initial);
+        assert!(matches!(s.on_partial_adaptive("Go to GitHub.", false).0,
+            SteerDecision::EmitPartial { is_initial: true, .. }));
+    }
+
+    #[test]
+    fn unspaced_chinese_never_splits_a_target_or_bypasses_controls() {
+        for text in [
+            "打开", "打开计。", "打开设置。", "打开下载文件夹。", "打开YouTubeMusic。",
+            "打开Docs。", "打开GitHub。", "打開GitHub。", "打开YouTube。", "打开Gmail。",
+            "打开GitHub，", "打开计算器？", "打开计算器好吗。", "“打开计算器”", "打开，计算器。",
+            "他说打开计算器。", "不要打开计算器。", "別打開計算機。", "打開計算機嗎。", "開啟設定。", "打開計算機再寄出。", "不对，打开计算器。",
+            "然后打开计算器。", "打开主窗口。", "隐藏灵动岛。", "允许。", "发送。", "删除。",
+            "打开计算器然后打开GitHub。", "在YouTube搜索Rust。", "打开GitHubです。",
+        ] {
+            let mut s = IncrementalWordSteerer::new(3);
+            for _ in 0..2 {
+                assert!(!matches!(s.on_partial_adaptive(text, false).0,
+                    SteerDecision::EmitPartial { .. }), "{text}");
+            }
+            assert!(!s.has_started());
+            #[cfg(target_os = "linux")]
+            assert!(!crate::audience::can_steer_early(text, true), "{text}");
         }
     }
 

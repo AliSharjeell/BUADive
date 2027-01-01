@@ -253,6 +253,9 @@ pub struct UiSnapshot {
     /// True when the foreground window matched `[privacy] excluded_apps` and was withheld.
     #[serde(default)]
     pub is_excluded_window: bool,
+    /// Buttons and fields an open dialog keeps scrolled out of view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub below_fold: Vec<String>,
 }
 
 impl UiSnapshot {
@@ -402,6 +405,13 @@ impl UiSnapshot {
             line.push('\n');
             out.push_str(&line);
             shown += 1;
+        }
+
+        if !self.below_fold.is_empty() {
+            out.push_str(&format!(
+                "[More in this dialog, out of view (scroll inside it to reach): {}]\n",
+                self.below_fold.join(", ")
+            ));
         }
 
         if self.is_sparse {
@@ -840,6 +850,9 @@ mod tests {
         assert!(prompt.contains("in=\"Toolbar\""), "{prompt}");
         assert!(prompt.contains("val=\"[PROTECTED]\""), "{prompt}");
         assert!(!prompt.contains("super-secret-123"), "secret leaked in prompt:\n{prompt}");
+
+        let clipped = UiSnapshot { below_fold: vec!["Pickup Window".into(), "Schedule Pickup".into()], ..snap.clone() };
+        assert!(clipped.to_compact_prompt(20).contains("out of view (scroll inside it to reach): Pickup Window, Schedule Pickup]"));
 
         let excluded = UiSnapshot {
             is_excluded_window: true,
