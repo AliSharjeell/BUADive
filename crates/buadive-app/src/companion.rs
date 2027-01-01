@@ -14,7 +14,7 @@ use buadive_agent::{
 };
 use buadive_core::trace::CompletedRun;
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SpeechOutput,
     SteerEvent, SteeringHub, TraceEventKind, UiLanguage, Uuid,
 };
 use buadive_providers::{
@@ -293,6 +293,8 @@ pub struct CompanionState {
     gemini_key_edit: TextEdit,
     gemini_fallback_edits: [TextEdit; GEMINI_FALLBACKS],
     freebuff_key_edit: TextEdit,
+    elevenlabs_key_edit: TextEdit,
+    elevenlabs_voice_edit: TextEdit,
     gemini_url_edit: TextEdit,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
@@ -394,6 +396,8 @@ impl CompanionState {
             gemini_key_edit: gemini_key_field(cfg.api(), 0),
             gemini_fallback_edits: std::array::from_fn(|i| gemini_key_field(cfg.api(), i + 1)),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
+            elevenlabs_key_edit: TextEdit::new(&cfg.voice.elevenlabs_api_key),
+            elevenlabs_voice_edit: TextEdit::new(&cfg.voice.elevenlabs_voice_id),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -562,6 +566,8 @@ impl CompanionState {
             gemini_key_edit: TextEdit::new(""),
             gemini_fallback_edits: std::array::from_fn(|_| TextEdit::new("")),
             freebuff_key_edit: TextEdit::new(""),
+            elevenlabs_key_edit: TextEdit::new(""),
+            elevenlabs_voice_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -1610,6 +1616,8 @@ impl CompanionState {
     }
 
     fn commit_config(&mut self, save_to_disk: bool) {
+        self.cfg_snapshot.voice.elevenlabs_api_key = self.elevenlabs_key_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.elevenlabs_voice_id = self.elevenlabs_voice_edit.text.trim().to_string();
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         self.cfg_snapshot.normalize_model_variant();
         self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
@@ -2575,10 +2583,16 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
                 providers::trace_engine::preview_waiting(&mut state);
             }
         }
-        "voice" | "voice-ready" => {
+        "voice" | "voice-ready" | "voice-elevenlabs" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 1;
             state.live_status.running = false;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if screen == "voice-elevenlabs" {
+                state.cfg_snapshot.voice.speech_output = SpeechOutput::ElevenLabs;
+                state.cfg_snapshot.voice.feedback_mode = buadive_core::VoiceFeedbackMode::Conversational;
+                state.elevenlabs_voice_edit = TextEdit::new("demo123456789");
+            }
             if screen == "voice-ready" {
                 state.cfg_snapshot.voice.wake_on_hey_dive = true;
                 state.voice_ui.monitoring = true;
@@ -3467,7 +3481,17 @@ mod tests {
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
         // Clicking Cohere switches right back to main.
-        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
+        let cohere_key = format!("speech-{}", SpeechModel::Cohere2Nano.file_name());
+        let mut clicked = false;
+        for _ in 0..12 {
+            if rt.try_click(&cohere_key).is_ok() {
+                clicked = true;
+                break;
+            }
+            rt.wheel(800., 550., -180.);
+            rt.frame(0.016);
+        }
+        assert!(clicked, "Cohere chip must be reachable by scrolling the Voice settings");
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
@@ -3498,7 +3522,16 @@ mod tests {
                 "Qwen3-ASR chip overflows window {size:?}: {:?}",
                 chip.rect
             );
-            rt.click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)");
+            let mut clicked = false;
+            for _ in 0..16 {
+                if rt.try_click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)").is_ok() {
+                    clicked = true;
+                    break;
+                }
+                rt.wheel(size.0 * 0.7, size.1 * 0.6, -180.);
+                rt.frame(0.016);
+            }
+            assert!(clicked, "Qwen3-ASR chip must be reachable by scrolling at {size:?}");
             assert_eq!(rt.state.speech_model, SpeechModel::Qwen3Asr);
         }
     }
