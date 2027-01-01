@@ -676,6 +676,23 @@ impl SteeringHub {
         self.takeover.load(Ordering::Acquire) == TAKEOVER_SUSPENDED
     }
 
+    /// Accept a planner completion only if its intent still owns execution. The
+    /// atomic update orders completion against a simultaneous human takeover.
+    /// A terminal reply disarms takeover before the harness publishes it.
+    pub fn try_accept_planner_completion(&self, generation: u64, ends_run: bool) -> bool {
+        self.takeover
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                if state == TAKEOVER_SUSPENDED
+                    || self.is_cancelled()
+                    || self.intent_generation() != generation
+                {
+                    return None;
+                }
+                Some(if ends_run { TAKEOVER_IDLE } else { state })
+            })
+            .is_ok()
+    }
+
     pub fn resume_takeover(&self) -> bool {
         !self.is_cancelled()
             && self.takeover.compare_exchange(
@@ -862,4 +879,30 @@ async fn takeover_wakes_execution_without_cancelling_the_task() {
     assert!(!hub.resume_takeover());
     hub.disarm_takeover();
     assert!(!hub.is_suspended());
+}
+
+#[tokio::test]
+async fn late_planner_completion_cannot_finish_a_suspended_or_resumed_task() {
+    let hub = SteeringHub::new();
+    hub.arm_takeover();
+    let stale_generation = hub.intent_generation();
+    let (reply, received) = tokio::sync::oneshot::channel();
+    let planner = tokio::spawn({
+        let hub = hub.clone();
+        async move {
+            received.await.unwrap();
+            hub.try_accept_planner_completion(stale_generation, true)
+        }
+    });
+    assert!(hub.request_takeover());
+    reply.send(()).unwrap();
+    assert!(!planner.await.unwrap());
+    assert!(hub.is_suspended());
+    assert!(hub.resume_takeover());
+    assert!(!hub.try_accept_planner_completion(stale_generation, true));
+
+    let current_generation = hub.intent_generation();
+    assert!(hub.try_accept_planner_completion(current_generation, false));
+    assert!(hub.try_accept_planner_completion(current_generation, true));
+    assert!(!hub.request_takeover());
 }

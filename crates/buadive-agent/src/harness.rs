@@ -1008,6 +1008,9 @@ impl AgentHarness {
                     cursor.hide();
                 }
                 exec_gate.on_cancel();
+                self.live_status.write().draft_text.clear();
+                final_success = false;
+                final_summary.clear();
                 self.preparer.invalidate_snapshot();
                 self.observer.bump_epoch();
                 pending_images.clear();
@@ -3884,6 +3887,8 @@ impl AgentHarness {
                 tokio::select! {
                     biased;
                     _ = self.hub.suspended() => {
+                        stream_watcher.abort();
+                        let _ = stream_watcher.await;
                         let _ = tokio::time::timeout(
                             Duration::from_millis(250), providers.cancel_inflight(&cfg.provider),
                         ).await;
@@ -4336,6 +4341,15 @@ impl AgentHarness {
                 break;
             }
 
+            if turn_res.is_some() && (self.hub.is_suspended()
+                || turn_intent_gen != self.hub.intent_generation())
+            {
+                if !streamed_batch_reports.is_empty() {
+                    last_action_report = streamed_batch_reports.join("\n");
+                }
+                continue 'planning;
+            }
+
             let resp = match turn_res {
                 Some(Ok(mut r)) => {
                     image_dedup = next_images;
@@ -4756,12 +4770,18 @@ impl AgentHarness {
                             }
                         }
                     }
+                    if self.hub.is_suspended() || turn_intent_gen != self.hub.intent_generation() {
+                        continue 'planning;
+                    }
                     // In continuous "until I say stop" mode, keep monitoring passively instead of
                     // ending early (unless the model genuinely needs clarification from the user!).
                     if continuous_mode
                         && !self.hub.is_cancelled()
                         && !is_clarification_or_incomplete(&summary)
                     {
+                        if !self.hub.try_accept_planner_completion(turn_intent_gen, false) {
+                            continue 'planning;
+                        }
                         self.traces.push_event(
                             &run_id,
                             TraceEvent::new(
@@ -5015,10 +5035,15 @@ impl AgentHarness {
                             continue;
                         }
                     }
-                    final_success = completion_supported(&input.text, &summary);
+                    let success = completion_supported(&input.text, &summary);
+                    let has_next_task = success && !pending.is_empty();
+                    if !self.hub.try_accept_planner_completion(turn_intent_gen, !has_next_task) {
+                        continue 'planning;
+                    }
+                    final_success = success;
                     final_quiet = quiet;
                     final_summary = summary;
-                    if final_success && !pending.is_empty() {
+                    if has_next_task {
                         transition = Some(Change::Finished);
                         continue;
                     }
@@ -5588,14 +5613,14 @@ impl AgentHarness {
                                     break;
                                 }
                             }
-                            final_summary = planned
+                            let summary = planned
                                 .args
                                 .get("summary")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("Completed.")
                                 .to_string();
                             #[cfg(target_os = "linux")]
-                            if silent_voice_reply(&final_summary, spoken) {
+                            if silent_voice_reply(&summary, spoken) {
                                 silent = true;
                                 final_summary.clear();
                                 final_success = true;
@@ -5612,14 +5637,14 @@ impl AgentHarness {
                             if model_executed_actions == 0
                                 && unexecuted_done_rejects == 0
                                 && !self.hub.is_cancelled()
-                                && should_reject_unexecuted_done(&input.text, &final_summary)
+                                && should_reject_unexecuted_done(&input.text, &summary)
                             {
                                 unexecuted_done_rejects += 1;
                                 recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
                                 break;
                             }
                             if empty_canvas_rejects < 2 && !self.hub.is_cancelled()
-                                && nothing_drawn(&input.text, &final_summary, task_drew)
+                                && nothing_drawn(&input.text, &summary, task_drew)
                             {
                                 empty_canvas_rejects += 1;
                                 recovery_note = NOTHING_DRAWN.into();
@@ -5628,7 +5653,7 @@ impl AgentHarness {
                             // If a canvas visual review admits an uncolored/unfinished part while we still
                             // have polish budget left, reject premature `done` and finish it cleanly!
                             let admits_unfinished = {
-                                let low = final_summary.to_ascii_lowercase();
+                                let low = summary.to_ascii_lowercase();
                                 ["remains uncolored", "still uncolored", "uncolored", "not yet colored", "still unfilled", "half finished", "still missing"]
                                     .iter()
                                     .any(|p| low.contains(p))
@@ -5640,27 +5665,33 @@ impl AgentHarness {
                             {
                                 recovery_note = format!(
                                     "You reported an unfinished part ('{}'). Finish coloring/fixing that remaining part in ONE clean batch now before calling done!",
-                                    final_summary
+                                    summary
                                 );
                                 break;
                             }
-                            if !requested_readback && needs_setting_readback(&input.text, &final_summary) {
+                            if !requested_readback && needs_setting_readback(&input.text, &summary) {
                                 requested_readback = true;
                                 recovery_note = READBACK_NOTE.into();
                                 self.traces.push_event(&run_id, TraceEvent::new(step,
                                     TraceEventKind::LocalDecision, "Check existing settings", READBACK_NOTE));
                                 break;
                             }
-                            if premature_done_rejects < 2 && !is_clarification_or_incomplete(&final_summary)
-                                && !completion_supported(&input.text, &final_summary)
+                            if premature_done_rejects < 2 && !is_clarification_or_incomplete(&summary)
+                                && !completion_supported(&input.text, &summary)
                             {
                                 premature_done_rejects += 1;
                                 recovery_note = "[VERIFY END STATE] This batch reports an intermediate result. Recheck the relevant state against the requested outcome. Do not repeat completed actions.".into();
                                 break;
                             }
-                            final_success = completion_supported(&input.text, &final_summary);
+                            let success = completion_supported(&input.text, &summary);
+                            let has_next_task = success && !pending.is_empty() && !is_placeholder_done(&summary);
+                            if !self.hub.try_accept_planner_completion(turn_intent_gen, !has_next_task) {
+                                continue 'planning;
+                            }
+                            final_success = success;
+                            final_summary = summary;
                             final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true);
-                            if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
+                            if has_next_task {
                                 transition = Some(Change::Finished);
                                 continue 'planning;
                             }
