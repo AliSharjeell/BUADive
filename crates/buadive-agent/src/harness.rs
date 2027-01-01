@@ -5973,6 +5973,8 @@ impl AgentHarness {
                                 idx == 0 || step_needs_observe[idx - 1],
                             );
                             tokio::pin!(exec_fut);
+                            // Set while play runs and the user is adding to the request.
+                            let mut told_more = false;
                             loop {
                                 tokio::select! {
                                     biased;
@@ -5987,7 +5989,12 @@ impl AgentHarness {
                                         break None;
                                     }
                                     Some(ev) = next_user_intent(steer_rx, &input) => {
-                                        if consume_unchanged_end(&mut input, &ev) {
+                                        let sealed = consume_unchanged_end(&mut input, &ev);
+                                        if sealed && !(told_more && input.is_final) {
+                                            continue;
+                                        }
+                                        if !sealed && (agenda::is_stale_revision(&input, &ev)
+                                            || self.queue_follow_up(&run_id, step, &mut pending, &input, &ev)) {
                                             continue;
                                         }
                                         if is_watch_tool {
@@ -6000,16 +6007,41 @@ impl AgentHarness {
                                             }
                                             continue 'planning;
                                         }
+                                        // Bumping the intent generation stops a script that play
+                                        // runs on its own thread.
                                         if let Some(change) = agenda::route(&input, &ev) {
+                                            self.hub.bump_intent_generation();
                                             let _ = emergency_release_all_inputs();
                                             transition = Some(change);
                                             continue 'planning;
                                         }
                                         if is_correction(&ev.text) {
+                                            self.hub.bump_intent_generation();
                                             let _ = emergency_release_all_inputs();
                                             self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                             recovery_note = format!(
                                                 "User redirected mid-action to: \"{}\". Act immediately on this updated goal.",
+                                                input.text
+                                            );
+                                            continue 'planning;
+                                        }
+                                        // A script cannot take new instructions in: it plays on while
+                                        // they are spoken and stops once the sentence is finished.
+                                        if planned.tool == "play" {
+                                            if !sealed {
+                                                if agenda::is_standalone_acknowledgment(&ev.text) {
+                                                    continue;
+                                                }
+                                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                                told_more = true;
+                                            }
+                                            if !(told_more && input.is_final) {
+                                                continue;
+                                            }
+                                            self.hub.bump_intent_generation();
+                                            let _ = emergency_release_all_inputs();
+                                            recovery_note = format!(
+                                                "The user added to the request while play ran: \"{}\". Write the script again to do it.",
                                                 input.text
                                             );
                                             continue 'planning;

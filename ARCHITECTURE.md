@@ -72,6 +72,27 @@ monitors natively (`buadive-cursor/src/window_layout.rs`, Windows only), so the 
 drags a window or uses Win+arrows. "Snap this left" and "move this to the other monitor"
 run with no model at all (`local.rs`).
 
+### Talking while it works
+
+The microphone stays open during a task, and speech arrives as partial sentences while it
+is still being said. The harness reads them between steps, during a model turn and during a
+running action:
+
+- A new request or "stop", "never mind", "open X instead" replaces or ends the task
+  (`agenda::route`).
+- A correction ("actually, make that London", "no, the other one"; `is_correction` in
+  `buadive-core`) cancels the model turn and the actions still queued, and the next plan gets
+  the request with the correction added. The steering hub counts corrections itself, so a
+  drag, held key, drawing or `play` script stops mid-way.
+- Anything else ("and only direct flights") is added to the request without stopping the
+  current step. A `play` script cannot take new instructions, so it stops once the sentence
+  is finished and the planner writes a new one.
+
+Nothing is typed into a drawing, and nothing is declared done, while a sentence is still
+being spoken. `buadive run --steer-after "..."` replays this without a microphone. The one
+gap: while a reply is being read aloud on Windows, only commands about the reply ("shush",
+"hide the output") are heard, so the agent does not take its own voice as a command.
+
 ## Models
 
 `ProviderEngine` (`buadive-providers/src/engine.rs`) keeps one warm client per provider:

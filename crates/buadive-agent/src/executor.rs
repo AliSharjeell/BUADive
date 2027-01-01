@@ -325,6 +325,11 @@ impl ToolExecutor {
             check_cancel()
         };
         check_cancel()?;
+        // A drag, a held key or a drawing ends early when the user stops the task or
+        // changes their mind, as the agent loop cannot step in while input is being sent.
+        let redirects = cancel_hub.as_ref().map_or(0, SteeringHub::redirect_epoch);
+        let interrupted = || cancel_hub.as_ref()
+            .is_some_and(|hub| hub.is_cancelled() || hub.redirect_epoch() != redirects);
         let started = Instant::now();
         let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
         let cursor = {
@@ -1775,9 +1780,7 @@ impl ToolExecutor {
                     quick: false,
                 };
                 cue(Some((req.fx, req.fy)), &format!("{} drag", req.button.label()), false)?;
-                let res = mouse_drag_cancellable(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor, || {
-                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
-                });
+                let res = mouse_drag_cancellable(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor, &interrupted);
                 if res.is_err() {
                     let _ = emergency_release_all_inputs();
                 }
@@ -1803,9 +1806,7 @@ impl ToolExecutor {
                     .unwrap_or(300)
                     .clamp(20, 5000);
                 summary = format!("Holding '{}' ({}ms)", key, duration_ms);
-                let res = hold_key(window, key, duration_ms, || {
-                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
-                });
+                let res = hold_key(window, key, duration_ms, &interrupted);
                 if res.is_err() {
                     let _ = emergency_release_all_inputs();
                 }
@@ -1874,9 +1875,7 @@ impl ToolExecutor {
                     .map(EaseCurve::from_str_loose)
                     .unwrap_or(EaseCurve::EaseInOut);
                 summary = format!("Moving pointer ({:+},{:+})", dx, dy);
-                relative_move(window, dx, dy, duration_ms, easing, || {
-                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
-                })?;
+                relative_move(window, dx, dy, duration_ms, easing, &interrupted)?;
                 output = format!("Moved pointer relatively by ({:+},{:+}) over {}ms.", dx, dy, duration_ms);
                 need_dom_refresh = false;
                 settle_ms = 16;
@@ -2117,8 +2116,7 @@ impl ToolExecutor {
                 summary = format!("Drawing {} stroke(s)", strokes.len());
                 cue(strokes.iter().flatten().next().copied(), "Drawing", false)?;
                 let browser = last_snap.is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
-                let drawn = draw_paced(window, &strokes, smooth, cursor, browser,
-                    || cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()))?;
+                let drawn = draw_paced(window, &strokes, smooth, cursor, browser, &interrupted)?;
                 output = format!("Drew {} smooth stroke(s) on canvas.", drawn);
                 need_dom_refresh = true;
                 settle_ms = 24;

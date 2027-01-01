@@ -517,6 +517,7 @@ pub struct SteeringHub {
     cancel_flag: Arc<AtomicBool>,
     cancel_epoch: Arc<AtomicU64>,
     intent_generation: Arc<AtomicU64>,
+    redirect_epoch: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
@@ -544,6 +545,7 @@ impl SteeringHub {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             intent_generation: Arc::new(AtomicU64::new(0)),
+            redirect_epoch: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
@@ -574,7 +576,16 @@ impl SteeringHub {
             event.queued_epoch.get_or_insert_with(|| self.cancel_epoch());
             event
         };
+        if event.is_user_intent() && event.text_changed && is_correction(&event.text) {
+            self.redirect_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         let _ = self.tx.send(event);
+    }
+
+    /// Counts the user's changes of mind. Long input, such as a drawing or a game script,
+    /// stops when this moves, without waiting for the agent loop to read what was said.
+    pub fn redirect_epoch(&self) -> u64 {
+        self.redirect_epoch.load(Ordering::SeqCst)
     }
 
     /// Commands for BUA Dive itself. They never start, steer or cancel a task.
@@ -831,4 +842,9 @@ fn a_change_of_mind_counts_however_the_speech_engine_punctuates_it() {
     ] {
         assert!(!is_correction(text), "{text}");
     }
+    let hub = SteeringHub::new();
+    hub.send(SteerEvent::voice_final("and only direct flights", 4));
+    assert_eq!(hub.redirect_epoch(), 0);
+    hub.send(SteerEvent::voice_partial("Actually, make that", "make that", 3));
+    assert_eq!(hub.redirect_epoch(), 1);
 }

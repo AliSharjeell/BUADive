@@ -654,6 +654,7 @@ struct Desktop {
     area: ShotTransform,
     hub: Option<SteeringHub>,
     intent: u64,
+    redirects: u64,
     /// Buttons that send, buy or delete, by screen rectangle.
     blocked: Vec<(String, Rect)>,
     pointer: bool,
@@ -661,7 +662,9 @@ struct Desktop {
 
 impl Desktop {
     fn cancelled(&self) -> bool {
-        self.hub.as_ref().is_some_and(|h| h.is_cancelled() || h.intent_generation() != self.intent)
+        self.hub.as_ref().is_some_and(|h| {
+            h.is_cancelled() || h.intent_generation() != self.intent || h.redirect_epoch() != self.redirects
+        })
     }
 
     fn point(&self, x: i32, y: i32) -> Result<(i32, i32)> {
@@ -750,6 +753,7 @@ pub(crate) async fn on_desktop(
         window,
         area,
         intent: hub.as_ref().map_or(0, SteeringHub::intent_generation),
+        redirects: hub.as_ref().map_or(0, SteeringHub::redirect_epoch),
         hub,
         blocked,
         pointer,
