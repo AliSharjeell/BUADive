@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 const MIN_FRAME: Duration = Duration::from_millis(12);
 const TAP_MS: i64 = 35;
+/// A click takes about 100 ms to show on screen.
+const CLICK_SHOWS: Duration = Duration::from_millis(180);
 const MAX_INPUTS: u64 = 5_000;
 const LOG_LINES: usize = 30;
 
@@ -78,6 +80,10 @@ impl std::fmt::Display for PlayReport {
             self.clicks,
             self.ended
         )?;
+        // A slow script reacts late, and the model cannot see that from the score alone.
+        if secs >= 3.0 && (self.frames as f64 / secs) < 15.0 {
+            write!(f, "\nIt looked only a few times a second: keep drags short (20 ms), avoid long sleeps and do less per frame.")?;
+        }
         for line in &self.log {
             write!(f, "\nprint: {line}")?;
         }
@@ -112,6 +118,9 @@ struct Session {
     paused: Instant,
     held: Vec<String>,
     inputs: u64,
+    /// Where the script has clicked since it last looked, and when.
+    clicked: Vec<(i64, i64)>,
+    clicked_at: Instant,
     report: PlayReport,
 }
 
@@ -122,6 +131,8 @@ struct Blob {
     right: i64,
     bottom: i64,
     pixels: i64,
+    /// Summed red, green and blue, for the patch's average colour.
+    sum: [i64; 3],
 }
 
 impl Blob {
@@ -133,6 +144,7 @@ impl Blob {
             ("w", self.right - self.left + 1),
             ("h", self.bottom - self.top + 1),
             ("n", self.pixels),
+            ("color", self.sum.iter().fold(0, |c, s| c << 8 | s / self.pixels.max(1))),
         ] {
             map.insert(key.into(), value.into());
         }
@@ -160,8 +172,7 @@ impl Session {
         }
     }
 
-    fn look(&mut self) -> Result<(), Fail> {
-        self.check()?;
+    fn capture(&mut self) -> Result<Vec<u8>, Fail> {
         let wait = MIN_FRAME.saturating_sub(self.looked.elapsed());
         if self.report.frames > 0 && !wait.is_zero() {
             std::thread::sleep(wait);
@@ -172,6 +183,30 @@ impl Session {
         if frame.len() != (self.width * self.height * 4) as usize {
             return Err(end("capture returned the wrong size"));
         }
+        self.report.frames += 1;
+        Ok(frame)
+    }
+
+    /// Whether `frame` differs around a point from what the script last saw there.
+    fn differs_at(&self, frame: &[u8], (x, y): (i64, i64)) -> bool {
+        let (x0, y0, x1, y1) = self.clip(x - 3, y - 3, 7, 7);
+        (y0..y1).any(|y| {
+            (x0..x1).any(|x| !near(pixel(frame, self.width, x, y), pixel(&self.frame, self.width, x, y), 30))
+        })
+    }
+
+    fn look(&mut self) -> Result<(), Fail> {
+        self.check()?;
+        let mut frame = self.capture()?;
+        // A look taken sooner than a click shows sees what was just hit still there, and the
+        // script clicks it again.
+        while self.clicked_at.elapsed() < CLICK_SHOWS
+            && self.clicked.iter().any(|&spot| !self.differs_at(&frame, spot))
+        {
+            self.check()?;
+            frame = self.capture()?;
+        }
+        self.clicked.clear();
         self.previous = std::mem::replace(&mut self.frame, frame);
         let now = Instant::now();
         if self.previous != self.frame {
@@ -179,7 +214,6 @@ impl Session {
             self.moved |= !self.previous.is_empty();
         }
         self.paused = now;
-        self.report.frames += 1;
         if now.duration_since(self.changed) >= self.limits.still {
             return Err(end(if self.moved {
                 "the picture stopped changing (game over or paused?)"
@@ -218,7 +252,7 @@ impl Session {
                 }
                 seen[sy * w + sx] = true;
                 stack.push((sx, sy));
-                let mut blob = Blob { left: i64::MAX, top: i64::MAX, right: 0, bottom: 0, pixels: 0 };
+                let mut blob = Blob { left: i64::MAX, top: i64::MAX, right: 0, bottom: 0, pixels: 0, sum: [0; 3] };
                 while let Some((cx, cy)) = stack.pop() {
                     let (px, py) = (x0 + cx as i64, y0 + cy as i64);
                     blob.left = blob.left.min(px);
@@ -226,6 +260,10 @@ impl Session {
                     blob.right = blob.right.max(px);
                     blob.bottom = blob.bottom.max(py);
                     blob.pixels += 1;
+                    let colour = pixel(&self.frame, self.width, px, py);
+                    for (sum, shift) in blob.sum.iter_mut().zip([16, 8, 0]) {
+                        *sum += (colour >> shift) & 255;
+                    }
                     let neighbours = [(cx.wrapping_sub(1), cy), (cx + 1, cy), (cx, cy.wrapping_sub(1)), (cx, cy + 1)];
                     for (nx, ny) in neighbours {
                         if nx < w && ny < h && !seen[ny * w + nx] && matches(x0 + nx as i64, y0 + ny as i64) {
@@ -450,6 +488,8 @@ fn register(engine: &mut Engine, session: &Rc<RefCell<Session>>) {
         s.input()?;
         let (x, y) = s.point(num(&x)?, num(&y)?);
         s.io.click(x, y).map_err(|e| fail(e.to_string()))?;
+        s.clicked.push((x as i64, y as i64));
+        s.clicked_at = Instant::now();
         s.report.clicks += 1;
         Ok(())
     });
@@ -501,6 +541,8 @@ pub fn run(script: &str, io: Box<dyn PlayIo>, (width, height): (i32, i32), limit
         paused: now,
         held: Vec::new(),
         inputs: 0,
+        clicked: Vec::new(),
+        clicked_at: now,
         report: PlayReport::default(),
     }));
     let mut engine = Engine::new();
@@ -760,6 +802,32 @@ mod tests {
         assert_eq!(report.ended, "the script ended", "{report}");
         assert_eq!(events, ["click 65 25", "click 65 25"]);
         assert_eq!(report.clicks, 2);
+    }
+
+    #[test]
+    fn the_look_after_a_click_waits_for_the_screen_to_show_it() {
+        // The target stays on screen for a few frames after it was hit, as on a real one.
+        let (report, events) = play(
+            r#"click(65, 25); click(5, 5); look(); print(color(65, 25)); click(5, 5); look(); print("on");"#,
+            |tick| if tick < 5 { vec![(60, 20, 11, 11, 0x00ff00), (0, 0, 11, 11, 0x00ff00)] } else { vec![] },
+            short(),
+        );
+        assert_eq!(report.ended, "the script ended", "{report}");
+        assert_eq!(report.log, [BACK.to_string(), "on".to_string()], "{report}");
+        // Both clicks left together. A spot that never changes is waited for only so long.
+        assert_eq!(events, ["click 65 25", "click 5 5", "click 5 5"]);
+        assert!(report.elapsed < Duration::from_secs(1), "{report}");
+    }
+
+    #[test]
+    fn patches_carry_their_average_colour() {
+        // A dark disc with a bright mark in the middle reads as dark, whatever its centre pixel is.
+        let (report, _) = play(
+            r#"let b = find_other(0x202020, 0, 0, width(), height(), 20)[0]; print(b.color); print(color(b.x, b.y));"#,
+            |_| vec![(40, 20, 20, 20, 0x000000), (48, 28, 4, 4, 0xff0000)],
+            short(),
+        );
+        assert_eq!(report.log, ["655360", "16711680"], "{report}");
     }
 
     #[test]

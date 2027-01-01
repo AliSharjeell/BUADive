@@ -61,8 +61,9 @@ picture about 60 times a second. It reads pixels (colour patches, board cells, w
 and presses game keys or the mouse, in the coordinates of the newest screenshot. It cannot
 press Ctrl, Alt, Windows or Escape, or click a send, buy or delete button. It ends on Stop,
 when the window loses focus, when the picture stops changing or at its time limit, and
-returns its report with the final picture. There are no per-game solvers: the script is
-the model's.
+returns its report with the final picture. A click takes about 100 ms to show, so the look
+after one waits (180 ms at most) until the clicked spot changes; otherwise a script hits
+the same target again. There are no per-game solvers: the script is the model's.
 
 Placing windows is also one call: `window_control` snaps, tiles and moves them between
 monitors natively (`buadive-cursor/src/window_layout.rs`, Windows only), so the model never
