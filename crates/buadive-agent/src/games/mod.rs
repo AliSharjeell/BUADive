@@ -8,6 +8,7 @@ pub(crate) mod linux_blocks;
 pub(crate) mod linux_board;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_gameplay;
+#[cfg(target_os = "linux")]
 pub(crate) mod repeat_game;
 pub(crate) mod search;
 pub mod tictactoe;
