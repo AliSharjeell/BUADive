@@ -1,10 +1,11 @@
 // not Bend: BUADive implements its Codex app-server transport and tests in Rust.
+use crate::byok::client::openai_reasoning_effort;
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
 use crate::types::{ChatImage, ContextFill, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,6 +76,8 @@ pub struct WarmCodexClient {
     thread_models: Arc<std::sync::Mutex<HashMap<String, String>>>,
     /// How full each thread was after its latest model call.
     contexts: Arc<std::sync::Mutex<HashMap<String, ContextFill>>>,
+    /// Models that refused reasoning effort "none".
+    refused_none: std::sync::Mutex<HashSet<String>>,
 }
 
 fn isolated_thread_config(config: &Value, skills: &Value) -> Result<Value> {
@@ -411,6 +414,7 @@ impl WarmCodexClient {
             standby_thread: Arc::new(Mutex::new(None)),
             thread_models,
             contexts,
+            refused_none: Default::default(),
         };
 
         client
@@ -725,10 +729,17 @@ impl WarmCodexClient {
                 (text, thoughts)
             });
 
+            let effort = if req.effort == ReasoningEffort::None
+                && self.refused_none.lock().is_ok_and(|models| models.contains(&clean_model))
+            {
+                ReasoningEffort::Low
+            } else {
+                req.effort
+            };
             let mut turn_params = json!({
                 "threadId": thread_id,
-                "effort": req.effort.as_str(),
-                "summary": codex_reasoning_summary(req.effort),
+                "effort": openai_reasoning_effort(&clean_model, effort),
+                "summary": codex_reasoning_summary(effort),
                 "input": input_items
             });
             if !clean_model.is_empty() && clean_model != "default" {
@@ -755,6 +766,7 @@ impl WarmCodexClient {
                     self.active_turn.lock().await.take();
                     self.turn_done_notify.notify_waiters();
                     let _ = collector.await;
+                    self.note_refused_none(&clean_model, effort, &format!("{err:#}"));
                     if attempts < 2 {
                         tracing::warn!(
                             "Codex turn/start failed on attempt 1 ({err:#}); rotating to fresh thread"
@@ -811,7 +823,8 @@ impl WarmCodexClient {
                 let emsg = done
                     .error
                     .unwrap_or_else(|| "Codex turn failed without output".into());
-                if attempts < 2 && is_retryable_thread_error(&emsg) {
+                let refused = self.note_refused_none(&clean_model, effort, &emsg);
+                if attempts < 2 && (refused || is_retryable_thread_error(&emsg)) {
                     force_new_thread = true;
                     continue;
                 }
@@ -825,6 +838,19 @@ impl WarmCodexClient {
                 context: self.contexts.lock().ok().and_then(|fills| fills.get(&thread_id).copied()),
             });
         }
+    }
+
+    /// GPT-6.2 Sol has no "none" level and fails the turn instead of using its lowest, so
+    /// remember the refusal and send that model "low" from then on.
+    fn note_refused_none(&self, model: &str, effort: ReasoningEffort, error: &str) -> bool {
+        let refused = effort == ReasoningEffort::None
+            && (error.contains("'none' is not supported") || error.contains("reasoning.effort"));
+        if refused {
+            if let Ok(mut models) = self.refused_none.lock() {
+                models.insert(model.to_string());
+            }
+        }
+        refused
     }
 
     pub async fn shutdown(&self) {
@@ -1091,6 +1117,57 @@ for line in sys.stdin:
         assert_eq!(items[1]["detail"], "high");
         assert_eq!(items[2]["type"], "text");
         assert_eq!(items[2]["text"], "Click Send");
+    }
+
+    #[tokio::test]
+    async fn a_model_without_the_none_effort_gets_low() -> Result<()> {
+        let server = r#"
+import json, sys
+turns = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params = msg['method'], msg['params']
+    reply = {'id': msg['id'], 'result': {}}
+    if method == 'thread/start':
+        reply['result'] = {'thread': {'id': 'warm'}}
+    elif method == 'turn/start':
+        turns += 1
+        turn = {'id': str(msg['id']), 'status': 'completed'}
+        if params['effort'] == 'none':
+            turn = {'id': turn['id'], 'status': 'failed', 'error': {'message':
+                "Unsupported value: 'none' is not supported with the 'sol' model."}}
+        reply['result'] = {'turn': turn}
+    print(json.dumps(reply), flush=True)
+    if method == 'turn/start':
+        print(json.dumps({'method': 'turn/started', 'params': {'threadId': 'warm', 'turn': {'id': turn['id']}}}))
+        if turn['status'] == 'completed':
+            item = {'type': 'agentMessage', 'text': json.dumps([turns, params['effort']])}
+            print(json.dumps({'method': 'item/completed', 'params': {'threadId': 'warm', 'turnId': turn['id'], 'item': item}}))
+        print(json.dumps({'method': 'turn/completed', 'params': {'threadId': 'warm', 'turn': turn}}), flush=True)
+"#;
+        let child = tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .args(["-I", "-c", server])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let client = WarmCodexClient::connect_child(child, std::env::temp_dir()).await?;
+        let req = TurnRequest {
+            system_prompt: String::new(),
+            prompt: "open mail".into(),
+            images: Vec::new(),
+            model: "sol".into(),
+            effort: ReasoningEffort::None,
+            codex_fast: false,
+            new_session: false,
+        };
+        // The refused turn is retried with "low", and later turns go straight there.
+        for turns in [2, 3] {
+            let reply = client.send_turn(&req, None).await?;
+            assert_eq!(serde_json::from_str::<Value>(&reply.raw_text)?, json!([turns, "low"]));
+        }
+        client.shutdown().await;
+        Ok(())
     }
 
     #[test]

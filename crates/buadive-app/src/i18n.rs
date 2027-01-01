@@ -78,6 +78,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         SpeechModel::GigaAm => "Russian + English, runs locally",
         SpeechModel::Qwen3Asr => "Chinese, Indonesian + English, runs locally",
         SpeechModel::WhisperUrdu => "Urdu (Pakistan), runs locally",
+        SpeechModel::WhisperSindhi => "Sindhi (Pakistan), runs locally",
         SpeechModel::IndicFlexBengali => {
             "Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat. Bengali, native script."
         }

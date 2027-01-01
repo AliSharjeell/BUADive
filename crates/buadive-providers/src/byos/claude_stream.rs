@@ -79,6 +79,9 @@ impl LiveClaudeProcess {
         if client.isolated {
             cmd.arg("--safe-mode");
         }
+        if let Some(settings) = claude_settings_file(effort) {
+            cmd.arg("--settings").arg(settings);
+        }
         cmd.current_dir(&cwd)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -528,6 +531,27 @@ pub(crate) fn claude_effort_arg(effort: ReasoningEffort) -> &'static str {
     }
 }
 
+/// A settings file that puts BUA Dive's effort above the user's own Claude settings.
+/// `CLAUDE_CODE_EFFORT_LEVEL` in `~/.claude/settings.json` otherwise overrides `--effort`,
+/// so a "max" there made every step think for seconds. Claude's side calls are off too.
+pub(crate) fn claude_settings_file(effort: ReasoningEffort) -> Option<std::path::PathBuf> {
+    let level = claude_effort_arg(effort);
+    let dir = std::env::temp_dir().join("buadive-claude-cwd");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("settings-{level}.json"));
+    let body = json!({"env": {
+        "CLAUDE_CODE_EFFORT_LEVEL": level,
+        "DISABLE_NON_ESSENTIAL_MODEL_CALLS": "1",
+        "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
+    }})
+    .to_string();
+    // Rewriting an unchanged file could hand a starting process a half-written one.
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
+        std::fs::write(&path, &body).ok()?;
+    }
+    Some(path)
+}
+
 pub(crate) fn build_claude_user_message(prompt_text: &str, images: &[ChatImage]) -> Value {
     let mut content = Vec::with_capacity(images.len() + 1);
     for img in images {
@@ -656,6 +680,10 @@ mod tests {
         let off_args = build_claude_stream_args("claude-sonnet-5-6", ReasoningEffort::None);
         assert!(off_args.windows(2).any(|w| w == ["--effort", "low"]));
 
+        let settings = claude_settings_file(ReasoningEffort::None).unwrap();
+        let body: Value = serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
+        assert_eq!(body["env"]["CLAUDE_CODE_EFFORT_LEVEL"], "low");
+
         let msg = build_claude_user_message(
             "Click Send",
             &[ChatImage {
@@ -702,6 +730,8 @@ for line in sys.stdin:
                 if isolated {
                     expected.push("--safe-mode".into());
                 }
+                let settings = claude_settings_file(request.effort).unwrap();
+                expected.extend(["--settings".into(), settings.to_string_lossy().into_owned()]);
                 assert_eq!(args, expected);
             }
             client.shutdown().await;

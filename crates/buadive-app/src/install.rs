@@ -83,6 +83,12 @@ fn model_file(model: SpeechModel) -> PinnedFile {
             831538144,
             "09e6a65e7de377aa5b10bae24608bc6f8ca2ed04b3993ef10d4a02bcd9a82adf",
         ),
+        SpeechModel::WhisperSindhi => (
+            model.file_name(),
+            "https://huggingface.co/sahillatif0/whisper-small-sindhi-gguf/resolve/cd51dde7b1be10d2f082e0e7dd5b5257242649c1/whisper-small-sindhi-transcribe-Q5_K_M.gguf",
+            193748736,
+            "afd59314c1dd134aecf764b2ee3e34e5c24755522aa94b4400893738e214c4d5",
+        ),
         SpeechModel::WhisperBengali => (
             model.file_name(),
             "https://huggingface.co/omnixima/bengaliai-whisper-medium-gguf/resolve/a14de0c3232eafdbea1180b49aff0de7e63c1d0c/bengali-whisper-medium-Q5_K_M.gguf",
@@ -825,6 +831,7 @@ fn every_speech_model_has_a_pinned_download() {
     assert_eq!(download_mb(SpeechModel::Moonshine, true), 282);
     assert_eq!(download_mb(SpeechModel::GigaAm, true), 243);
     assert_eq!(download_mb(SpeechModel::Qwen3Asr, true), 562);
+    assert_eq!(download_mb(SpeechModel::WhisperSindhi, true), 184);
     assert_eq!(download_mb(SpeechModel::WhisperBengali, true), 555);
     assert_eq!(download_mb(SpeechModel::ParakeetUltra, true), 463);
     assert_eq!(onejev_download_mb(), 751);

@@ -835,6 +835,8 @@ impl AgentHarness {
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
         let mut task_actions_taken = 0usize;
+        let mut task_drew = false;
+        let mut empty_canvas_rejects = 0usize;
         let mut committed_prefix = String::new();
 
         let mut cfg = cfg;
@@ -1150,7 +1152,7 @@ impl AgentHarness {
                                 actions: std::mem::take(&mut recent_actions),
                                 last_result: std::mem::take(&mut last_action_report),
                                 window: last_snap.as_ref().map(|s| s.window.clone()),
-                                verify: needs_visual_verify, passes: verify_passes, round,
+                                verify: needs_visual_verify, passes: verify_passes, round, drew: task_drew,
                                 created_at: task_created_at,
                             });
                             // Keep at most 2 paused tasks so nested detours resume cleanly while
@@ -1236,6 +1238,8 @@ impl AgentHarness {
                     committed_prefix = old.prefix;
                     recent_actions = old.actions;
                     task_actions_taken = recent_actions.len();
+                    task_drew = old.drew;
+                    empty_canvas_rejects = 0;
                     last_action_report = old.last_result;
                     needs_visual_verify = old.verify;
                     verify_passes = old.passes;
@@ -1266,6 +1270,8 @@ impl AgentHarness {
                     log("New active task", &input.text);
                     round = 0;
                     task_actions_taken = 0;
+                    task_drew = false;
+                    empty_canvas_rejects = 0;
                     non_nav_actions_executed = 0;
                     annotation_succeeded = false;
                     premature_done_rejects = 0;
@@ -2234,6 +2240,7 @@ impl AgentHarness {
                             transcript.action(tool, &args, &action.output, session_chain::is_secret(tool, &args, &input.text, last_snap.as_ref()));
                             total_actions_count += 1;
                             task_actions_taken += 1;
+                            task_drew |= marks_canvas(tool);
                             if recent_actions.len() > 10 { recent_actions.remove(0); }
                             let retry_panel = tool == "scroll" && !action.observed_effect
                                 && should_retarget_scroll(last_snap.as_ref(), action.new_snapshot.as_ref(),
@@ -3042,6 +3049,10 @@ impl AgentHarness {
             let interrupted_for_speech = recovery_note.starts_with("User updated goal mid-flight");
             let had_recovery_note = !recovery_note.is_empty();
             if had_recovery_note {
+                // Why the last plan did not finish the job. Several paths reject or hold steps
+                // without an event of their own, which left the timeline showing nothing at all.
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                    "Told the model", recovery_note.chars().take(300).collect::<String>()));
                 if recovery_note.starts_with('[') {
                     turn_prompt.push_str(&recovery_note);
                     turn_prompt.push('\n');
@@ -3273,6 +3284,7 @@ impl AgentHarness {
                                                         Ok(exec) => {
                                                             steps_taken += 1;
                                                             task_actions_taken += 1;
+                                                            task_drew |= marks_canvas(&sa.step.tool);
                                                             if is_non_nav_interaction_tool(&sa.step.tool) {
                                                                 non_nav_actions_executed += 1;
                                                             }
@@ -3778,6 +3790,13 @@ impl AgentHarness {
             let mut stream_failure = false;
             let mut last_streamed_sig: Option<String> = None;
             const MAX_STREAMED_CHAIN: usize = 4;
+            // Paint strokes, fills and palette clicks can be undone, so a drawing plan runs
+            // while it is still arriving instead of after it.
+            let paint_window = last_snap.as_ref()
+                .filter(|s| input.is_final && !reviewing_paint && s.window.is_foreground
+                    && s.window.process_name.eq_ignore_ascii_case("mspaint.exe")
+                    && (drawing_request(&input.text) || drawing_follow_up(&input.text)))
+                .map(|s| s.window.rect);
             let mut streamed_in_turn = 0usize;
             let mut navigation_snapshot = None;
             let mut stream_order_held = false;
@@ -3837,17 +3856,19 @@ impl AgentHarness {
                             && !self.hub.is_paused() && steer_rx.is_empty();
                         #[cfg(not(target_os = "linux"))]
                         let game_direction = false;
+                        let paint_step = paint_window.is_some_and(|w| plain_paint_step(&s_act.step, w, paper));
+                        let chain_limit = if paint_step { MAX_PAINT_CHAIN } else { MAX_STREAMED_CHAIN };
                         if s_act.is_consequential
                             || violates_draft_hold(&input.text, &s_act.step.tool, &s_act.step.args)
                             || blocks_automatic_reload(&input.text, &s_act.step.tool, &s_act.step.args, last_snap.as_ref()).is_some()
-                            || streamed_in_turn >= MAX_STREAMED_CHAIN
+                            || streamed_in_turn >= chain_limit
                             || crate::plan_guard::blocks_click_for_highlight_goal(
                                 &input.text,
                                 &s_act.step,
                                 last_snap.as_ref(),
                             )
                             .is_some()
-                            || !game_direction && !crate::plan_guard::is_safe_early_stream_action(
+                            || !game_direction && !paint_step && !crate::plan_guard::is_safe_early_stream_action(
                                 &s_act.step,
                                 last_snap.as_ref(),
                             )
@@ -3871,7 +3892,9 @@ impl AgentHarness {
                             }
                         }
                         let s_sig = format!("{}:{}", s_act.step.tool, s_act.step.args);
-                        if !game_direction && last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
+                        // A repeated palette or canvas click is part of the picture, and skipping
+                        // it here would run it after the steps that follow.
+                        if !game_direction && !paint_step && last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
                             continue;
                         }
                         // Safe early streaming dispatch (DIVE2.md §3): executes validated complete
@@ -3975,7 +3998,7 @@ impl AgentHarness {
                                     &s_act.step.args,
                                     last_snap.as_ref(),
                                     &cfg,
-                                    !game_direction,
+                                    !game_direction && !paint_step,
                                     Some(self.hub.clone()),
                                     game_direction,
                                     true,
@@ -3995,6 +4018,7 @@ impl AgentHarness {
                                     format!("Stream · {}", exec.summary), &exec.output).with_duration(exec.duration_ms));
                                 total_actions_count += 1;
                                 task_actions_taken += 1;
+                                task_drew |= marks_canvas(&exec.tool);
                                 observation.note(&exec, &s_act.step.args);
                                 if !exec.aborted_by_user {
                                     repeated_route = routes.note(turn_intent_gen, last_snap.as_ref(), &exec.tool, &s_act.step.args);
@@ -4046,6 +4070,18 @@ impl AgentHarness {
                                     session_chain::is_secret(&s_act.step.tool, &s_act.step.args, &input.text, last_snap.as_ref()));
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
+                                if paint_step {
+                                    // The picture still gets its visual check, and clicks keep
+                                    // the short pause a buffered step would have.
+                                    if matches!(exec.tool.as_str(), "draw_strokes" | "drag")
+                                        && verify_passes < MAX_VISUAL_VERIFY_PASSES
+                                    {
+                                        needs_visual_verify = true;
+                                    }
+                                    if needs_input_settle(true, &exec.tool) {
+                                        tokio::time::sleep(Duration::from_millis(30)).await;
+                                    }
+                                }
                                 if let Some(s) = exec.new_snapshot {
                                     self.record_snapshot_visit(&s);
                                     exec_gate.note_dom_refreshed();
@@ -4306,6 +4342,8 @@ impl AgentHarness {
                 None => break,
             };
 
+            // `RUST_LOG=buadive_agent::reply=debug` shows exactly what the model answered.
+            tracing::debug!(target: "buadive_agent::reply", step, reply = %resp.raw_text);
             // A healthy response ends the outage. Later turns get their own retry budget.
             retry_attempts = 0;
             context_fill = resp.context.or(if req.new_session { None } else { context_fill });
@@ -4505,6 +4543,13 @@ impl AgentHarness {
                             summary.trim(),
                             input.text
                         );
+                        continue;
+                    }
+                    if empty_canvas_rejects < 2 && !self.hub.is_cancelled()
+                        && nothing_drawn(&input.text, &summary, task_drew)
+                    {
+                        empty_canvas_rejects += 1;
+                        recovery_note = NOTHING_DRAWN.into();
                         continue;
                     }
                     // Reject unverified "Highlighted ..." claims when the user asked to highlight/annotate
@@ -5249,9 +5294,18 @@ impl AgentHarness {
                                         }
                                     }
                                 }
-                                GateVerdict::RejectStaleGeneration { .. }
-                                | GateVerdict::RejectStaleIntentGeneration { .. } => {
+                                GateVerdict::RejectStaleGeneration { .. } => {
                                     aborted = true;
+                                    break;
+                                }
+                                // The request changed while this plan was arriving. Plan again
+                                // for the new wording; only Stop ends the run.
+                                GateVerdict::RejectStaleIntentGeneration { .. } => {
+                                    recovery_note = format!(
+                                        "The user changed the request, so these planned steps did not run. Plan again from the current screen for: \"{}\".",
+                                        input.text
+                                    );
+                                    if pinned_hwnd.is_none() { last_snap = None; }
                                     break;
                                 }
                                 GateVerdict::RejectDuplicate(_) => continue,
@@ -5494,6 +5548,13 @@ impl AgentHarness {
                             {
                                 unexecuted_done_rejects += 1;
                                 recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
+                                break;
+                            }
+                            if empty_canvas_rejects < 2 && !self.hub.is_cancelled()
+                                && nothing_drawn(&input.text, &final_summary, task_drew)
+                            {
+                                empty_canvas_rejects += 1;
+                                recovery_note = NOTHING_DRAWN.into();
                                 break;
                             }
                             // If a canvas visual review admits an uncolored/unfinished part while we still
@@ -6138,6 +6199,7 @@ impl AgentHarness {
                                     session_chain::is_secret(&planned.tool, &planned.args, &input.text, last_snap.as_ref()));
                                 total_actions_count += 1;
                                 task_actions_taken += 1;
+                                task_drew |= marks_canvas(&planned.tool);
                                 if recent_actions.len() > 10 {
                                     recent_actions.remove(0);
                                 }
@@ -6658,7 +6720,7 @@ impl AgentHarness {
                 pending.insert(0, Paused {
                     queued: true, record: None, input: queued, status: PausedTaskStatus::new(&goal),
                     prefix: String::new(), actions: Vec::new(), last_result: String::new(),
-                    window: None, verify: false, passes: 0, round: 0, created_at: Instant::now(),
+                    window: None, verify: false, passes: 0, round: 0, created_at: Instant::now(), drew: false,
                 });
                 self.live_status.write().set_paused_tasks(pending);
                 self.traces.push_event(run_id, TraceEvent::new(step,
@@ -8037,7 +8099,37 @@ fn is_placeholder_done(summary: &str) -> bool {
     )
 }
 
-fn drawing_request(goal: &str) -> bool {
+/// A drawing request can't end before anything was drawn, whatever the reply claims. Without this a
+/// model whose draw steps never ran could finish with "I can't verify the diagram was drawn".
+fn nothing_drawn(goal: &str, summary: &str, drew: bool) -> bool {
+    let low = summary.to_ascii_lowercase().replace('’', "'");
+    // A question back to the user is a reply, not a claim that the picture exists.
+    let asks = summary.trim_end().ends_with('?')
+        || ["please restate", "please specify", "haven't said what", "don't have enough of your original instruction",
+            "don't have the rest of the task", "don't have the original request"].iter().any(|p| low.contains(p));
+    !drew && !asks && drawing_request(goal) && !is_informational_question(goal)
+}
+
+const NOTHING_DRAWN: &str = "Nothing has been drawn for this request: no draw_strokes, drag or type_text has run, and any draw steps you planned earlier did not execute. Draw it now with draw_strokes on an open canvas (open one first if none is open), then finish. If drawing is impossible here, say why.";
+
+/// Tools that put marks or words on a canvas.
+fn marks_canvas(tool: &str) -> bool {
+    matches!(tool, "draw_strokes" | "drag" | "drag_drop" | "type_text" | "clipboard_write" | "clipboard_copy_files")
+}
+
+#[test]
+fn a_drawing_request_cannot_finish_with_an_empty_canvas() {
+    let goal = "Okay, now can you open Excalidraw and draw me a diagram of an AI harness.";
+    assert!(nothing_drawn(goal, "I can't verify that the diagram was drawn on the canvas.", false));
+    assert!(nothing_drawn(goal, "The diagram wasn't verified on the canvas.", false));
+    assert!(!nothing_drawn(goal, "Drew the harness diagram.", true));
+    assert!(!nothing_drawn(goal, "Which harness do you mean?", false));
+    assert!(!nothing_drawn("What can you draw?", "Diagrams and sketches.", false));
+    assert!(!nothing_drawn("Open Calculator", "Calculator is open.", false));
+    assert!(nothing_drawn(goal, "I couldn't confirm the diagram was drawn.", false));
+}
+
+pub(crate) fn drawing_request(goal: &str) -> bool {
     goal.split(|c: char| !c.is_alphanumeric()).any(|word|
         matches!(word.to_ascii_lowercase().as_str(), "draw" | "sketch" | "illustrate" | "drawing")
             || has_prefix(word, &["deseneaz", "desenez", "desena", "schiteaz", "schitez", "picteaz", "pictez"])
@@ -9746,6 +9838,50 @@ fn keyboard_observation_requires_plain_keys_and_a_fresh_frame() {
         assert!(!keys_then_frame(&[key("right"), step, frame()]));
     }
     assert!(!keys_then_frame(&[key("left"), action("screenshot", serde_json::json!({"copy_to_clipboard":true}))]));
+}
+
+/// The most drawing steps that may run while one reply is still arriving.
+const MAX_PAINT_CHAIN: usize = 64;
+
+/// A drawing step safe to run before the whole plan has arrived: strokes that stay on
+/// the paper (the rest are refitted with the full plan), or a plain click or drag inside
+/// the Paint window.
+fn plain_paint_step(step: &PlannedStep, window: buadive_uia::Rect, paper: Option<[i32; 4]>) -> bool {
+    let point = |x: &str, y: &str| {
+        let get = |k: &str| step.args.get(k).and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok());
+        get(x).zip(get(y))
+    };
+    let inside = |p: Option<(i32, i32)>| p.is_some_and(|(x, y)| window.contains_point(x, y));
+    let flag = |k: &str| step.args.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    match step.tool.as_str() {
+        "draw_strokes" => paper.is_none_or(|bounds| {
+            let mut fitted = step.args.clone();
+            crate::executor::fit_paper(&mut fitted, bounds);
+            fitted == step.args
+        }),
+        "drag" => inside(point("from_x", "from_y")) && inside(point("to_x", "to_y")),
+        "click" => {
+            !flag("double") && !flag("right")
+                && (step.args.get("name").is_some() || inside(point("x", "y")))
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn paint_steps_that_may_run_while_streaming() {
+    let step = |tool: &str, args| PlannedStep { tool: tool.into(), args };
+    let window = buadive_uia::Rect { left: 0, top: 0, right: 1000, bottom: 800 };
+    let paper = Some([100, 200, 900, 700]);
+    let ok = |s: PlannedStep| plain_paint_step(&s, window, paper);
+    assert!(ok(step("click", serde_json::json!({"name":"Pencil"}))));
+    assert!(ok(step("click", serde_json::json!({"x":500,"y":400}))));
+    assert!(!ok(step("click", serde_json::json!({"x":500,"y":900}))));
+    assert!(!ok(step("click", serde_json::json!({"x":500,"y":400,"double":true}))));
+    assert!(ok(step("draw_strokes", serde_json::json!({"strokes":[[[200,300],[400,500]]]}))));
+    // Off the paper: the full plan refits it.
+    assert!(!ok(step("draw_strokes", serde_json::json!({"strokes":[[[0,0],[950,750]]]}))));
+    assert!(!ok(step("hotkey", serde_json::json!({"keys":"ctrl+a"}))));
 }
 
 fn needs_input_settle(static_canvas: bool, tool: &str) -> bool {
