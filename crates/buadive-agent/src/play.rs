@@ -22,8 +22,10 @@ use std::time::{Duration, Instant};
 
 const MIN_FRAME: Duration = Duration::from_millis(12);
 const TAP_MS: i64 = 35;
-/// A click takes about 100 ms to show on screen.
-const CLICK_SHOWS: Duration = Duration::from_millis(180);
+/// A click shows on screen about 115 ms later. The look after one returns no sooner than the
+/// first of these, and waits no longer than the second for the clicked spot to change.
+const CLICK_SHOWS: Duration = Duration::from_millis(110);
+const CLICK_WAIT: Duration = Duration::from_millis(180);
 const MAX_INPUTS: u64 = 5_000;
 const LOG_LINES: usize = 30;
 
@@ -199,10 +201,13 @@ impl Session {
         self.check()?;
         let mut frame = self.capture()?;
         // A look taken sooner than a click shows sees what was just hit still there, and the
-        // script clicks it again.
-        while self.clicked_at.elapsed() < CLICK_SHOWS
-            && self.clicked.iter().any(|&spot| !self.differs_at(&frame, spot))
-        {
+        // script clicks it again. A moving target changes its spot at once, so time counts too.
+        while !self.clicked.is_empty() {
+            let waited = self.clicked_at.elapsed();
+            let shown = self.clicked.iter().all(|&spot| self.differs_at(&frame, spot));
+            if waited >= CLICK_WAIT || (waited >= CLICK_SHOWS && shown) {
+                break;
+            }
             self.check()?;
             frame = self.capture()?;
         }
@@ -817,6 +822,13 @@ mod tests {
         // Both clicks left together. A spot that never changes is waited for only so long.
         assert_eq!(events, ["click 65 25", "click 5 5", "click 5 5"]);
         assert!(report.elapsed < Duration::from_secs(1), "{report}");
+        // A moving target changes its spot at once, before the click can have shown.
+        let (report, _) = play(
+            r#"click(100, 65); let t = now(); look(); print(now() - t >= 100);"#,
+            runner,
+            short(),
+        );
+        assert_eq!(report.log, ["true"], "{report}");
     }
 
     #[test]
