@@ -330,13 +330,17 @@ impl IncrementalWordSteerer {
             }
         }
 
-        if complete_words.len() < prev_len + self.stride {
+        // A change of mind counts from its first words, so work stops before the sentence ends.
+        let corrected = !self.has_started
+            && complete_words.len() >= 2
+            && buadive_core::is_correction(&complete_words.join(" "));
+        if complete_words.len() < prev_len + self.stride && !corrected {
             return SteerDecision::None;
         }
 
         // Nemotron often releases 2–5 words at once. Keep the stride anchored
         // to the utterance, even when one decoder update crosses two boundaries.
-        let complete_words = if require_word_boundary {
+        let complete_words = if require_word_boundary || corrected {
             complete_words
         } else if !self.has_started && !has_actionable_starter(&complete_words[..prev_len + self.stride]) {
             // Skip pure conversational filler ("Uh, can you") AND bare objectless verbs
@@ -1224,6 +1228,14 @@ mod tests {
         // The rest of the sentence turned out to be a task.
         let (decision, _) = steerer.on_partial_adaptive("Hide the notch and open YouTube please.", false);
         assert!(matches!(decision, SteerDecision::EmitPartial { .. }), "{decision:?}");
+    }
+
+    #[test]
+    fn a_correction_is_sent_from_its_first_words() {
+        let mut s = IncrementalWordSteerer::new(3);
+        assert!(matches!(s.on_partial("Actually, London ", false), SteerDecision::EmitPartial { .. }));
+        s.reset();
+        assert_eq!(s.on_partial("Open Chrome ", false), SteerDecision::None);
     }
 
     #[test]
