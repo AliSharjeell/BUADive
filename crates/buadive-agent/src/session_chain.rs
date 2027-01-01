@@ -88,6 +88,7 @@ enum Kind {
     Action,
     Reply,
     Notes,
+    Clarification,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +137,12 @@ impl Transcript {
         let limit = if matches!(tool, "read_page" | "read_file") { PAGE_CHARS } else { OUTPUT_CHARS };
         let output = clip(&output.trim().replace('\n', " / "), limit);
         self.push(Kind::Action, format!("▸ {tool} {input} ⎿ {output}"));
+    }
+
+    pub fn clarification(&mut self, question: &str, answer: &str) {
+        let question = clip(question.trim(), NOTES_CHARS);
+        let answer = clip(answer.trim(), NOTES_CHARS);
+        self.push(Kind::Clarification, format!("Q: {question:?} A: {answer:?}"));
     }
 
     pub fn reply(&mut self, text: &str) {
@@ -306,6 +313,21 @@ impl SavedSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clarification_preserves_streamed_action_order_in_transcript() {
+        let mut transcript = Transcript::default();
+        transcript.user("Open the editor and select the right file");
+        transcript.action("open_app", &serde_json::json!({"name":"Editor"}), "Opened", false);
+        transcript.clarification("Which file?", "Project A");
+        transcript.action("click", &serde_json::json!({"name":"Project A"}), "Selected", false);
+        let log = transcript.render(4000, false);
+        assert!(log.find("open_app").unwrap() < log.find("Which file?").unwrap());
+        assert!(log.find("Which file?").unwrap() < log.find("click").unwrap());
+        assert!(log.contains("not action authorization"));
+        let restored: Transcript = serde_json::from_str(&serde_json::to_string(&transcript).unwrap()).unwrap();
+        assert_eq!(log, restored.render(4000, false));
+    }
+
     use serde_json::json;
 
     fn fill(used: u64) -> Option<ContextFill> {

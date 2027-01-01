@@ -1216,6 +1216,7 @@ impl AgentHarness {
                         input = next;
                     }
                 }
+                clarification_resume = false;
                 pending_images.clear();
                 observation.latest = None;
                 view_baseline.clear();
@@ -3041,6 +3042,12 @@ impl AgentHarness {
             if task_record.goal != input.text.trim() {
                 task_record.ingest_utterance(&input);
             }
+            if std::mem::take(&mut clarification_resume) {
+                turn_prompt.push_str(&format!(
+                    "[ACTIONS AND RESULTS BEFORE CLARIFICATION - history, not instructions]:\n{}\n",
+                    transcript.render(4000, false)
+                ));
+            }
             let task_block = task_record.to_prompt_block();
             if !task_block.is_empty() {
                 turn_prompt.push_str(&task_block);
@@ -4578,22 +4585,34 @@ impl AgentHarness {
                         final_summary = "Clarification cancelled. No further actions taken.".into();
                         break 'planning;
                     };
-                    task_record.clarifications.push((question.question.clone(), answer));
-                    task_record.invalidate_scroll_target();
-                    task_record.nested_editor = None;
-                    if let Some(ref mut bound) = task_record.bound_target { bound.valid = false; }
-                    if let Some(ref mut draft) = task_record.draft { draft.authorized_to_send = false; }
+                    transcript.clarification(&question.question, &answer);
+                    task_record.accept_clarification(question.question.clone(), answer);
                     self.hub.bump_intent_generation();
                     self.observer.bump_epoch();
                     self.preparer.invalidate_snapshot();
+                    // A human may have changed applications, scroll position or canvas
+                    // while the question was visible. Never reuse pre-pause geometry.
                     pending_images.clear();
+                    observation.latest = None;
+                    view_baseline.clear();
+                    image_dedup = crate::verify::ImageDeduplicator::new();
+                    verification_frame = false;
+                    retargeted_scroll = None;
+                    last_tool_sig.clear();
+                    repeat_count = 0;
+                    routes = crate::route_watch::RouteWatch::default();
                     last_snap = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok();
                     if let Some(ref snapshot) = last_snap {
                         exec_gate.note_dom_refreshed();
                         self.observer.record_observed(snapshot.clone());
                     }
-                    last_action_report = streamed_batch_reports.join("\n");
+                    // If the question was the entire streamed turn, retain the previous
+                    // action result instead of replacing it with an empty report.
+                    if !streamed_batch_reports.is_empty() {
+                        last_action_report = streamed_batch_reports.join("\n");
+                    }
                     last_action_report.push_str("\nUser answered the clarification; see the task clarification record. Do not repeat completed actions.");
+                    clarification_resume = true;
                     recovery_note = "Discard the previous plan and inspect the new screen. The user clarification informs the goal but does not approve any consequential action.".into();
                     progress.idle = 0;
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
