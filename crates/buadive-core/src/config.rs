@@ -211,6 +211,10 @@ fn default_pointer_protection() -> bool {
     cfg!(windows)
 }
 
+fn default_speech_percent() -> u16 {
+    100
+}
+
 fn default_false() -> bool {
     false
 }
@@ -370,6 +374,12 @@ pub struct VoiceConfig {
     pub elevenlabs_api_key: String,
     #[serde(default)]
     pub elevenlabs_voice_id: String,
+    /// Pace of the on-device spoken replies, in percent of the voice's own.
+    #[serde(default = "default_speech_percent")]
+    pub speech_speed: u16,
+    /// Loudness of spoken replies, in percent.
+    #[serde(default = "default_speech_percent")]
+    pub speech_volume: u16,
     /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
     #[serde(default = "default_voice_idle_unload_secs")]
     pub idle_unload_secs: u64,
@@ -458,8 +468,22 @@ impl Default for VoiceConfig {
             speech_output: SpeechOutput::Piper,
             elevenlabs_api_key: String::new(),
             elevenlabs_voice_id: String::new(),
+            speech_speed: default_speech_percent(),
+            speech_volume: default_speech_percent(),
             idle_unload_secs: default_voice_idle_unload_secs(),
         }
+    }
+}
+
+impl VoiceConfig {
+    /// Speaking pace as a multiplier, within what the on-device voices take.
+    pub fn speech_rate(&self) -> f32 {
+        f32::from(self.speech_speed.clamp(50, 200)) / 100.
+    }
+
+    /// Playback gain for spoken replies.
+    pub fn speech_gain(&self) -> f32 {
+        f32::from(self.speech_volume.min(100)) / 100.
     }
 }
 
@@ -1334,6 +1358,19 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_speed_and_volume_default_to_normal_and_stay_in_range() {
+        // A config saved before these settings existed.
+        let mut saved = serde_json::to_value(VoiceConfig::default()).unwrap();
+        saved.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "speech_speed" | "speech_volume"));
+        let mut voice: VoiceConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!((voice.speech_rate(), voice.speech_gain()), (1.0, 1.0));
+        (voice.speech_speed, voice.speech_volume) = (10, 400);
+        assert_eq!((voice.speech_rate(), voice.speech_gain()), (0.5, 1.0));
+        (voice.speech_speed, voice.speech_volume) = (1000, 25);
+        assert_eq!((voice.speech_rate(), voice.speech_gain()), (2.0, 0.25));
+    }
 
     #[test]
     fn cohere_size_follows_memory() {
