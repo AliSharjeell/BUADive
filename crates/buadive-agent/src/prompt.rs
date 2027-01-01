@@ -26,6 +26,7 @@ TOOLS (use exact schema):
 - drag {from_x?,from_y?,to_x?,to_y?,dx?,dy?,button?,modifiers?,hold_ms?,duration_ms?,easing?,relative?} | hold_key {key,duration_ms} | relative_move {dx,dy,duration_ms?,easing?}
 - drag_drop {from_id?,from_ids?,from_name?,from_names?,from_points?,to_window?,to_id?,to_name?,to_x?,to_y?} (real OS drag-and-drop for 1 or multiple files without copy/paste! Handles multi-selection internally — NEVER manually click or hold_key files beforehand; omit to_window for same-window drags!) | clipboard_copy_files {paths,paste?,as_image?}
 - draw_strokes {strokes?,shapes?,smooth?} | clipboard_read {max_chars?} | clipboard_write {text,paste?,x?,y?}
+- play {script,seconds?} (moving or timed games only: your script runs on this PC about 60 times a second and clicks and presses keys itself; the REAL-TIME GAMES guide has its API)
 - snippet {window?,crop?,max_width?,attach?,x?,y?,width?,height?,resolution?,copy_to_clipboard?,save_path?}
 - annotate_screen {id?,name?,visual?,color?,label?,duration_ms?,items?} | clear_annotations {} | app_control {action:"stop_listening|hide_notch|show_notch|open_window"}
 - wait {wait_for_exact?,wait_for_button?,wait_for?,wait_gone?,watch_id?,watch_name?,current_value?,watch_text?,until_change?,ms?}
@@ -69,14 +70,16 @@ Zero preamble, minimal tokens! Krillion: [type_text(id,text,press_enter:true), w
 
 /// For moving and timed games, where a model call per move is far too slow.
 const ADDENDUM_PLAY: &str = r#"[APP GUIDE: REAL-TIME GAMES]
-A model call per move is far too slow for a moving or timed game. Call play {"script":"...","seconds":30}: the script runs on this PC about 60 times a second on the game picture. Its coordinates are the pixels of the newest screenshot you were sent (take a 480p one first if you have none). If the game waits for a key or click to start or restart, send it from inside the script after look(): anything sent before play runs plays on with nobody watching. A click that only gives the game the focus is fine first.
+A model call per move is far too slow for a moving or timed game: every reply takes seconds, so single clicks or keys arrive too late. For any game where things move, appear or time out, take one 480p screenshot (if you have none) and then call play {"script":"...","seconds":30}: the script runs on this PC about 60 times a second on the game picture, with the screenshot's pixel coordinates. Start or restart the game from inside the script after look(); never start it with a separate click or key, which leaves it playing with nobody watching (a click that only gives the focus is fine first).
 The script is Rhai (Rust-like: let, if, while, loop, for i in 0..n, arrays, #{maps}, fn; a fn sees only its parameters). Colours are 0xRRGGBB.
 - look() next frame; width() height(); color(x,y); near(a,b[,tol])
 - count(c,x,y,w,h[,tol]) pixels of colour c; other(c,x,y,w,h[,tol]) pixels not c, for obstacles on a plain background
-- find(c,x,y,w,h[,tol]) and find_other(...) give patches [#{x,y,w,h,n}], largest first, x,y = centre
+- find(c,x,y,w,h[,tol]) and find_other(...) give patches [#{x,y,w,h,n,color}], largest first, x,y = centre, color = the patch's average (tells a bomb from a fruit better than one pixel)
+- screen colours can differ from what you expect by 40+ (colour profiles): take them from print(color(x,y)) or a patch's color, or search for what differs from the background
 - changed(x,y,w,h) and moved(x,y,w,h): what moved since the last look()
 - grid(x,y,w,h,cols,rows): rows of cell colours, for boards
-- tap(key[,ms]) press(key) release(key) click(x,y) hover(x,y) drag(x1,y1,x2,y2,ms); keys left right up down space enter shift a-z 0-9
+- tap(key[,ms]) press(key) release(key) click(x,y) hover(x,y) drag(x1,y1,x2,y2,ms); keys left right up down space enter shift a-z 0-9. The script waits while it drags: a swipe or slice needs only ms=20. Keep away from hazards: check for them first
+- what you see is about 0.1 s old: aim ahead of what moves and keep that margin from hazards. After a click the next look() waits (at most 0.2 s) until the clicked spot changes, so you do not hit it twice; click every target you can see before the next look()
 - sleep(ms) now() print(x) done(why)
 Loop on look(). Keep state (positions, speed) and act ahead of time rather than late; for board games search for the best move each turn. Check on the next frame that your own move took, call done() when the game ends, and print what you need to know. You get that back with a picture of the game as play left it: judge from it, do not wait on a finished game, and if it lost, fix the script and play again."#;
 
@@ -129,6 +132,7 @@ TOOLS:
 28. memory_save {"kind":"scratchpad|memory|note","key":"short title","content":"markdown text"} — persist active task scratchpad, drafts/messages to send, or long-term facts to `.md` files (instant <1ms).
 29. memory_search {"query":"keywords"} — search all `.md` memory & session logs to recall past messages, people, or context even after 1M tokens (<1ms).
 30. memory_read {"file":"scratchpad.md|memory.md|session-log.md|session-summaries.md|notes/<name>.md|index"} — read markdown memory directly; "index" lists the files.
+30b. play {"script":"...","seconds":30} — for moving or timed games only: your script runs on this PC about 60 times a second on the game picture and clicks and presses keys itself; the REAL-TIME GAMES guide has its API.
 31. done {"summary":"..."} — mark task complete and show the concise answer in the Dynamic Notch.
 
 RULES:
@@ -255,6 +259,14 @@ fn real_time_games_get_the_play_tool() {
     }
     for goal in ["claim the refund", "play some jazz on spotify", "open my emails"] {
         assert!(!lazy_app_addendum("chrome.exe", "", goal).contains("play {"), "{goal}");
+    }
+}
+
+#[test]
+fn both_planners_list_the_play_tool() {
+    // A tool that only the lazy guide named was read as not permitted.
+    for prompt in [core_system_prompt(), system_prompt()] {
+        assert!(prompt.contains("play {"));
     }
 }
 

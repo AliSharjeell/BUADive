@@ -860,6 +860,8 @@ impl AgentHarness {
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
         let mut task_actions_taken = 0usize;
+        // Set once play has run, or once the model has been told to use it.
+        let mut game_hinted = false;
         let mut task_drew = false;
         let mut empty_canvas_rejects = 0usize;
         let mut committed_prefix = String::new();
@@ -5687,6 +5689,15 @@ impl AgentHarness {
                             recovery_note = block_reason;
                             break;
                         }
+                        // A model tends to start a live game with a click and then chase it one reply at a
+                        // time, so the first click on a game picture is held once.
+                        if !game_hinted && planned.tool == "click"
+                            && last_snap.as_ref().is_some_and(|s| clicks_live_game(&planned.args, s, &input.text))
+                        {
+                            game_hinted = true;
+                            batch_reports.push("- click not sent: this looks like a live game, where one click per reply arrives too late. You have a play tool for this (see the REAL-TIME GAMES guide): take a 480p screenshot if you have none, then call play and start the game from inside the script. If nothing in it moves or times out, click again.".into());
+                            break;
+                        }
                         // Catch empty `click {}` hallucinations cleanly before executor dispatch.
                         if planned.tool == "click" {
                             let has_any_target = planned.args.get("id").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
@@ -6050,6 +6061,7 @@ impl AgentHarness {
                                 if is_non_nav_interaction_tool(&exec.tool) {
                                     non_nav_actions_executed += 1;
                                 }
+                                game_hinted |= exec.tool == "play";
                                 if matches!(exec.tool.as_str(), "annotate_screen" | "highlight") {
                                     annotation_succeeded = true;
                                 }
@@ -7653,6 +7665,48 @@ pub(crate) fn media_region(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
         })
         .filter(|r| r.width() >= 320 && r.height() >= 240 && r.area() * 4 >= page.area())
         .max_by_key(buadive_uia::Rect::area)
+}
+
+/// Whether a click lands on the picture of a real-time game.
+fn clicks_live_game(args: &serde_json::Value, snap: &UiSnapshot, goal: &str) -> bool {
+    if !crate::prompt::lazy_app_addendum(&snap.window.process_name, &snap.window.title, goal).contains("REAL-TIME GAMES") {
+        return false;
+    }
+    let Some(picture) = media_region(snap) else { return false };
+    let number = |key: &str| args.get(key).and_then(serde_json::Value::as_i64).map(|v| v as i32);
+    // Image pixels are given on the screenshot, which shows the picture.
+    if args.get("ix").is_some() {
+        return true;
+    }
+    let point = number("x").zip(number("y")).or_else(|| {
+        snap.find_node(args.get("id").and_then(serde_json::Value::as_str), args.get("name").and_then(serde_json::Value::as_str))
+            .map(|n| n.center())
+    });
+    point.is_some_and(|(x, y)| picture.contains_point(x, y))
+}
+
+#[test]
+fn the_first_click_on_a_live_game_is_recognised() {
+    use buadive_uia::{Rect, UiAction, UiNode, WindowInfo};
+    let node = |id: &str, role: &str, left, top, right, bottom| UiNode {
+        id: id.into(),
+        role: role.into(),
+        rect: Rect { left, top, right, bottom },
+        actions: vec![UiAction::Invoke],
+        is_enabled: true,
+        ..Default::default()
+    };
+    let snap = UiSnapshot {
+        window: WindowInfo { rect: Rect { left: 0, top: 0, right: 1600, bottom: 1000 }, title: "bua-moles ready".into(), ..Default::default() },
+        nodes: vec![node("e1", "doc", 0, 100, 1600, 1000), node("e2", "img", 200, 200, 1400, 900), node("e3", "btn", 10, 10, 90, 60)],
+        ..Default::default()
+    };
+    let click = |args: serde_json::Value| clicks_live_game(&args, &snap, "Play the game in this window");
+    assert!(click(serde_json::json!({"id": "e2"})));
+    assert!(click(serde_json::json!({"x": 700, "y": 500})));
+    assert!(click(serde_json::json!({"ix": 10, "iy": 10})));
+    assert!(!click(serde_json::json!({"id": "e3"})));
+    assert!(!clicks_live_game(&serde_json::json!({"id": "e2"}), &UiSnapshot { window: WindowInfo { title: "Photos".into(), ..snap.window.clone() }, ..snap.clone() }, "open the picture"));
 }
 
 #[test]
@@ -9282,6 +9336,7 @@ fn is_non_nav_interaction_tool(tool: &str) -> bool {
             | "select"
             | "expand"
             | "snippet"
+            | "play"
     )
 }
 
