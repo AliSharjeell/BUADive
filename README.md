@@ -31,7 +31,7 @@ Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “an
 
 ## Why BUA Dive
 
-- **Use the AI you already pay for.** Sign in with ChatGPT (Codex), Claude Code, Antigravity, Cursor, OpenCode, Grok, Kiro or Pi, or bring an API key or a local model.
+- **Use the AI you already pay for.** Sign in with ChatGPT (Codex), Claude Code, Antigravity, Cursor, OpenCode, Grok, Kiro, Qoder or Pi, or bring an API key or a local model.
 - **Fast where it counts.** Simple commands run on your PC without asking a model. For everything else it reads the screen as a compact list of controls, runs several actions per reply, and watches the screen itself instead of asking the model “has it changed?”.
 - **Talk over it.** Correct it, pause it, queue the next job or drop the current one while it is working.
 - **Speech stays on your computer.** Recognition runs locally, in many languages.
@@ -90,7 +90,7 @@ Choose your active provider and model under **Settings → Model → Connection*
 
 ### Subscriptions you already have
 
-**ChatGPT (Codex), Claude Code, Antigravity, Cursor, OpenCode, Grok, Kiro and Pi.** BUA Dive drives each vendor's own tool, so that plan's models, limits and charges apply.
+**ChatGPT (Codex), Claude Code, Antigravity, Cursor, OpenCode, Grok, Kiro, Qoder and Pi.** BUA Dive drives each vendor's own tool, so that plan's models, limits and charges apply.
 
 For Codex, Claude and Antigravity you can add several accounts with **+ Add provider**. Each has its own login, model and reasoning effort.
 
