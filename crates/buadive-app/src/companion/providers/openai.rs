@@ -21,6 +21,7 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("AI/ML API", "https://api.aimlapi.com/v1"),
     ("MartLLM", "https://api.martllm.com/v1"),
     ("AI API (aiapi.network)", AIAPI_NETWORK_URL),
+    ("QuickSilver Pro", "https://api.quicksilverpro.io/v1"),
     ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
     ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
 ];
