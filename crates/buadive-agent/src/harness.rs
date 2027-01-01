@@ -5663,21 +5663,8 @@ impl AgentHarness {
                             break;
                         }
 
-                        // If this is step 2+ of a batch and references an ID from pre_batch_snap,
-                        // enrich with its exact element name so re-lookup survives DOM shifts!
-                        if idx > 0 {
-                            if let (Some(pre), Some(obj)) = (&pre_batch_snap, planned.args.as_object_mut()) {
-                                if !obj.contains_key("name") {
-                                    if let Some(id_str) = obj.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
-                                        if let Some(orig) = pre.find_node(Some(&id_str), None) {
-                                            if !orig.name.is_empty() {
-                                                obj.insert("name".into(), serde_json::Value::String(orig.name.clone()));
-                                                obj.remove("id");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        if idx > 0 && let Some(seen) = &pre_batch_snap {
+                            name_the_target(&mut planned.args, seen);
                         }
 
                         // Block accidental click on highlight-only / "not click" goals (e.g. clicking
@@ -7451,6 +7438,34 @@ pub(crate) fn chess_board_rect(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
                 bottom: top + size,
             })
         })
+}
+
+/// A later step of a batch holds an id from the screen the model saw. Swaps it for the control's
+/// name, which survives that screen shifting. An id `find` has just taken from a newer screen is
+/// left alone: on the old screen it belongs to some other control.
+fn name_the_target(args: &mut serde_json::Value, seen: &UiSnapshot) {
+    let Some(args) = args.as_object_mut() else { return };
+    if args.contains_key("name") || args.contains_key("find") {
+        return;
+    }
+    let target = args.get("id").and_then(|v| v.as_str()).and_then(|id| seen.find_node(Some(id), None));
+    if let Some(node) = target.filter(|n| !n.name.is_empty()) {
+        args.insert("name".into(), node.name.clone().into());
+        args.remove("id");
+    }
+}
+
+#[test]
+fn only_an_id_from_the_seen_screen_is_swapped_for_its_name() {
+    let node = buadive_uia::UiNode { id: "e10".into(), role: "group".into(), name: "Basic".into(), ..Default::default() };
+    let seen = UiSnapshot { nodes: vec![node], ..Default::default() };
+    let mut args = serde_json::json!({"id": "e10"});
+    name_the_target(&mut args, &seen);
+    assert_eq!(args, serde_json::json!({"name": "Basic"}));
+    let found = serde_json::json!({"id": "e10", "find": "Name", "text": "Sam Lee"});
+    let mut args = found.clone();
+    name_the_target(&mut args, &seen);
+    assert_eq!(args, found);
 }
 
 fn can_reuse_navigation(step: &PlannedStep, age: Duration, hwnd: isize, active: Option<isize>) -> bool {
