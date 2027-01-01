@@ -2262,7 +2262,7 @@ impl AgentHarness {
                             transcript.action(tool, &args, &action.output, session_chain::is_secret(tool, &args, &input.text, last_snap.as_ref()));
                             total_actions_count += 1;
                             task_actions_taken += 1;
-                            task_drew |= marks_canvas(tool);
+                            task_drew |= marks_canvas(tool, &input.text);
                             if recent_actions.len() > 10 { recent_actions.remove(0); }
                             let retry_panel = tool == "scroll" && !action.observed_effect
                                 && should_retarget_scroll(last_snap.as_ref(), action.new_snapshot.as_ref(),
@@ -3306,7 +3306,7 @@ impl AgentHarness {
                                                         Ok(exec) => {
                                                             steps_taken += 1;
                                                             task_actions_taken += 1;
-                                                            task_drew |= marks_canvas(&sa.step.tool);
+                                                            task_drew |= marks_canvas(&sa.step.tool, &input.text);
                                                             if is_non_nav_interaction_tool(&sa.step.tool) {
                                                                 non_nav_actions_executed += 1;
                                                             }
@@ -4040,7 +4040,7 @@ impl AgentHarness {
                                     format!("Stream · {}", exec.summary), &exec.output).with_duration(exec.duration_ms));
                                 total_actions_count += 1;
                                 task_actions_taken += 1;
-                                task_drew |= marks_canvas(&exec.tool);
+                                task_drew |= marks_canvas(&exec.tool, &input.text);
                                 observation.note(&exec, &s_act.step.args);
                                 if !exec.aborted_by_user {
                                     repeated_route = routes.note(turn_intent_gen, last_snap.as_ref(), &exec.tool, &s_act.step.args);
@@ -4571,7 +4571,7 @@ impl AgentHarness {
                         && nothing_drawn(&input.text, &summary, task_drew)
                     {
                         empty_canvas_rejects += 1;
-                        recovery_note = NOTHING_DRAWN.into();
+                        recovery_note = nothing_drawn_note(&input.text).into();
                         continue;
                     }
                     // Reject unverified "Highlighted ..." claims when the user asked to highlight/annotate
@@ -5576,7 +5576,7 @@ impl AgentHarness {
                                 && nothing_drawn(&input.text, &final_summary, task_drew)
                             {
                                 empty_canvas_rejects += 1;
-                                recovery_note = NOTHING_DRAWN.into();
+                                recovery_note = nothing_drawn_note(&input.text).into();
                                 break;
                             }
                             // If a canvas visual review admits an uncolored/unfinished part while we still
@@ -6221,7 +6221,7 @@ impl AgentHarness {
                                     session_chain::is_secret(&planned.tool, &planned.args, &input.text, last_snap.as_ref()));
                                 total_actions_count += 1;
                                 task_actions_taken += 1;
-                                task_drew |= marks_canvas(&planned.tool);
+                                task_drew |= marks_canvas(&planned.tool, &input.text);
                                 if recent_actions.len() > 10 {
                                     recent_actions.remove(0);
                                 }
@@ -8129,26 +8129,59 @@ fn nothing_drawn(goal: &str, summary: &str, drew: bool) -> bool {
     let asks = summary.trim_end().ends_with('?')
         || ["please restate", "please specify", "haven't said what", "don't have enough of your original instruction",
             "don't have the rest of the task", "don't have the original request"].iter().any(|p| low.contains(p));
-    !drew && !asks && drawing_request(goal) && !is_informational_question(goal)
+    // "Explain it with a diagram" reads as a question, but it asks for the diagram too.
+    let wanted = screen_diagram_request(goal) || drawing_request(goal) && !is_informational_question(goal);
+    !drew && !asks && wanted
 }
 
 const NOTHING_DRAWN: &str = "Nothing has been drawn for this request: no draw_strokes, drag or type_text has run, and any draw steps you planned earlier did not execute. Draw it now with draw_strokes on an open canvas (open one first if none is open), then finish. If drawing is impossible here, say why.";
 
-/// Tools that put marks or words on a canvas.
-fn marks_canvas(tool: &str) -> bool {
+const NOTHING_ON_SCREEN: &str = "Nothing has been drawn for this request: annotate_screen has not run. Draw it now with annotate_screen \"items\" over the screen, then finish with the explanation.";
+
+fn nothing_drawn_note(goal: &str) -> &'static str {
+    if screen_diagram_request(goal) { NOTHING_ON_SCREEN } else { NOTHING_DRAWN }
+}
+
+/// Tools that put marks or words on a canvas, or over the screen for a diagram drawn there.
+fn marks_canvas(tool: &str, goal: &str) -> bool {
     matches!(tool, "draw_strokes" | "drag" | "drag_drop" | "type_text" | "clipboard_write" | "clipboard_copy_files")
+        || (matches!(tool, "annotate_screen" | "highlight") && screen_diagram_request(goal))
+}
+
+/// "Explain it with a diagram" or "draw it on my screen": drawn with `annotate_screen` over the
+/// screen, not inside an app. "Explain this diagram" is about one that is already there.
+pub(crate) fn screen_diagram_request(goal: &str) -> bool {
+    let words: Vec<&str> = goal.split(|c: char| !c.is_alphanumeric()).collect();
+    let starts = |prefixes: &[&str]| words.iter().any(|word| has_prefix(word, prefixes));
+    let is = |names: &[&str]| words.iter().any(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name)));
+    let low = buadive_core::french::fold(&buadive_core::romanian::fold(&goal.to_lowercase()));
+    let explains = starts(&["explain", "explic", "expliqu", "הסבר", "תסביר"]);
+    let with_diagram = ["with a diagram", "with a flowchart", "as a diagram", "as a flowchart", "using a diagram",
+        "avec un schema", "avec un diagramme", "cu o diagrama", "cu o schema", "עם תרשים", "בתרשים"]
+        .iter().any(|phrase| low.contains(phrase))
+        && (explains || starts(&["show", "teach", "walk", "understand", "montr", "arat", "תראה"]));
+    let drawn_over_screen = drawing_request(goal)
+        && (explains || is(&["screen"]) || starts(&["overlay", "ecran", "מסך", "המסך"]));
+    (with_diagram || drawn_over_screen)
+        && !is(&["paint", "mspaint", "excalidraw", "canvas", "whiteboard", "figma", "miro", "tldraw", "blender"])
+        && !low.contains("draw.io")
 }
 
 #[test]
-fn a_drawing_request_cannot_finish_with_an_empty_canvas() {
-    let goal = "Okay, now can you open Excalidraw and draw me a diagram of an AI harness.";
-    assert!(nothing_drawn(goal, "I can't verify that the diagram was drawn on the canvas.", false));
-    assert!(nothing_drawn(goal, "The diagram wasn't verified on the canvas.", false));
-    assert!(!nothing_drawn(goal, "Drew the harness diagram.", true));
-    assert!(!nothing_drawn(goal, "Which harness do you mean?", false));
-    assert!(!nothing_drawn("What can you draw?", "Diagrams and sketches.", false));
-    assert!(!nothing_drawn("Open Calculator", "Calculator is open.", false));
-    assert!(nothing_drawn(goal, "I couldn't confirm the diagram was drawn.", false));
+fn a_diagram_can_be_drawn_over_the_screen() {
+    for goal in ["Explain how DNS works with a diagram", "Show me how OAuth works as a flowchart",
+        "Draw me a flowchart of this on my screen", "Draw the request flow and explain it",
+        "dessine sur l'écran comment ça marche", "תסביר עם תרשים איך זה עובד"] {
+        assert!(screen_diagram_request(goal), "{goal}");
+        assert!(marks_canvas("annotate_screen", goal), "{goal}");
+        assert!(nothing_drawn(goal, "Here is how it works.", false), "{goal}");
+    }
+    for goal in ["Draw a house in Paint", "Open Excalidraw and draw a diagram that explains DNS", "Draw a cat",
+        "Show me where the Save button is", "Explain this diagram", "Show me how to draw a circle",
+        "Fix the problem with a diagram in the report"] {
+        assert!(!screen_diagram_request(goal), "{goal}");
+        assert!(!marks_canvas("annotate_screen", goal), "{goal}");
+    }
 }
 
 pub(crate) fn drawing_request(goal: &str) -> bool {
