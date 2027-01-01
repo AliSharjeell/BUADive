@@ -2,246 +2,335 @@ use buadive_agent::clarification::{ClarificationMode, ClarificationRequest};
 use buadive_core::SteeringHub;
 use buadive_voice::VoiceEngine;
 
-/// The question surface is separate from irreversible-action confirmation.
-/// This first implementation is native Windows; other platforms fail closed.
-#[cfg(not(windows))]
-pub fn ask(
-    _request: &ClarificationRequest,
-    _voice: VoiceEngine,
-    _hub: SteeringHub,
-    _generation: u64,
-) -> Option<String> {
-    None
-}
-
 #[cfg(windows)]
 pub fn ask(
     request: &ClarificationRequest,
-    voice: VoiceEngine,
+    _voice: VoiceEngine,
     hub: SteeringHub,
     generation: u64,
+    origin: Option<(u64, Option<u64>)>,
 ) -> Option<String> {
-    native::ask(request, voice, hub, generation)
+    native::ask(request, hub, generation, origin)
 }
 
 #[cfg(windows)]
 mod native {
     use super::*;
-    use std::{cell::RefCell, sync::OnceLock};
+    use buadive_core::steer::ClarificationInbox;
+    use buadive_cursor::typography::{draw_text, inter, measure_text};
+    use std::{cell::RefCell, sync::OnceLock, time::Instant};
+    use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
     use windows::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE},
             WindowsAndMessaging::*,
         },
     };
-    use windows::core::{PCWSTR, w};
+    use windows::core::w;
 
-    const SUBMIT: usize = 10;
-    const CANCEL: usize = 11;
-    const RECORD: usize = 12;
-    const FIRST_OPTION: usize = 100;
+    const W: i32 = 452;
+    const ROW: i32 = 49;
+    const LINE: i32 = 30;
+    const PAD: i32 = 10;
     const TIMER: usize = 0xC1A2;
-    const WIDTH: i32 = 490;
+    const WORD_MS: u128 = 40;
+    const CHOICE_MS: u128 = 95;
+    const SLIDE_MS: u128 = 200;
 
     struct State {
         request: ClarificationRequest,
-        voice: VoiceEngine,
         hub: SteeringHub,
         generation: u64,
-        edit: HWND,
-        record_button: HWND,
-        recording: bool,
-        finishing: bool,
-        started_mic: bool,
-        heard: String,
-        answer: Option<String>,
-        last_foreground: HWND,
-    }
-    thread_local! {
-        static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-    }
-    static REGISTERED: OnceLock<bool> = OnceLock::new();
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    /// The caller owns a real topmost window. Native children consume only
-    /// clicks on the card; outside clicks remain available for manual takeover.
-    unsafe fn control(
-        parent: HWND,
-        class: PCWSTR,
-        text: &str,
-        style: WINDOW_STYLE,
+        inbox: ClarificationInbox,
+        question: HWND,
+        choices: HWND,
         x: i32,
         y: i32,
-        w: i32,
-        h: i32,
-        id: usize,
-    ) -> Option<HWND> {
-        let text = wide(text);
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                class,
-                PCWSTR(text.as_ptr()),
-                WS_CHILD | WS_VISIBLE | style,
-                x,
-                y,
-                w,
-                h,
-                parent,
-                HMENU(id as *mut std::ffi::c_void),
-                GetModuleHandleW(None).ok()?,
-                None,
-            )
-            .ok()?
-        };
-        unsafe {
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        lines: Vec<String>,
+        words: usize,
+        labels: Vec<String>,
+        started: Instant,
+        pressed: Option<usize>,
+        hover: Option<usize>,
+        answer: Option<String>,
+    }
+    thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+
+    fn wrap(text: &str, size: f32, max_width: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        for word in text.split_whitespace() {
+            if measure_text(&format!("{line} {word}"), size, inter(true)) > max_width
+                && !line.is_empty()
+            {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
         }
-        Some(hwnd)
-    }
-
-    unsafe fn set_text(hwnd: HWND, text: &str) {
-        let value = wide(text);
-        let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(value.as_ptr())) };
-    }
-
-    unsafe fn read_text(hwnd: HWND) -> String {
-        if hwnd.0.is_null() {
-            return String::new();
+        if !line.is_empty() {
+            lines.push(line);
         }
-        let len = unsafe { GetWindowTextLengthW(hwnd) }.clamp(0, 8000);
-        let mut buf = vec![0u16; len as usize + 1];
-        let count = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
-        String::from_utf16_lossy(&buf[..count])
+        lines
     }
 
-    unsafe extern "system" fn window_proc(
+    fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+        let mut p = PathBuilder::new();
+        let r = r.min(h / 2.);
+        p.move_to(x + r, y);
+        p.line_to(x + w - r, y);
+        p.quad_to(x + w, y, x + w, y + r);
+        p.line_to(x + w, y + h - r);
+        p.quad_to(x + w, y + h, x + w - r, y + h);
+        p.line_to(x + r, y + h);
+        p.quad_to(x, y + h, x, y + h - r);
+        p.line_to(x, y + r);
+        p.quad_to(x, y, x + r, y);
+        p.close();
+        p.finish()
+    }
+
+    impl State {
+        fn question_h(&self) -> i32 {
+            self.lines.len() as i32 * LINE + PAD * 2
+        }
+        fn elapsed(&self) -> u128 {
+            self.started.elapsed().as_millis()
+        }
+        fn choice_delay(&self, i: usize) -> u128 {
+            self.words as u128 * WORD_MS + i as u128 * CHOICE_MS
+        }
+        fn visible(&self, i: usize) -> bool {
+            self.elapsed() >= self.choice_delay(i) + SLIDE_MS
+        }
+        fn hit(&self, x: i32, y: i32) -> Option<usize> {
+            if x < PAD || x > W - PAD || y < 0 {
+                return None;
+            }
+            let i = (y / ROW) as usize;
+            (i < self.labels.len() && y % ROW >= 4 && y % ROW <= 42 && self.visible(i)).then_some(i)
+        }
+        fn animating(&self) -> bool {
+            self.elapsed() < self.choice_delay(self.labels.len()) + SLIDE_MS
+        }
+        fn render(&self) {
+            let Some(font) = inter(true) else {
+                return;
+            };
+            let Some(mut q) = Pixmap::new(W as u32, self.question_h() as u32) else {
+                return;
+            };
+            let mut shown = (1 + self.elapsed() / WORD_MS) as usize;
+            for (i, line) in self.lines.iter().enumerate() {
+                if shown == 0 {
+                    break;
+                }
+                let count = line.split_whitespace().count();
+                let partial = line
+                    .split_whitespace()
+                    .take(shown)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                shown = shown.saturating_sub(count);
+                let baseline = PAD + 22 + i as i32 * LINE;
+                // Transparent text only, with dark outline for contrast over any app.
+                for dx in -2..=2 {
+                    for dy in -2..=2 {
+                        if dx != 0 || dy != 0 {
+                            draw_text(
+                                &mut q,
+                                font,
+                                &partial,
+                                22.,
+                                PAD + dx,
+                                baseline + dy,
+                                (8, 6, 9),
+                            );
+                        }
+                    }
+                }
+                draw_text(&mut q, font, &partial, 22., PAD, baseline, (255, 83, 104));
+            }
+            buadive_cursor::present_question_layer(self.question.0 as isize, self.x, self.y, &q);
+
+            let Some(mut p) = Pixmap::new(W as u32, (self.labels.len() as i32 * ROW) as u32) else {
+                return;
+            };
+            for (i, label) in self.labels.iter().enumerate() {
+                let delay = self.choice_delay(i);
+                if self.elapsed() < delay {
+                    continue;
+                }
+                let t = ((self.elapsed() - delay) as f32 / SLIDE_MS as f32).clamp(0., 1.);
+                let ease = 1. - (1. - t).powi(3);
+                let top = (i as i32 * ROW + 4) as f32 + 8. * (1. - ease);
+                let (x, w) = (
+                    PAD as f32,
+                    (measure_text(label, 16., Some(font)) + 40.).clamp(120., (W - 2 * PAD) as f32),
+                );
+                let Some(path) = rounded_rect(x, top, w, 38., 14.) else {
+                    continue;
+                };
+                let mut fill = Paint::default();
+                let hovered = self.hover == Some(i);
+                fill.set_color_rgba8(
+                    if hovered { 55 } else { 23 },
+                    if hovered { 22 } else { 17 },
+                    if hovered { 30 } else { 23 },
+                    (235. * ease) as u8,
+                );
+                p.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                let mut border = Paint::default();
+                border.set_color_rgba8(247, 59, 84, (240. * ease) as u8);
+                p.stroke_path(
+                    &path,
+                    &border,
+                    &Stroke {
+                        width: 1.6,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+                let visible_label = if t < 0.25 { "" } else { label.as_str() };
+                let label_text = truncate(visible_label, 16., w - 26.);
+                draw_text(
+                    &mut p,
+                    font,
+                    &label_text,
+                    16.,
+                    (x + 13.) as i32,
+                    (top + 24.) as i32,
+                    (255, 132, 143),
+                );
+            }
+            buadive_cursor::present_question_layer(
+                self.choices.0 as isize,
+                self.x,
+                self.y + self.question_h() + 8,
+                &p,
+            );
+        }
+    }
+
+    fn truncate(text: &str, size: f32, max: f32) -> String {
+        if measure_text(text, size, inter(true)) <= max {
+            return text.to_owned();
+        }
+        let mut out = String::new();
+        for c in text.chars() {
+            let next = format!("{out}{c}…");
+            if measure_text(&next, size, inter(true)) > max {
+                break;
+            }
+            out.push(c);
+        }
+        out.push('…');
+        out
+    }
+
+    fn coords(lparam: LPARAM) -> (i32, i32) {
+        (
+            (lparam.0 & 0xffff) as i16 as i32,
+            ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+        )
+    }
+
+    unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
-        wparam: WPARAM,
+        _wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_COMMAND => {
-                let id = wparam.0 & 0xffff;
-                if id == CANCEL {
-                    let _ = unsafe { DestroyWindow(hwnd) };
-                    return LRESULT(0);
-                }
-                if id == RECORD {
-                    let label = STATE.with(|slot| {
-                        let mut slot = slot.borrow_mut();
-                        let state = slot.as_mut()?;
-                        if !state.voice.ui_state().ready {
-                            return None;
-                        }
-                        state.recording = !state.recording;
-                        if state.recording {
-                            state.voice.set_confirm_intercept(true);
-                            state.heard.clear();
-                            state.finishing = false;
-                            if !state.voice.is_listening() {
-                                state.voice.start_listening();
-                                state.started_mic = true;
-                            }
-                        } else if state.started_mic {
-                            // Finish captures the tail; the text remains editable and
-                            // the person must explicitly submit it.
-                            state.voice.finish_listening();
-                            state.finishing = true;
-                        }
-                        Some((state.record_button, state.recording))
-                    });
-                    if let Some((button, recording)) = label {
-                        unsafe {
-                            set_text(
-                                button,
-                                if recording {
-                                    "Stop recording"
-                                } else {
-                                    "Record answer"
-                                },
-                            )
-                        };
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_LBUTTONDOWN => {
+                let (x, y) = coords(lparam);
+                STATE.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut() {
+                        s.pressed = s.hit(x, y);
                     }
-                    return LRESULT(0);
-                }
-                if id == SUBMIT || (FIRST_OPTION..FIRST_OPTION + 4).contains(&id) {
-                    let close = STATE.with(|slot| {
-                        let mut slot = slot.borrow_mut();
-                        let Some(state) = slot.as_mut() else {
-                            return false;
-                        };
-                        let value = if id == SUBMIT {
-                            let text = unsafe { read_text(state.edit) };
-                            if text.trim().is_empty()
-                                && state.request.mode == ClarificationMode::ManualTakeover
-                            {
-                                "I completed the manual step; please inspect the current screen."
-                                    .to_owned()
-                            } else {
-                                text
-                            }
-                        } else {
-                            state
-                                .request
-                                .options
-                                .get(id - FIRST_OPTION)
-                                .cloned()
-                                .unwrap_or_default()
-                        };
-                        state.answer = state.request.answer(&value);
-                        state.answer.is_some()
-                    });
-                    if close {
-                        let _ = unsafe { DestroyWindow(hwnd) };
-                    }
-                    return LRESULT(0);
-                }
-                // Do not borrow STATE for edit-control change notifications.
+                });
                 LRESULT(0)
             }
-            WM_TIMER => {
-                let (close, update) = STATE.with(|slot| {
+            WM_LBUTTONUP => {
+                let (x, y) = coords(lparam);
+                let close = STATE.with(|slot| {
                     let mut slot = slot.borrow_mut();
-                    let Some(state) = slot.as_mut() else {
-                        return (true, None);
+                    let Some(s) = slot.as_mut() else {
+                        return false;
                     };
-                    let foreground = unsafe { GetForegroundWindow() };
-                    if foreground != hwnd && !foreground.0.is_null() {
-                        state.last_foreground = foreground;
+                    let hit = s.hit(x, y);
+                    let origin = s.pressed.take();
+                    if hit != origin || hit.is_none() {
+                        return false;
                     }
-                    let esc =
-                        unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16) & 0x8000 != 0 };
-                    if esc
-                        || state.hub.is_cancelled()
-                        || state.hub.intent_generation() != state.generation
-                    {
-                        state.answer = None;
-                        return (true, None);
+                    let i = hit.unwrap();
+                    if i == s.labels.len() - 1 {
+                        return true;
                     }
-                    if state.recording || state.finishing {
-                        let heard = state.voice.confirm_transcript();
-                        if state.finishing && !state.voice.is_listening() {
-                            state.finishing = false;
-                        }
-                        if !heard.trim().is_empty() && heard != state.heard {
-                            state.heard = heard.clone();
-                            return (false, Some((state.edit, heard)));
-                        }
+                    if s.request.mode == ClarificationMode::ManualTakeover {
+                        s.answer = Some(
+                            "I completed the manual step; please inspect the current screen."
+                                .into(),
+                        );
+                    } else if let Some(label) = s.request.options.get(i) {
+                        s.answer = s.request.answer(label);
                     }
-                    (false, None)
+                    s.answer.is_some()
                 });
-                if let Some((edit, heard)) = update {
-                    unsafe { set_text(edit, &heard) };
+                if close {
+                    let _ = unsafe { DestroyWindow(hwnd) };
                 }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = coords(lparam);
+                STATE.with(|slot| {
+                    if let Some(s) = slot.borrow_mut().as_mut() {
+                        let hit = s.hit(x, y);
+                        if hit != s.hover {
+                            s.hover = hit;
+                            s.render();
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_HAND) } {
+                    unsafe {
+                        SetCursor(cursor);
+                    }
+                }
+                LRESULT(1)
+            }
+            WM_TIMER => {
+                let close = STATE.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let Some(s) = slot.as_mut() else {
+                        return true;
+                    };
+                    let esc = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 };
+                    if esc || s.hub.is_cancelled() || s.hub.intent_generation() != s.generation {
+                        return true;
+                    }
+                    if let Some(value) = s.inbox.try_answer() {
+                        s.answer = s.request.answer(&value);
+                        return true;
+                    }
+                    // Include the first settled frame, then keep the overlay idle.
+                    if s.animating() || s.elapsed() < s.choice_delay(s.labels.len()) + SLIDE_MS + 45
+                    {
+                        s.render();
+                    }
+                    false
+                });
                 if close {
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }
@@ -252,210 +341,134 @@ mod native {
                 LRESULT(0)
             }
             WM_DESTROY => {
-                unsafe {
-                    let _ = KillTimer(hwnd, TIMER);
-                    if STATE.with(|slot| slot.borrow().is_some()) {
+                let is_choices =
+                    STATE.with(|slot| slot.borrow().as_ref().is_some_and(|s| s.choices == hwnd));
+                if is_choices {
+                    unsafe {
+                        let _ = KillTimer(hwnd, TIMER);
                         PostQuitMessage(0);
                     }
                 }
                 LRESULT(0)
             }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            _ => unsafe { DefWindowProcW(hwnd, msg, _wparam, lparam) },
         }
     }
 
     pub fn ask(
         request: &ClarificationRequest,
-        voice: VoiceEngine,
         hub: SteeringHub,
         generation: u64,
+        origin: Option<(u64, Option<u64>)>,
     ) -> Option<String> {
-        if hub.is_cancelled() || hub.intent_generation() != generation {
-            return None;
-        }
+        let manual = request.mode == ClarificationMode::ManualTakeover;
+        let inbox = hub.begin_clarification(generation, origin, !manual)?;
+        let mut labels = if manual {
+            vec!["Continue".into()]
+        } else {
+            request.options.clone()
+        };
+        labels.push("Cancel".into());
+        let lines = wrap(&request.question, 22., (W - PAD * 3) as f32);
+        let height = lines.len() as i32 * LINE + PAD * 2 + 8 + labels.len() as i32 * ROW;
+        let preferred = request.position.map(|p| (p.x, p.y));
+        let (x, y) = buadive_cursor::placement::question_spot(W, height, preferred)?;
         unsafe {
             let instance = GetModuleHandleW(None).ok()?;
-            let class = w!("BUADiveClarificationCard");
+            let class = w!("BUADiveFloatingQuestion");
             if !*REGISTERED.get_or_init(|| {
-                let wc = WNDCLASSW {
-                    lpfnWndProc: Some(window_proc),
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(wnd_proc),
                     hInstance: instance.into(),
                     lpszClassName: class,
-                    hbrBackground: windows::Win32::Graphics::Gdi::GetSysColorBrush(
-                        windows::Win32::Graphics::Gdi::COLOR_WINDOW,
-                    ),
                     ..Default::default()
-                };
-                RegisterClassW(&wc) != 0
+                }) != 0
             }) {
                 return None;
             }
-            let prior = GetForegroundWindow();
-            let height = 306 + request.options.len() as i32 * 46;
-            let x = (GetSystemMetrics(SM_CXSCREEN) - WIDTH) / 2;
-            let y = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
-            let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let question = CreateWindowExW(
+                style | WS_EX_TRANSPARENT,
                 class,
-                w!("BUA Dive - clarification"),
-                WS_CAPTION | WS_SYSMENU,
+                w!("BUA Dive Question"),
+                WS_POPUP,
                 x,
                 y,
-                WIDTH,
-                height,
+                16,
+                16,
                 None,
                 None,
                 instance,
                 None,
             )
             .ok()?;
-            let setup = (|| {
-                control(
-                    hwnd,
-                    w!("STATIC"),
-                    &request.question,
-                    WINDOW_STYLE(0),
-                    18,
-                    12,
-                    440,
-                    104,
-                    0,
-                )?;
-                let mut top = 120;
-                for (i, option) in request.options.iter().enumerate() {
-                    control(
-                        hwnd,
-                        w!("BUTTON"),
-                        option,
-                        WS_TABSTOP | WINDOW_STYLE(BS_MULTILINE as u32),
-                        18,
-                        top,
-                        440,
-                        40,
-                        FIRST_OPTION + i,
-                    )?;
-                    top += 46;
+            let choices = match CreateWindowExW(
+                style,
+                class,
+                w!("BUA Dive Choices"),
+                WS_POPUP,
+                x,
+                y,
+                16,
+                16,
+                None,
+                None,
+                instance,
+                None,
+            ) {
+                Ok(hwnd) => hwnd,
+                Err(_) => {
+                    let _ = DestroyWindow(question);
+                    return None;
                 }
-                let manual = request.mode == ClarificationMode::ManualTakeover;
-                let hint = if manual {
-                    "Complete the step yourself, then click Continue. Do not share passwords or codes here."
-                } else {
-                    "Or type or record your own answer:"
-                };
-                control(
-                    hwnd,
-                    w!("STATIC"),
-                    hint,
-                    WINDOW_STYLE(0),
-                    18,
-                    top,
-                    440,
-                    32,
-                    0,
-                )?;
-                top += 32;
-                let (edit, record_button) = if manual {
-                    // Manual takeover never collects credentials, codes or CAPTCHA solutions.
-                    (HWND::default(), HWND::default())
-                } else {
-                    let edit = control(
-                        hwnd,
-                        w!("EDIT"),
-                        "",
-                        WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                        18,
-                        top,
-                        440,
-                        28,
-                        1,
-                    )?;
-                    top += 44;
-                    let record = control(
-                        hwnd,
-                        w!("BUTTON"),
-                        "Record answer",
-                        WS_TABSTOP,
-                        18,
-                        top,
-                        142,
-                        30,
-                        RECORD,
-                    )?;
-                    (edit, record)
-                };
-                let submit = if request.mode == ClarificationMode::ManualTakeover {
-                    "Continue"
-                } else {
-                    "Answer"
-                };
-                control(
-                    hwnd,
-                    w!("BUTTON"),
-                    submit,
-                    WS_TABSTOP,
-                    174,
-                    top,
-                    138,
-                    30,
-                    SUBMIT,
-                )?;
-                control(
-                    hwnd,
-                    w!("BUTTON"),
-                    "Cancel",
-                    WS_TABSTOP,
-                    326,
-                    top,
-                    132,
-                    30,
-                    CANCEL,
-                )?;
-                Some((edit, record_button))
-            })();
-            let Some((edit, record_button)) = setup else {
-                let _ = DestroyWindow(hwnd);
-                return None;
             };
-            // Intercept speech during the question so it cannot start another task.
-            voice.set_confirm_intercept(true);
+            let _ = SetWindowDisplayAffinity(question, WDA_EXCLUDEFROMCAPTURE);
+            let _ = SetWindowDisplayAffinity(choices, WDA_EXCLUDEFROMCAPTURE);
             STATE.with(|slot| {
                 *slot.borrow_mut() = Some(State {
                     request: request.clone(),
-                    voice: voice.clone(),
-                    generation,
                     hub,
-                    edit,
-                    record_button,
-                    recording: false,
-                    finishing: false,
-                    started_mic: false,
-                    heard: String::new(),
+                    generation,
+                    inbox,
+                    question,
+                    choices,
+                    x,
+                    y,
+                    words: request.question.split_whitespace().count(),
+                    lines,
+                    labels,
+                    started: Instant::now(),
+                    pressed: None,
+                    hover: None,
                     answer: None,
-                    last_foreground: prior,
-                });
+                })
             });
-            buadive_cursor::set_confirm_dialog_hwnd(hwnd.0 as isize);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = SetTimer(hwnd, TIMER, 80, None);
+            // Native options do not activate or replace the user's window.
+            STATE.with(|slot| {
+                if let Some(s) = slot.borrow().as_ref() {
+                    s.render();
+                }
+            });
+            let _ = ShowWindow(question, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(choices, SW_SHOWNOACTIVATE);
+            if !manual {
+                crate::notch::open_question_input();
+            }
+            let _ = SetTimer(choices, TIMER, 35, None);
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                // Standard dialog keyboard navigation (Tab and Shift+Tab).
-                if !IsDialogMessageW(hwnd, &msg).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            buadive_cursor::set_confirm_dialog_hwnd(0);
             let state = STATE.with(|slot| slot.borrow_mut().take())?;
-            if state.started_mic {
-                voice.stop_listening();
+            let _ = DestroyWindow(question);
+            // Drop input route BEFORE restoring the normal notch focus.
+            let answer = state.answer;
+            drop(state.inbox);
+            if !manual {
+                crate::notch::close_question_input();
             }
-            voice.set_confirm_intercept(false);
-            if !state.last_foreground.0.is_null() {
-                let _ = SetForegroundWindow(state.last_foreground);
-            }
-            state.answer
+            answer
         }
     }
 }

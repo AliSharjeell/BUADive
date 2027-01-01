@@ -296,38 +296,6 @@ fn run(rx: mpsc::Receiver<Message>) {
     }
 }
 
-/// Find room for a floating question together with its choice group. A model's
-/// preferred origin is accepted only when on-screen, outside the central notch
-/// areas, and reasonably clear compared with the local visual placement map.
-pub fn question_spot(width: i32, height: i32, preferred: Option<(i32, i32)>) -> Option<(i32, i32)> {
-    let screen = preferred.and_then(|(x,y)| caption_screen_at(x,y))
-        .or_else(pointer_screen).or_else(|| caption_screen_at(0,0))?;
-    let (left,top,right,bottom) = screen.bounds;
-    let (cols,rows) = ((right-left)/CELL,(bottom-top)/CELL);
-    let (w,h) = (((width+CELL-1)/CELL) as usize,((height+CELL-1)/CELL) as usize);
-    let map = capture_without(None,(left,top,right-left,bottom-top),cols,rows)
-        .ok().and_then(|bgra| ScreenMap::new(&bgra,cols as usize,rows as usize));
-    let centered = (right+left)/2;
-    let safe = |x:i32,y:i32| {
-        x >= left+12 && y >= top+12 && x.saturating_add(width) <= right-12
-            && y.saturating_add(height) <= bottom-12
-            && !(x < centered+255 && x.saturating_add(width)>centered-255
-                && (y<top+NOTCH || y.saturating_add(height)>bottom-NOTCH))
-    };
-    let best = map.as_ref().and_then(|m| m.best(w,h));
-    if let Some((x,y)) = preferred.filter(|(x,y)| safe(*x,*y)) {
-        let candidate = map.as_ref().and_then(|m| m.at(((x-left)/CELL) as usize,((y-top)/CELL) as usize,w,h));
-        if best.zip(candidate).is_none_or(|(b,c)| !b.beats(&c)) { return Some((x,y)); }
-    }
-    if let Some(best) = best {
-        let (x,y) = (left+best.x as i32*CELL,top+best.y as i32*CELL);
-        if safe(x,y) { return Some((x,y)); }
-    }
-    [(left+24,top+24),(right-width-24,top+24),(left+24,bottom-height-24),(right-width-24,bottom-height-24)]
-        .into_iter().find(|(x,y)| safe(*x,*y))
-        .or_else(|| Some((left+16,top+NOTCH)))
-}
-
 /// Where the text goes and how many lines there is room for: a blank area, or the least busy one.
 /// Text already at `current` stays there unless it covers something and another place is clearly better.
 fn place(screen: Screen, text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {

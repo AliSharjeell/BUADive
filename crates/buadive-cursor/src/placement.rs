@@ -153,3 +153,33 @@ mod tests {
         assert!(!map.best(100, 40).unwrap().beats(&map.at(40, 120, 100, 40).unwrap()));
     }
 }
+
+/// Prefer the agent's current-screen suggestion if it leaves sufficient room.
+#[cfg(windows)]
+pub fn question_spot(width: i32, height: i32, preferred: Option<(i32, i32)>) -> Option<(i32,i32)> {
+    let point = preferred.or_else(crate::cursor_pos).unwrap_or((0,0));
+    let (left,top,right,bottom) = crate::panel::monitor_at(point.0,point.1)
+        .or_else(|| crate::panel::monitor_at(0,0))?;
+    let (cols,rows) = ((right-left)/CELL,(bottom-top)/CELL);
+    let (w,h) = (((width+CELL-1)/CELL) as usize,((height+CELL-1)/CELL) as usize);
+    let map=crate::panel::capture_scaled_bgra(None,left,top,right-left,bottom-top,cols,rows)
+        .ok().and_then(|bgra| ScreenMap::new(&bgra,cols as usize,rows as usize));
+    let center = left+(right-left)/2;
+    let safe = |x:i32,y:i32| {
+        x>=left+12 && y>=top+12 && x.saturating_add(width)<=right-12 && y.saturating_add(height)<=bottom-12
+            && !(x<center+255 && x.saturating_add(width)>center-255
+                && (y<top+NOTCH || y.saturating_add(height)>bottom-NOTCH))
+    };
+    let best=map.as_ref().and_then(|m|m.best(w,h));
+    if let Some((x,y))=preferred.filter(|(x,y)|safe(*x,*y)) {
+        let candidate=map.as_ref().and_then(|m|m.at(((x-left)/CELL) as usize,((y-top)/CELL) as usize,w,h));
+        if best.zip(candidate).is_none_or(|(b,c)| !b.beats(&c)) {return Some((x,y));}
+    }
+    if let Some(best)=best {
+        let (x,y)=(left+best.x as i32*CELL,top+best.y as i32*CELL);
+        if safe(x,y) {return Some((x,y));}
+    }
+    [(left+24,top+24),(right-width-24,top+24),(left+24,bottom-height-24),(right-width-24,bottom-height-24)]
+        .into_iter().find(|(x,y)|safe(*x,*y))
+        .or_else(||Some((left+16,top+NOTCH)))
+}

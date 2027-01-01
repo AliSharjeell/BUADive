@@ -22,7 +22,10 @@ pub struct ClarificationRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ClarificationPosition { pub x: i32, pub y: i32 }
+pub struct ClarificationPosition {
+    pub x: i32,
+    pub y: i32,
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
