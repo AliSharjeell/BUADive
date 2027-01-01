@@ -192,7 +192,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     ));
     #[cfg(target_os = "linux")]
     let voice_card = if s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent {
-        voice_card.child(toggle_row(
+        voice_card.child(speech_pace(s, k, true)).child(toggle_row(
             tr(lang, "Answer during tasks with Codex"),
             tr(lang, "Extra Codex requests use tokens and send recent activity and, for questions, a task screenshot. Takes effect on the next task."),
             s.cfg_snapshot.voice.codex_task_replies,
@@ -267,6 +267,40 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
         .child(section_card(tr(lang, "Voice and pointer"), controls)).child(voice_card)
 }
 
+/// Speaking speed and volume of spoken replies.
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+fn speech_pace(s: &CompanionState, k: &Kit, speed: bool) -> El {
+    const SPEEDS: [(&str, u16); 4] = [("0.8×", 80), ("1×", 100), ("1.25×", 125), ("1.5×", 150)];
+    const VOLUMES: [(&str, u16); 4] = [("25%", 25), ("50%", 50), ("75%", 75), ("100%", 100)];
+    let lang = s.lang();
+    let voice = &s.cfg_snapshot.voice;
+    let mut block = col().w_full().gap(6.);
+    if speed {
+        let current = SPEEDS.iter().position(|(_, percent)| *percent == voice.speech_speed);
+        block = block.child(field_label(tr(lang, "Speaking speed"))).child(
+            SegmentedControl::new(&SPEEDS.map(|(label, _)| label), current)
+                .key("seg-speech-speed")
+                .fit()
+                .on_pick(|s: &mut CompanionState, i: usize, _| {
+                    s.cfg_snapshot.voice.speech_speed = SPEEDS[i].1;
+                    s.commit_config(true);
+                })
+                .build(k),
+        );
+    }
+    let current = VOLUMES.iter().position(|(_, percent)| *percent == voice.speech_volume);
+    block.child(field_label(tr(lang, "Volume"))).child(
+        SegmentedControl::new(&VOLUMES.map(|(label, _)| label), current)
+            .key("seg-speech-volume")
+            .fit()
+            .on_pick(|s: &mut CompanionState, i: usize, _| {
+                s.cfg_snapshot.voice.speech_volume = VOLUMES[i].1;
+                s.commit_config(true);
+            })
+            .build(k),
+    )
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(in crate::companion) fn has_hebrew_voice() -> bool {
     buadive_voice::windows_voice::spoken_languages().iter().any(|language| language == "he")
@@ -305,6 +339,10 @@ fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
         } else {
             "To hear Hebrew replies, add a Hebrew voice under Windows Settings → Time & language → Speech → Add voices."
         })));
+    }
+    if on {
+        // ElevenLabs keeps the pace its voice was designed with.
+        block = block.child(speech_pace(s, k, !cloud));
     }
     block
 }
