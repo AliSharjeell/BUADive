@@ -422,7 +422,7 @@ impl WarmByokClient {
             messages.push(json!({ "role": "system", "content": req.system_prompt }));
         }
         for (u, a) in history {
-            messages.push(json!({ "role": "user", "content": u }));
+            messages.push(json!({ "role": "user", "content": strip_past_dom(u) }));
             messages.push(json!({ "role": "assistant", "content": a }));
         }
         if req.images.is_empty() {
@@ -526,7 +526,7 @@ impl WarmByokClient {
 
         let mut messages: Vec<Value> = Vec::with_capacity(history.len() * 2 + 1);
         for (u, a) in history {
-            messages.push(json!({ "role": "user", "content": u }));
+            messages.push(json!({ "role": "user", "content": strip_past_dom(u) }));
             messages.push(json!({ "role": "assistant", "content": a }));
         }
         let mut content = Vec::with_capacity(req.images.len() + 1);
@@ -594,7 +594,7 @@ impl WarmByokClient {
 
         let mut contents: Vec<Value> = Vec::with_capacity(history.len() * 2 + 1);
         for (u, a) in history {
-            contents.push(json!({ "role": "user", "parts": [{ "text": u }] }));
+            contents.push(json!({ "role": "user", "parts": [{ "text": strip_past_dom(u) }] }));
             contents.push(json!({ "role": "model", "parts": [{ "text": a }] }));
         }
         let mut parts = Vec::with_capacity(req.images.len() + 1);
@@ -1106,6 +1106,16 @@ fn extract_non_stream_text(resp: &Value, vendor: SseVendor) -> String {
     }
 }
 
+/// Strips the stale `CURRENT SCREEN UIA DOM:` section (and volatile trailing notes after it) from a
+/// prior history user prompt. Keeps the goal, last action result and memory context while dropping
+/// old element trees so replayed history neither bloats input tokens nor shifts prefix-cache hits.
+fn strip_past_dom(prompt: &str) -> &str {
+    match prompt.find("CURRENT SCREEN UIA DOM:") {
+        Some(idx) => prompt[..idx].trim_end(),
+        None => prompt,
+    }
+}
+
 pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     let leaf = m.rsplit('/').next().unwrap_or(&m);
@@ -1343,6 +1353,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.raw_text, "{\"done\":\"abc\"}");
+    }
+
+    #[tokio::test]
+    async fn byok_history_omits_past_dom_but_sends_fresh_dom() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"ok\\\"}\"}}]}\n\ndata: [DONE]\n\n";
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len());
+        let (base, handle) = spawn_mock_http(vec![("text/event-stream", answer.clone()), ("text/event-stream", answer)]).await;
+        let client = WarmByokClient::new();
+        let (cfg, mut req) = openai_turn(base);
+        req.prompt = "GOAL: first\nCURRENT SCREEN UIA DOM:\ne1 btn \"Old\"".into();
+        req.new_session = true;
+        client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await.unwrap();
+
+        req.prompt = "GOAL: second\nCURRENT SCREEN UIA DOM:\ne2 btn \"Fresh\"".into();
+        req.new_session = false;
+        client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await.unwrap();
+        let captured = handle.await.unwrap();
+        let body: Value = serde_json::from_str(captured[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        let msgs = body.get("messages").unwrap().as_array().unwrap();
+        assert_eq!(msgs[1].get("content").unwrap(), &json!("GOAL: first"));
+        assert_eq!(msgs.last().unwrap().get("content").unwrap(), &json!("GOAL: second\nCURRENT SCREEN UIA DOM:\ne2 btn \"Fresh\""));
     }
 
     #[tokio::test]
@@ -2172,6 +2203,9 @@ mod tests {
         assert!(is_local_loopback_url("http://localhost:1234/v1"));
         assert!(is_local_loopback_url("http://0.0.0.0:8080/v1"));
         assert!(!is_local_loopback_url("https://api.openai.com/v1"));
+        let past = "GOAL: open settings\nLAST RESULT:\nClicked OK\nCURRENT SCREEN UIA DOM:\ne1 btn \"OK\"\n\nReply rules";
+        assert_eq!(strip_past_dom(past), "GOAL: open settings\nLAST RESULT:\nClicked OK");
+        assert_eq!(strip_past_dom("plain prompt"), "plain prompt");
         assert!(is_openai_reasoning_model("openai/gpt-5.4-mini"));
         assert!(is_openai_reasoning_model("o3-mini"));
         assert!(!is_openai_reasoning_model("llama-3.3-70b"));

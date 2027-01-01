@@ -3129,6 +3129,7 @@ impl AgentHarness {
             if !auto_shot_note.is_empty() {
                 turn_prompt.push_str(&auto_shot_note);
             }
+            let mut tail_dom_block = String::new();
             if let Some(ref snap) = last_snap {
                 if let Some(notes_ctx) =
                     app_notes.context_for_app(&snap.window.process_name, &snap.window.title)
@@ -3136,8 +3137,8 @@ impl AgentHarness {
                     turn_prompt.push_str(&notes_ctx);
                     turn_prompt.push('\n');
                 }
-                turn_prompt.push_str("\nCURRENT SCREEN UIA DOM:\n");
-                turn_prompt.push_str(&snap.to_compact_prompt(if progress.replan_used { 240 } else { VIEW_NODES }));
+                tail_dom_block.push_str("\nCURRENT SCREEN UIA DOM:\n");
+                tail_dom_block.push_str(&snap.to_compact_prompt(if progress.replan_used { 240 } else { VIEW_NODES }));
             }
             if cfg.realtime_mode || cfg.reasoning_effort == buadive_core::ReasoningEffort::None {
                 turn_prompt.push_str("\n[REAL-TIME FAST PATH]: Keep reasoning near zero and emit {\"steps\":[...]} immediately. Do not add precautionary wait or snippet/screenshot calls after routine typing or keypresses; batch only deterministic actions. For continuously moving scenes, make the shortest grounded input sequence then request a fresh frame immediately. Avoid settling waits and blind moves across unpredictable changes. Preserve explicit timing constraints. Keep the current live session intact. Never reload, reset or restart a timed activity unless the user explicitly requests it. Use only the allowed controls.");
@@ -3631,6 +3632,10 @@ impl AgentHarness {
             if let Some(chat) = &mut dialogue {
                 chat.merge(self, &mut transcript, &mut prior_history, &mut total_history_turns, &mut turn_prompt);
                 chat.observe(&transcript);
+            }
+            // The screen listing goes last: history drops everything from it on.
+            if !reviewing_paint {
+                turn_prompt.push_str(&tail_dom_block);
             }
             let req = TurnRequest {
                 system_prompt: if native_form {
