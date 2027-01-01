@@ -459,13 +459,20 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     });
     #[cfg(target_os = "macos")]
     {
-        if cfg.read().human_override_enabled {
+        if cfg.read().human_takeover_enabled {
             buadive_cursor::input::request_takeover_access();
         }
         let takeover_cfg = Arc::clone(&cfg);
-        if let Err(error) = buadive_cursor::input::start_takeover_listener(hub.clone(), move || {
-            takeover_cfg.try_read().is_some_and(|cfg| cfg.human_override_enabled)
-        }) {
+        let shortcut_cfg = Arc::clone(&cfg);
+        if let Err(error) = buadive_cursor::input::start_takeover_listener(
+            hub.clone(),
+            move || takeover_cfg.try_read().is_some_and(|cfg| cfg.human_takeover_enabled),
+            move |code, modifiers| {
+                shortcut_cfg.try_read().is_some_and(|cfg| {
+                    notch::matches_mic_shortcut(&cfg.hotkeys.toggle_notch, code, modifiers)
+                })
+            },
+        ) {
             tracing::warn!(%error, "Could not start human takeover listener");
         }
     }

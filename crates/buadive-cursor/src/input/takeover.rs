@@ -2,7 +2,7 @@ use super::{POINTER_TAKEOVER, platform::DIVE_EVENT_TAG};
 use buadive_core::SteeringHub;
 use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
     CGEventTapProxy, CGEventType, CGPreflightListenEventAccess, CGRequestListenEventAccess,
 };
 use std::{ffi::c_void, ptr::NonNull, sync::atomic::Ordering, thread, time::Duration};
@@ -10,6 +10,7 @@ use std::{ffi::c_void, ptr::NonNull, sync::atomic::Ordering, thread, time::Durat
 struct Listener {
     hub: SteeringHub,
     enabled: Box<dyn Fn() -> bool + Send>,
+    is_mic_shortcut: Box<dyn Fn(u32, u32) -> bool + Send>,
 }
 
 const TAKEOVER_EVENTS: [CGEventType; 5] = [
@@ -34,15 +35,29 @@ unsafe extern "C-unwind" fn on_input(
     let input = unsafe { event.as_ref() };
     if CGEvent::integer_value_field(Some(input), CGEventField::EventSourceUserData)
         != DIVE_EVENT_TAG
-        && !(kind == CGEventType::KeyDown
-            && CGEvent::integer_value_field(Some(input), CGEventField::KeyboardEventAutorepeat)
-                != 0)
         && super::confirm_dialog_hwnd() == 0
         && (listener.enabled)()
+        && (kind != CGEventType::KeyDown || !ignore_key_down(listener, input))
     {
         request_takeover(&listener.hub);
     }
     event.as_ptr()
+}
+
+fn ignore_key_down(listener: &Listener, event: &CGEvent) -> bool {
+    if CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventAutorepeat) != 0 {
+        return true;
+    }
+    let code = CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode) as u32;
+    let flags = CGEvent::flags(Some(event));
+    // Rune registers shortcuts with Carbon modifier bits.
+    let modifiers = [
+        (CGEventFlags::MaskCommand, 1 << 8),
+        (CGEventFlags::MaskShift, 1 << 9),
+        (CGEventFlags::MaskAlternate, 1 << 11),
+        (CGEventFlags::MaskControl, 1 << 12),
+    ].into_iter().filter(|(flag, _)| flags.contains(*flag)).map(|(_, bit)| bit).sum();
+    (listener.is_mic_shortcut)(code, modifiers)
 }
 
 pub fn request_takeover(hub: &SteeringHub) {
@@ -61,6 +76,7 @@ pub fn request_takeover_access() {
 pub fn start_takeover_listener(
     hub: SteeringHub,
     enabled: impl Fn() -> bool + Send + 'static,
+    is_mic_shortcut: impl Fn(u32, u32) -> bool + Send + 'static,
 ) -> std::io::Result<()> {
     thread::Builder::new()
         .name("human-takeover".into())
@@ -68,6 +84,7 @@ pub fn start_takeover_listener(
             let mut listener = Listener {
                 hub,
                 enabled: Box::new(enabled),
+                is_mic_shortcut: Box::new(is_mic_shortcut),
             };
             let Some(run_loop) = CFRunLoop::current() else {
                 return;

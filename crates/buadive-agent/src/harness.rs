@@ -1012,7 +1012,6 @@ impl AgentHarness {
                 final_success = false;
                 final_summary.clear();
                 self.preparer.invalidate_snapshot();
-                self.observer.bump_epoch();
                 pending_images.clear();
                 *self.executor.last_shot.lock() = None;
                 let _ = buadive_cursor::clear_screen_annotations();

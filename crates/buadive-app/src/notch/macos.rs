@@ -430,6 +430,13 @@ pub fn attach(handle: AppHandle<CompanionState>) {
     }
 }
 
+pub fn matches_mic_shortcut(spec: &str, code: u32, modifiers: u32) -> bool {
+    use rune_shell::shortcuts::macos::{carbon_mods, keycode};
+    parse_hotkey(spec).is_ok_and(|shortcut| {
+        keycode(shortcut.key_name()) == Some(code) && carbon_mods(&shortcut) == modifiers
+    })
+}
+
 pub fn registered() -> bool {
     HOTKEY.lock().as_ref().is_some_and(|(_, id)| id.is_some())
 }
@@ -465,6 +472,18 @@ pub fn release_shortcut() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_only_the_configured_microphone_chord() {
+        const CMD: u32 = 1 << 8;
+        const SHIFT: u32 = 1 << 9;
+        const OPTION: u32 = 1 << 11;
+        assert!(matches_mic_shortcut("Alt+Shift+Space", 49, OPTION | SHIFT));
+        assert!(!matches_mic_shortcut("Alt+Shift+Space", 49, OPTION));
+        assert!(!matches_mic_shortcut("Alt+Shift+Space", 40, OPTION | SHIFT));
+        assert!(matches_mic_shortcut("Cmd+K", 40, CMD));
+        assert!(!matches_mic_shortcut("Cmd+K", 49, OPTION | SHIFT));
+    }
 
     #[test]
     fn validates_shortcuts() {

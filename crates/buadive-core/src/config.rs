@@ -863,6 +863,8 @@ pub struct AppConfig {
     pub dom_event_steering: bool,
     pub dom_debounce_ms: u64,
     pub human_override_enabled: bool,
+    #[serde(default)]
+    pub human_takeover_enabled: bool,
     /// Execute validated streamed actions incrementally as tokens arrive (can be toggled off per-user)
     #[serde(default = "default_true")]
     pub streaming_execution: bool,
@@ -964,6 +966,7 @@ impl Default for AppConfig {
             dom_event_steering: true,
             dom_debounce_ms: 85,
             human_override_enabled: false,
+            human_takeover_enabled: false,
             streaming_execution: true,
             pointer_independent_mode: default_pointer_protection(),
             controller_observation_mode: false,
@@ -1275,6 +1278,23 @@ mod tests {
         assert_eq!(SpeechModel::cohere_for_memory(8), SpeechModel::Cohere2Nano);
         assert_eq!(SpeechModel::cohere_for_memory(15), SpeechModel::Cohere2Q6);
         assert_eq!(SpeechModel::cohere_for_memory(31), SpeechModel::Cohere2Q8);
+    }
+
+    #[test]
+    fn legacy_mouse_override_does_not_enable_human_takeover() {
+        let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
+        saved["human_override_enabled"] = true.into();
+        saved.as_object_mut().unwrap().remove("human_takeover_enabled");
+
+        let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
+        assert!(cfg.human_override_enabled);
+        assert!(!cfg.human_takeover_enabled);
+        cfg.human_takeover_enabled = true;
+        cfg.human_override_enabled = false;
+
+        let restored: AppConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert!(restored.human_takeover_enabled);
+        assert!(!restored.human_override_enabled);
     }
 
     #[cfg(target_os = "linux")]
