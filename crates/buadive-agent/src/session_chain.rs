@@ -200,6 +200,7 @@ fn line(entry: &Entry) -> String {
         Kind::User => format!("User ({}): {}", age(entry.at), entry.text),
         Kind::Action => entry.text.clone(),
         Kind::Reply => format!("Assistant: {}", entry.text),
+        Kind::Clarification => format!("[User clarification; not action authorization] {}", entry.text),
         Kind::Notes => format!("[Handoff notes]\n{}", entry.text),
     }
 }

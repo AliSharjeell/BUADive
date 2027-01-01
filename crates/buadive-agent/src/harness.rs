@@ -827,6 +827,7 @@ impl AgentHarness {
         let mut reminded_annotate = false;
         let mut task_created_at = Instant::now();
         let mut last_action_report = String::new();
+        let mut clarification_resume = false;
         let mut retargeted_scroll = None;
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
