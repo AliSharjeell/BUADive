@@ -1,5 +1,5 @@
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
-use crate::types::{TurnDelta, TurnRequest, TurnResponse};
+use crate::types::{ContextFill, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
@@ -87,6 +87,8 @@ pub struct WarmAcpClient {
     prompt_done_notify: Arc<Notify>,
     child: Arc<Mutex<Option<Child>>>,
     active_session_id: Arc<Mutex<Option<String>>>,
+    /// What the agent last reported about each session's size.
+    session_fills: Arc<Mutex<HashMap<String, ContextFill>>>,
     standby_session: Arc<Mutex<Option<StandbySession>>>,
     current_model: Arc<Mutex<String>>,
     current_effort: Arc<Mutex<ReasoningEffort>>,
@@ -139,6 +141,8 @@ impl WarmAcpClient {
         let inflight_prompt_id = Arc::new(AtomicU64::new(0));
         let prompt_done_notify = Arc::new(Notify::new());
         let active_session_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let session_fills: Arc<Mutex<HashMap<String, ContextFill>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
         // Background stdout reader dispatching JSON-RPC responses, per-session streaming
         // `session/update` notifications, and rejecting unsolicited native tool permissions.
@@ -148,6 +152,7 @@ impl WarmAcpClient {
         let stdin_bg = Arc::clone(&stdin);
         let inflight_bg = Arc::clone(&inflight_prompt_id);
         let notify_bg = Arc::clone(&prompt_done_notify);
+        let fills_bg = Arc::clone(&session_fills);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -233,6 +238,11 @@ impl WarmAcpClient {
                             .or_else(|| upd.get("type"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        if kind == "usage_update" {
+                            if let (Some(sid), Some(fill)) = (&msg_sid, context_fill(upd)) {
+                                fills_bg.lock().await.insert(sid.clone(), fill);
+                            }
+                        }
                         let text = upd
                             .pointer("/content/text")
                             .and_then(|v| v.as_str())
@@ -276,6 +286,7 @@ impl WarmAcpClient {
             prompt_done_notify,
             child: Arc::new(Mutex::new(Some(child))),
             active_session_id,
+            session_fills,
             standby_session: Arc::new(Mutex::new(None)),
             current_model: Arc::new(Mutex::new(String::new())),
             current_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
@@ -723,7 +734,7 @@ impl WarmAcpClient {
                         raw_text: text,
                         thoughts,
                         elapsed_ms: started.elapsed().as_millis() as u64,
-                        context: None,
+                        context: self.session_fills.lock().await.get(&session_id).copied(),
                     });
                 }
                 Err(err) if attempts < 3 && is_session_busy_or_cancelling(&err) => {
@@ -955,6 +966,13 @@ impl WarmAcpClient {
     }
 }
 
+/// The size of a session from an ACP `usage_update`: the tokens it holds and its model's window.
+fn context_fill(update: &Value) -> Option<ContextFill> {
+    let used = update.get("used").and_then(Value::as_u64).filter(|n| *n > 0)?;
+    let window = update.get("size").and_then(Value::as_u64).filter(|n| *n > 0);
+    Some(ContextFill { used, window })
+}
+
 fn is_session_busy_or_cancelling(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
     msg.contains("being cancelled")
@@ -1039,6 +1057,8 @@ for line in sys.stdin:
         kind = "agent_thought_chunk" if hang else "agent_message_chunk"
         update = {"sessionUpdate": kind, "content": {"type": "text", "text": session}}
         send({"method": "session/update", "params": {"sessionId": session, "update": update}})
+        usage = {"sessionUpdate": "usage_update", "used": 1200, "size": 200000}
+        send({"method": "session/update", "params": {"sessionId": session, "update": usage}})
         if hang:
             held[session] = ident
         else:
@@ -1066,6 +1086,16 @@ for line in sys.stdin:
             codex_fast: false,
             new_session,
         }
+    }
+
+    #[tokio::test]
+    async fn a_turn_reports_how_full_its_session_is() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let client = mock_client(ProviderKind::OpenCode, dir.path()).await?;
+        let reply = client.send_turn(&turn("open the browser", true), None).await?;
+        assert_eq!(reply.context, Some(ContextFill { used: 1200, window: Some(200000) }));
+        client.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]
