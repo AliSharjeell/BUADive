@@ -61,7 +61,6 @@ impl DraftInput {
         self.text.is_empty()
     }
 
-    #[cfg(any(windows, test))]
     pub(super) fn clear(&mut self) {
         self.text.clear();
         self.caret = 0;
