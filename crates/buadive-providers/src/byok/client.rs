@@ -94,14 +94,8 @@ pub(crate) fn clean_bearer_key(raw: &str) -> &str {
     }
 }
 
-/// True when a custom base URL points to this machine (e.g. Ollama, LM Studio),
-/// where no API key is required.
-pub(crate) fn is_local_loopback_url(base: &str) -> bool {
-    reqwest::Url::parse(base)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]"))
-}
+/// A custom base URL on this machine (e.g. Ollama, LM Studio) needs no API key.
+pub(crate) use buadive_core::is_local_url as is_local_loopback_url;
 
 /// True for the official OpenAI API host.
 fn is_official_openai_base(base: &str) -> bool {

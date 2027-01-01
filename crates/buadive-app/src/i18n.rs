@@ -76,6 +76,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         SpeechModel::Cohere2Q8 => "Full model, requires more memory",
         SpeechModel::Cohere2Nano => "Recommended main model · 14 languages, runs locally",
         SpeechModel::GigaAm => "Russian + English, runs locally",
+        SpeechModel::GigaAmMultilingual => "Romanian + 20 languages, runs locally",
         SpeechModel::Qwen3Asr => "Chinese, Indonesian + English, runs locally",
         SpeechModel::WhisperUrdu => "Urdu (Pakistan), runs locally",
         SpeechModel::WhisperSindhi => "Sindhi (Pakistan), runs locally",

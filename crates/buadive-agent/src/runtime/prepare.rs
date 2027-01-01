@@ -93,7 +93,7 @@ impl SessionPreparer {
     {
         let started = Instant::now();
         let intent = hub.intent_generation();
-        let ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
+        let ttl = cfg.readiness_ttl();
         let snap_fut = async {
             if let Some(cached) =
                 self.fresh_snapshot(Duration::from_millis(SNAPSHOT_FRESH_MS), ticket)

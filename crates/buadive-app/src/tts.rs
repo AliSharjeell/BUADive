@@ -13,7 +13,11 @@ use buadive_voice::{SpeechFeedbackGuard, VoiceEngine};
 use std::path::Path;
 use std::{process::Stdio, time::Duration};
 #[cfg(target_os = "macos")]
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+#[cfg(target_os = "macos")]
+use buadive_core::{AppConfig, VoiceFeedbackMode};
+#[cfg(target_os = "macos")]
+use parking_lot::RwLock;
 #[cfg(windows)]
 use tokio::{io::AsyncReadExt, sync::mpsc};
 use tokio::{io::AsyncWriteExt, sync::watch};
@@ -33,6 +37,8 @@ pub struct Speaker {
     pending: watch::Sender<Option<SpeechRequest>>,
     #[cfg(target_os = "macos")]
     actions: watch::Sender<Option<String>>,
+    #[cfg(target_os = "macos")]
+    config: Arc<RwLock<AppConfig>>,
     guard: SpeechFeedbackGuard,
 }
 
@@ -47,7 +53,7 @@ impl Speaker {
     pub fn start(
         rt: &tokio::runtime::Runtime,
         voice: VoiceEngine,
-        #[cfg(target_os = "macos")] always_listening: bool,
+        #[cfg(target_os = "macos")] config: Arc<RwLock<AppConfig>>,
     ) -> Self {
         #[cfg(target_os = "macos")]
         let (pending, mut requests) = watch::channel::<Option<String>>(None);
@@ -57,7 +63,9 @@ impl Speaker {
         let (actions, mut action_requests) = watch::channel::<Option<String>>(None);
         let guard = voice.speech_guard().clone();
         #[cfg(target_os = "macos")]
-        warm_action_voice(rt.handle(), &voice, always_listening);
+        warm_action_voice(rt.handle(), &voice, &config);
+        #[cfg(target_os = "macos")]
+        let live_config = Arc::clone(&config);
         rt.spawn(async move {
             loop {
                 #[cfg(target_os = "macos")]
@@ -72,6 +80,10 @@ impl Speaker {
                 let Some(request) = selected.borrow_and_update().clone() else {
                     continue;
                 };
+                #[cfg(target_os = "macos")]
+                if !mac_output_enabled(&live_config, action) {
+                    continue;
+                }
                 #[cfg(target_os = "macos")]
                 let text = &request;
                 #[cfg(windows)]
@@ -121,7 +133,7 @@ impl Speaker {
                 crate::notch::wake();
                 #[cfg(target_os = "macos")]
                 {
-                    let cancel = interrupted(guard);
+                    let cancel = interrupted(guard, || mac_output_enabled(&live_config, action));
                     let result = if action {
                         action_voice::speak(&spoken, cancel).await
                     } else {
@@ -145,6 +157,8 @@ impl Speaker {
             pending,
             #[cfg(target_os = "macos")]
             actions,
+            #[cfg(target_os = "macos")]
+            config,
             guard,
         }
     }
@@ -158,23 +172,39 @@ impl Speaker {
 
     #[cfg(target_os = "macos")]
     pub fn announce(&self, action: &str) {
-        if self.guard.mode() != buadive_core::VoiceFeedbackMode::Silent {
+        if mac_output_enabled(&self.config, true) {
             tracing::trace!(target: "buadive_echo_probe", %action, "action queued for speech");
             self.actions.send_replace(Some(action.to_owned()));
         }
     }
 
     pub fn read(&self, answer: &str, config: &VoiceConfig) {
-        if self.guard.mode() != buadive_core::VoiceFeedbackMode::Silent && !answer.trim().is_empty()
-        {
+        #[cfg(target_os = "macos")]
+        let enabled = mac_output_enabled(&self.config, false);
+        #[cfg(windows)]
+        let enabled = self.guard.mode() != buadive_core::VoiceFeedbackMode::Silent;
+        if enabled && !answer.trim().is_empty() {
             #[cfg(target_os = "macos")]
             {
                 let _ = config;
                 self.pending.send_replace(Some(answer.to_owned()));
             }
             #[cfg(windows)]
-            self.pending.send_replace(Some(SpeechRequest { text: answer.to_owned(), config: config.clone() }));
+            self.pending.send_replace(Some(SpeechRequest {
+                text: answer.to_owned(),
+                config: config.clone(),
+            }));
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_output_enabled(config: &RwLock<AppConfig>, action: bool) -> bool {
+    let config = config.read();
+    if action {
+        config.voice.narrates_task_execution()
+    } else {
+        config.voice.feedback_mode != VoiceFeedbackMode::Silent
     }
 }
 
@@ -182,11 +212,13 @@ impl Speaker {
 pub(crate) fn warm_action_voice(
     rt: &tokio::runtime::Handle,
     voice: &VoiceEngine,
-    always_listening: bool,
+    config: &Arc<RwLock<AppConfig>>,
 ) {
-    if voice.speech_guard().mode() == buadive_core::VoiceFeedbackMode::Silent {
+    if !mac_output_enabled(config, true) {
         return;
     }
+    let always_listening = config.read().voice.always_listening;
+    let config = Arc::clone(config);
     let voice = voice.clone();
     rt.spawn(async move {
         // Starting the microphone and playing silent warm-up audio can contend for CoreAudio.
@@ -201,7 +233,7 @@ pub(crate) fn warm_action_voice(
                 return;
             }
         }
-        if voice.speech_guard().mode() != buadive_core::VoiceFeedbackMode::Silent {
+        if mac_output_enabled(&config, true) {
             action_voice::warm();
         }
     });
@@ -234,6 +266,13 @@ async fn play_on_windows(
     }
     if let Ok(Err(e)) = device.await {
         tracing::warn!("Local speech playback failed: {e:#}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn interrupted(guard: &SpeechFeedbackGuard, enabled: impl Fn() -> bool) {
+    while guard.is_speaking() && enabled() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -360,6 +399,7 @@ fn elevenlabs_free_voice_restriction_has_actionable_error() {
     assert!(error.contains("Voice Design"));
 }
 
+#[cfg(windows)]
 async fn interrupted(guard: &SpeechFeedbackGuard) {
     while guard.is_speaking() {
         tokio::time::sleep(Duration::from_millis(20)).await;

@@ -819,6 +819,8 @@ pub fn request_human_confirmation_live_with_lang(
     _hub: Option<SteeringHub>,
     lang: UiLanguage,
 ) -> ConfirmOutcome {
+    let _guard = ConfirmGuard { voice: None, started_mic_temporarily: false };
+    buadive_cursor::set_confirm_dialog_hwnd(-1);
     let script = confirm_script_for_lang(req, lang);
     let out = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])

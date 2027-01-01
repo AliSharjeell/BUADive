@@ -343,7 +343,8 @@ pub struct VoiceConfig {
     /// Pin the source language for Cohere Transcribe 2. Other backends ignore this.
     #[serde(default)]
     pub cohere_vietnamese: bool,
-    /// Write what Parakeet Ultra hears with Romanian letters. It picks an alphabet by itself, even Cyrillic.
+    /// Tell GigaAM Multilingual that the speech is Romanian, and write what it or Parakeet Ultra hears with
+    /// Romanian letters. Both can pick another alphabet by themselves, even Cyrillic.
     #[serde(default)]
     pub romanian_speech: bool,
     pub vad_model_path: String,
@@ -364,6 +365,9 @@ pub struct VoiceConfig {
     /// Optional spoken feedback mode (defaults to Silent)
     #[serde(default)]
     pub feedback_mode: VoiceFeedbackMode,
+    /// macOS action announcements. Older profiles inherit their combined speech switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrate_task_execution: Option<bool>,
     /// Separate permission for extra Codex requests using task context and screenshots.
     #[serde(default)]
     pub codex_task_replies: bool,
@@ -464,6 +468,7 @@ impl Default for VoiceConfig {
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
+            narrate_task_execution: None,
             codex_task_replies: false,
             speech_output: SpeechOutput::Piper,
             elevenlabs_api_key: String::new(),
@@ -485,6 +490,23 @@ impl VoiceConfig {
     pub fn speech_gain(&self) -> f32 {
         f32::from(self.speech_volume.min(100)) / 100.
     }
+
+    pub fn narrates_task_execution(&self) -> bool {
+        self.narrate_task_execution
+            .unwrap_or(self.feedback_mode != VoiceFeedbackMode::Silent)
+    }
+
+    /// Both types of playback share the same feedback and interruption guard.
+    pub fn speech_guard_mode(&self) -> VoiceFeedbackMode {
+        if cfg!(target_os = "macos")
+            && self.feedback_mode == VoiceFeedbackMode::Silent
+            && self.narrates_task_execution()
+        {
+            VoiceFeedbackMode::Conversational
+        } else {
+            self.feedback_mode
+        }
+    }
 }
 
 /// Speech models offered in Settings. The configured `stt_model_path` decides which one is active.
@@ -496,6 +518,7 @@ pub enum SpeechModel {
     Cohere2Q8,
     Moonshine,
     GigaAm,
+    GigaAmMultilingual,
     Qwen3Asr,
     WhisperUrdu,
     WhisperSindhi,
@@ -510,12 +533,13 @@ pub enum SpeechModel {
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Cohere2Nano,
         Self::Cohere2Q6,
         Self::Cohere2Q8,
         Self::Moonshine,
         Self::GigaAm,
+        Self::GigaAmMultilingual,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::WhisperSindhi,
@@ -529,11 +553,12 @@ impl SpeechModel {
         Self::TinyAsrTurkish,
     ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 15] = [
+    pub const PRIMARY: [Self; 16] = [
         Self::Cohere2Nano,
         Self::Cohere2Q6,
         Self::Cohere2Q8,
         Self::GigaAm,
+        Self::GigaAmMultilingual,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::WhisperSindhi,
@@ -589,6 +614,8 @@ impl SpeechModel {
             Self::WhisperHebrew
         } else if name.contains("cohere") {
             Self::Cohere2Nano
+        } else if name.contains("gigaam-multilingual") {
+            Self::GigaAmMultilingual
         } else if name.contains("gigaam") {
             Self::GigaAm
         } else if name.contains("qwen3-asr") {
@@ -609,6 +636,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano",
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
+            Self::GigaAmMultilingual => "GigaAM Multilingual v2",
             Self::Qwen3Asr => "Qwen3-ASR",
             Self::WhisperUrdu | Self::WhisperSindhi => "Whisper Small",
             Self::IndicFlexBengali => "Indic-Transcribe-Flex",
@@ -624,6 +652,7 @@ impl SpeechModel {
             Self::Cohere2Nano | Self::Cohere2Q6 | Self::Cohere2Q8 => "14 languages",
             Self::Moonshine => "English",
             Self::GigaAm => "Russian + English",
+            Self::GigaAmMultilingual => "Romanian + 20 languages",
             Self::Qwen3Asr => "Chinese, Indonesian + English",
             Self::WhisperUrdu => "Urdu",
             Self::WhisperSindhi => "Sindhi",
@@ -644,6 +673,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano (14 languages)",
             Self::Moonshine => "Moonshine Medium (English)",
             Self::GigaAm => "GigaAM v4 (Russian + English)",
+            Self::GigaAmMultilingual => "GigaAM Multilingual v2 (Romanian + 20 languages)",
             Self::Qwen3Asr => "Qwen3-ASR (Chinese, Indonesian + English)",
             Self::WhisperUrdu => "Whisper Small (Urdu)",
             Self::WhisperSindhi => "Whisper Small (Sindhi)",
@@ -665,6 +695,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "Cohere 2 (14 lang)",
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
+            Self::GigaAmMultilingual => "GigaAM (21 lang)",
             Self::Qwen3Asr => "Qwen3 (ZH+ID+EN)",
             Self::WhisperUrdu => "Urdu (PK)",
             Self::WhisperSindhi => "Sindhi (PK)",
@@ -681,7 +712,7 @@ impl SpeechModel {
 
     pub fn quant_label(self) -> &'static str {
         match self {
-            Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
+            Self::Cohere2Nano | Self::GigaAmMultilingual | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
             Self::WhisperUrdu | Self::WhisperSindhi | Self::WhisperBengali => "Q5_K_M",
             Self::Cohere2Q6 => "Q6_K",
             Self::Cohere2Q8 | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperHebrew | Self::Moonshine | Self::GigaAm => "Q8_0",
@@ -696,6 +727,7 @@ impl SpeechModel {
             Self::Cohere2Nano => "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
+            Self::GigaAmMultilingual => "gigaam-multilingual-v2-e2e-rnnt-Q4_K_M.gguf",
             Self::Qwen3Asr => "Qwen3-ASR-0.6B-Q4_K_M.gguf",
             Self::WhisperUrdu => "whisper-small-Q5_K_M.gguf",
             Self::WhisperSindhi => "whisper-small-sindhi-transcribe-Q5_K_M.gguf",
@@ -714,7 +746,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::Cohere2Q6 | Self::Cohere2Q8 | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::WhisperBengali | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperHebrew | Self::ParakeetUltra
+            Self::Cohere2Q6 | Self::Cohere2Q8 | Self::GigaAm | Self::GigaAmMultilingual | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::WhisperBengali | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperHebrew | Self::ParakeetUltra
             | Self::TinyAsrEnglish | Self::TinyAsrBengali | Self::TinyAsrTurkish => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
@@ -805,6 +837,20 @@ fn find_handy_q8_nemotron() -> Option<String> {
         }
     }
     None
+}
+
+/// True when a base URL points at this computer (Ollama, LM Studio and the like).
+pub fn is_local_url(url: &str) -> bool {
+    let Some((_, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "::1")
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -936,6 +982,8 @@ pub struct AppConfig {
     pub dom_event_steering: bool,
     pub dom_debounce_ms: u64,
     pub human_override_enabled: bool,
+    #[serde(default)]
+    pub human_takeover_enabled: bool,
     /// Execute validated streamed actions incrementally as tokens arrive (can be toggled off per-user)
     #[serde(default = "default_true")]
     pub streaming_execution: bool,
@@ -1049,6 +1097,7 @@ impl Default for AppConfig {
             dom_event_steering: true,
             dom_debounce_ms: 85,
             human_override_enabled: false,
+            human_takeover_enabled: false,
             streaming_execution: true,
             pointer_independent_mode: default_pointer_protection(),
             controller_observation_mode: false,
@@ -1128,6 +1177,17 @@ impl AppConfig {
     /// still being spoken.
     pub fn saves_model_requests(&self) -> bool {
         self.provider == ProviderKind::GeminiByok && self.api().gemini_free_key
+    }
+
+    /// How long a successful model check holds before the next one. A server on this computer is
+    /// checked at most hourly: each check is a request it has to queue, and it can push the
+    /// conversation out of its prompt cache.
+    pub fn readiness_ttl(&self) -> std::time::Duration {
+        let mut secs = self.readiness_ttl_secs.max(15);
+        if self.provider == ProviderKind::OpenAiByok && is_local_url(&self.api().openai_base_url) {
+            secs = secs.max(3600);
+        }
+        std::time::Duration::from_secs(secs)
     }
 
     /// The model that takes over single turns of complex or stuck tasks. Empty when there is none.
@@ -1380,6 +1440,23 @@ mod tests {
     }
 
     #[test]
+    fn legacy_mouse_override_does_not_enable_human_takeover() {
+        let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
+        saved["human_override_enabled"] = true.into();
+        saved.as_object_mut().unwrap().remove("human_takeover_enabled");
+
+        let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
+        assert!(cfg.human_override_enabled);
+        assert!(!cfg.human_takeover_enabled);
+        cfg.human_takeover_enabled = true;
+        cfg.human_override_enabled = false;
+
+        let restored: AppConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert!(restored.human_takeover_enabled);
+        assert!(!restored.human_override_enabled);
+        
+    }
+    #[test]
     fn automatic_updates_default_on_and_can_be_disabled() {
         let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
         assert_eq!(saved["automatic_updates"], true);
@@ -1529,6 +1606,23 @@ mod tests {
     }
 
     #[test]
+    fn action_narration_preserves_legacy_configs_and_round_trips_independently() {
+        let mut legacy = serde_json::to_value(VoiceConfig::default()).unwrap();
+        assert!(legacy.get("narrate_task_execution").is_none());
+        for (mode, legacy_narration) in [("silent", false), ("brief", true), ("conversational", true)] {
+            legacy["feedback_mode"] = mode.into();
+            let mut voice: VoiceConfig = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(voice.narrates_task_execution(), legacy_narration);
+
+            voice.narrate_task_execution = Some(!legacy_narration);
+            let saved = serde_json::to_value(&voice).unwrap();
+            let reloaded: VoiceConfig = serde_json::from_value(saved).unwrap();
+            assert_eq!(reloaded.feedback_mode, voice.feedback_mode);
+            assert_eq!(reloaded.narrates_task_execution(), !legacy_narration);
+        }
+    }
+
+    #[test]
     fn default_config_uses_helium_low_and_safe_hotkey() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.provider, ProviderKind::Antigravity);
@@ -1571,6 +1665,12 @@ mod tests {
         assert!(!cfg.saves_model_requests());
         cfg.stuck_escalation_model = "deep-model".into();
         assert_eq!(cfg.strong_model(), "deep-model");
+
+        assert_eq!(cfg.readiness_ttl().as_secs(), 120);
+        cfg.api_mut().openai_base_url = "http://127.0.0.1:1234/v1".into();
+        assert_eq!(cfg.readiness_ttl().as_secs(), 3600);
+        cfg.api_mut().openai_base_url = "https://api.example.com/v1".into();
+        assert_eq!(cfg.readiness_ttl().as_secs(), 120);
     }
 
     #[test]
