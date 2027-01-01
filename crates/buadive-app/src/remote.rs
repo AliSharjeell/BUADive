@@ -3,7 +3,8 @@
 //!
 //! `{"bind": "127.0.0.1:8787", "key_file": "…", "local_model": "…", "local_brain": "…"}`
 //!
-//! `local_brain` is a script taking start, stop or status for the server behind `local_model`.
+//! Both are optional. `local_brain` is a script taking start, stop or status for the server behind
+//! `local_model`. The phone also offers the models already set up in BUA Dive.
 //!
 //! It lists the front window's controls, clicks and types, captures the screen, and runs goals with
 //! approvals answered on the phone. Every request needs the bearer key, `excluded_apps` stays
@@ -14,7 +15,7 @@ use crate::mcp::{constant_time_eq, parse_http_request_full};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use buadive_agent::{AgentHarness, ToolExecutor};
-use buadive_core::{AppConfig, ProviderKind, SteerEvent, SteeringHub, TraceEventKind, TraceStore};
+use buadive_core::{config::ProviderAccount, AppConfig, ProviderKind, SteerEvent, SteeringHub, TraceEventKind, TraceStore};
 use buadive_cursor::screenshot::{capture_screenshot, ScreenResolution, ScreenshotScope};
 use buadive_cursor::{AppCatalog, CursorAnimator, EaseCurve};
 use buadive_providers::ProviderEngine;
@@ -50,13 +51,75 @@ struct Pending {
 struct Task {
     id: u64,
     goal: String,
-    local: bool,
+    brain: String,
 }
 
-impl Task {
-    fn brain(&self) -> &'static str {
-        if self.local { "local" } else { "main" }
+/// A model the phone can pick. `pick` is None for the Mac's own selection and the local model.
+struct Choice<'a> {
+    id: String,
+    model: String,
+    source: &'a str,
+    pick: Option<(ProviderKind, Option<&'a ProviderAccount>)>,
+}
+
+/// The Mac's current model, the local one, then whatever else is saved in BUA Dive.
+fn choices<'a>(cfg: &'a AppConfig, local: Option<&str>) -> Vec<Choice<'a>> {
+    let is_local = |kind: &ProviderKind, model: &str| *kind == ProviderKind::OpenAiByok && Some(model) == local;
+    let mut found = vec![Choice { id: "main".into(), model: cfg.model.clone(), source: cfg.provider.short_name(), pick: None }];
+    if let Some(model) = local.filter(|m| !is_local(&cfg.provider, &cfg.model) || *m != cfg.model) {
+        found.push(Choice { id: "local".into(), model: model.into(), source: "Local", pick: None });
     }
+    for a in &cfg.accounts {
+        if (a.kind == cfg.provider && a.selected) || is_local(&a.kind, &a.model) {
+            continue;
+        }
+        let id = format!("{}:{}", a.kind.id(), a.id);
+        found.push(Choice { id, model: a.model.clone(), source: &a.name, pick: Some((a.kind.clone(), Some(a))) });
+    }
+    for kind in ProviderKind::all() {
+        let Some((model, _)) = cfg.default_models.get(kind) else { continue };
+        if *kind == cfg.provider || cfg.accounts.iter().any(|a| a.kind == *kind) || is_local(kind, model) {
+            continue;
+        }
+        found.push(Choice { id: kind.id().into(), model: model.clone(), source: kind.short_name(), pick: Some((kind.clone(), None)) });
+    }
+    found
+}
+
+/// What the phone shows: the model, plus where it comes from when two share a name.
+fn choice_list(found: &[Choice]) -> Vec<Value> {
+    found
+        .iter()
+        .map(|c| {
+            let name = if c.model.is_empty() {
+                c.source.to_string()
+            } else if found.iter().filter(|o| o.model == c.model).count() > 1 {
+                format!("{} ({})", c.model, c.source)
+            } else {
+                c.model.clone()
+            };
+            json!({ "id": c.id, "name": name })
+        })
+        .collect()
+}
+
+/// Points this run's copy of the settings at the chosen model. Nothing is saved.
+fn use_choice(cfg: &mut AppConfig, id: &str, local: Option<&str>) -> Result<()> {
+    if id == "local" {
+        cfg.model = local.context("No local model is set up for remote mode")?.into();
+        cfg.provider = ProviderKind::OpenAiByok;
+        return Ok(());
+    }
+    let pick = choices(cfg, local)
+        .into_iter()
+        .find(|c| c.id == id)
+        .context("That model is no longer set up on the Mac")?
+        .pick
+        .map(|(kind, account)| (kind, account.map(|a| a.id)));
+    if let Some((kind, account)) = pick {
+        cfg.select_account(kind, account, "");
+    }
+    Ok(())
 }
 
 /// The goal in progress, or the last one.
@@ -319,6 +382,8 @@ impl Remote {
             "front": window_json(&front, &cfg),
             "main_model": cfg.model,
             "local_model": self.setup.local_model,
+            "local_control": self.setup.local_brain.is_some(),
+            "models": choice_list(&choices(&cfg, self.setup.local_model.as_deref())),
             "running": self.running.load(Ordering::SeqCst),
         })))
     }
@@ -532,7 +597,7 @@ impl Remote {
         if goal.is_empty() {
             return Ok(Reply::error("400 Bad Request", "Type a task first"));
         }
-        let task = Task { id: self.next_id.fetch_add(1, Ordering::SeqCst), goal, local: body["brain"] == "local" };
+        let task = Task { id: self.next_id.fetch_add(1, Ordering::SeqCst), goal, brain: body["brain"].as_str().unwrap_or("main").to_string() };
         {
             let mut queue = self.queue.lock();
             if self.running.swap(true, Ordering::SeqCst) {
@@ -559,12 +624,12 @@ impl Remote {
         *self.run.lock() = Some(Run {
             id: task.id,
             goal: task.goal.clone(),
-            brain: task.brain().into(),
+            brain: task.brain.clone(),
             traces: traces.clone(),
             result: None,
         });
         // A second task, so a panic inside a run still ends it for the phone.
-        let work = tokio::spawn(Arc::clone(self).run_goal(task.goal.clone(), task.local, traces));
+        let work = tokio::spawn(Arc::clone(self).run_goal(task.goal.clone(), task.brain.clone(), traces));
         let result = match work.await {
             Ok(Ok(done)) => done,
             Ok(Err(e)) => (false, format!("{e:#}")),
@@ -587,11 +652,11 @@ impl Remote {
         next
     }
 
-    async fn run_goal(self: Arc<Self>, goal: String, local: bool, traces: TraceStore) -> Result<(bool, String)> {
+    async fn run_goal(self: Arc<Self>, goal: String, brain: String, traces: TraceStore) -> Result<(bool, String)> {
         let mut cfg = AppConfig::load();
-        if local {
-            cfg.provider = ProviderKind::OpenAiByok;
-            cfg.model = self.setup.local_model.clone().ok_or_else(|| anyhow!("No local model is set up for remote mode"))?;
+        let local = self.setup.local_model.as_deref();
+        use_choice(&mut cfg, &brain, local)?;
+        if self.setup.local_brain.is_some() && cfg.provider == ProviderKind::OpenAiByok && Some(cfg.model.as_str()) == local {
             self.brain_command("start").await?;
         }
         let _awake = StayAwake::start();
@@ -682,7 +747,7 @@ impl Remote {
             .queue
             .lock()
             .iter()
-            .map(|t| json!({ "id": t.id, "goal": t.goal, "brain": t.brain() }))
+            .map(|t| json!({ "id": t.id, "goal": t.goal, "brain": t.brain }))
             .collect();
         let done: Vec<Value> = self.done.lock().iter().cloned().collect();
         let run = self.run.lock();
@@ -777,6 +842,20 @@ impl Drop for StayAwake {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn models_come_from_the_mac_settings() {
+        use super::*;
+        let mut cfg = AppConfig { provider: ProviderKind::Claude, model: "a".into(), ..AppConfig::default() };
+        cfg.accounts.clear();
+        cfg.default_models = [(ProviderKind::Codex, ("b".into(), cfg.reasoning_effort))].into();
+        let ids = |cfg: &AppConfig, local| choices(cfg, local).into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(&cfg, None), ["main", "codex"]);
+        assert_eq!(ids(&cfg, Some("q")), ["main", "local", "codex"]);
+        use_choice(&mut cfg, "codex", None).unwrap();
+        assert_eq!((cfg.provider.clone(), cfg.model.as_str()), (ProviderKind::Codex, "b"));
+        assert!(use_choice(&mut cfg, "grok", None).is_err());
+    }
+
     use super::*;
 
     #[test]
