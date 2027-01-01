@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import itertools
 import json
 import math
 import os
@@ -67,11 +68,20 @@ def encode(tokenizer, rows: list[dict], max_len: int) -> list[dict]:
     return out
 
 
-def batches(examples: list[dict], size: int, seed: int) -> list[list[dict]]:
-    """Similar lengths together so little of a batch is padding."""
+def batches(examples: list[dict], size: int, seed: int, budget: int = 0) -> list[list[dict]]:
+    """Similar lengths together so little of a batch is padding. With a budget, a batch also
+    holds no more than that many padded tokens, which is what memory follows."""
     rng = random.Random(seed)
     order = sorted(examples, key=lambda e: len(e["prompt"]) + len(e["completion"]) + rng.random() * 32)
-    grouped = [order[i:i + size] for i in range(0, len(order), size)]
+    grouped, group, widest = [], [], 0
+    for e in order:
+        length = len(e["prompt"]) + len(e["completion"])
+        if group and (len(group) == size or budget and max(widest, length) * (len(group) + 1) > budget):
+            grouped.append(group)
+            group, widest = [], 0
+        group.append(e)
+        widest = max(widest, length)
+    grouped.append(group)
     rng.shuffle(grouped)
     return grouped
 
@@ -168,6 +178,20 @@ def generate_sample(model, tokenizer, examples: list[dict], count: int) -> dict:
             "examples": shown}
 
 
+def use_fla_kernel() -> None:
+    """flash-linear-attention's CUDA kernel for the delta rule, with its own backward pass."""
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
+
+    def rule(query, key, value, g, beta, initial_state=None, output_final_state=False,
+             use_qk_l2norm_in_kernel=False, cu_seqlens=None, **_):
+        return chunk_gated_delta_rule(query, key, value, g=g, beta=beta, initial_state=initial_state,
+                                      output_final_state=output_final_state,
+                                      use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, cu_seqlens=cu_seqlens)
+
+    qwen.torch_chunk_gated_delta_rule = rule
+
+
 def use_chunk_size(size: int) -> None:
     """The delta rule's Python loop runs once per token in a chunk and once per chunk."""
     from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
@@ -195,10 +219,14 @@ def main() -> None:
     ap.add_argument("--base", default=BASE)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--batch-tokens", type=int, default=0, help="also cap a batch at this many padded tokens")
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--max-len", type=int, default=1536)
     ap.add_argument("--chunk", type=int, default=16, help="delta rule chunk size; 0 keeps the model's 64")
+    ap.add_argument("--fla", action="store_true", help="use flash-linear-attention's delta rule")
+    ap.add_argument("--checkpoint", choices=("auto", "on", "off"), default="auto",
+                    help="gradient checkpointing; auto turns it on under 20 GB")
     ap.add_argument("--minutes", type=float, default=0, help="trim training to fit this many minutes")
     ap.add_argument("--val-rows", type=int, default=400, help="examples scored from each held-out set")
     ap.add_argument("--limit", type=int, default=0, help="train on only this many examples, to try the script out")
@@ -207,7 +235,9 @@ def main() -> None:
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
-    if args.chunk:
+    if args.fla:
+        use_fla_kernel()
+    elif args.chunk:
         use_chunk_size(args.chunk)
     global AMP
     bf16 = torch.cuda.get_device_capability(0)[0] >= 8
@@ -240,7 +270,7 @@ def main() -> None:
                                              target_modules=targets, bias="none"))
     model.print_trainable_parameters()
     model.cuda()
-    if vram < 20:  # keeping every layer's activations doesn't fit a 16 GB card
+    if args.checkpoint == "on" or args.checkpoint == "auto" and vram < 20:  # activations won't fit a 16 GB card
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     with model.disable_adapter():
@@ -248,7 +278,10 @@ def main() -> None:
     print("[driver] exact match before training:", before, flush=True)
 
     params = [p for p in model.parameters() if p.requires_grad]
-    steps = args.epochs * math.ceil(len(train) / args.batch)
+    epochs = [batches(train, args.batch, args.seed + epoch, args.batch_tokens) for epoch in range(args.epochs)]
+    order = [batch for epoch in epochs for batch in epoch]
+    epoch_ends = set(itertools.accumulate(len(epoch) for epoch in epochs))
+    steps = len(order)
     warmup = min(200, steps // 10)
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.01, fused=True)
     schedule = torch.optim.lr_scheduler.LambdaLR(
@@ -257,42 +290,55 @@ def main() -> None:
 
     history, step, started = [], 0, time.time()
     scaler = torch.amp.GradScaler("cuda", enabled=not bf16)
-    order = [batch for epoch in range(args.epochs) for batch in batches(train, args.batch, args.seed + epoch)]
-    per_epoch = math.ceil(len(train) / args.batch)
-    running, counted, mark = 0.0, 0, started
+    running, counted, mark, settled, skipped = 0.0, 0, started, started, 0
     model.train()
     for batch in order:
         ids, mask, labels = collate(batch, pad)
-        with torch.autocast("cuda", dtype=AMP):
-            logits, wanted_labels, _ = answer_logits(model, ids, mask, labels)
-        loss = F.cross_entropy(logits.float(), wanted_labels)
-        scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        scaler.step(optimizer)
-        scaler.update()
+        try:
+            with torch.autocast("cuda", dtype=AMP):
+                logits, wanted_labels, _ = answer_logits(model, ids, mask, labels)
+            loss = F.cross_entropy(logits.float(), wanted_labels)
+            scaler.scale(loss).backward()
+            fits = True
+        except torch.cuda.OutOfMemoryError:  # one oversized batch must not end the run
+            fits = False
+        if fits:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+            running += loss.item()
+            counted += 1
+        else:
+            skipped += 1
+            logits = loss = None
+            print(f"[driver] step {step + 1} skipped: out of memory at {tuple(ids.shape)}", flush=True)
+            torch.cuda.empty_cache()
         schedule.step()
         optimizer.zero_grad(set_to_none=True)
-        running += loss.item()
-        counted += 1
         step += 1
         if step == 1:
             mark = time.time()
             print(f"[driver] first step took {mark - started:.0f}s, loss {running:.4f}", flush=True)
-        if step == 11 and args.minutes:  # the schedule reads `steps`, so it ends when training does
-            rate = (time.time() - mark) / 10
+        if step == 11:
+            settled = time.time()
+        # The first steps are slow while memory settles, so the rate is taken after them.
+        # The schedule reads `steps`, so it ends when training does.
+        if step == 51 and args.minutes:
+            rate = (time.time() - settled) / 40
             left = args.minutes * 60 - (time.time() - started)
             steps = min(steps, step + max(0, int(left / rate)))
             warmup = min(warmup, steps // 10)
             print(f"[driver] {rate:.2f}s/step: training {steps} of {len(order)} steps to fit {args.minutes:g} min", flush=True)
         if step % 25 == 0:
             rate = (time.time() - mark) / (step - 1)
-            print(f"[driver] step {step}/{steps} loss {running / counted:.4f} {rate:.2f}s/step "
-                  f"eta {(steps - step) * rate / 60:.1f} min", flush=True)
+            peak = torch.cuda.max_memory_allocated() / 2**30
+            print(f"[driver] step {step}/{steps} loss {running / max(1, counted):.4f} {rate:.2f}s/step "
+                  f"eta {(steps - step) * rate / 60:.1f} min, peak {peak:.1f} GB", flush=True)
             running, counted = 0.0, 0
         if step % 200 == 0:
             model.save_pretrained(args.out / "adapter")
-        if step % per_epoch == 0 or step >= steps:
+        if step in epoch_ends or step >= steps:
             result = {name: score(model, tokenizer, rows, pad) for name, rows in vals.items()}
             history.append({"step": step, **result})
             print(f"[driver] step {step}:", {n: (r["exact"], r["verb_confusion"]) for n, r in result.items()}, flush=True)
@@ -301,8 +347,9 @@ def main() -> None:
             break
 
     sample = {name: generate_sample(model, tokenizer, rows, 16) for name, rows in vals.items()}
-    metrics = {"base": args.base, "rank": args.rank, "epochs": args.epochs, "batch": args.batch, "lr": args.lr,
-               "chunk": args.chunk, "steps": step, "train_examples": len(train), "before_training": before,
+    metrics = {"base": args.base, "rank": args.rank, "epochs": args.epochs, "batch": args.batch,
+               "batch_tokens": args.batch_tokens, "skipped_steps": skipped, "lr": args.lr,
+               "chunk": args.chunk, "fla": args.fla, "steps": step, "train_examples": len(train), "before_training": before,
                "results": history,
                "free_running": sample, "train_minutes": round((time.time() - started) / 60, 1),
                "gpu": torch.cuda.get_device_name(0)}
