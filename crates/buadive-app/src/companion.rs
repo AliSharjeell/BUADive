@@ -12,6 +12,7 @@ use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
 };
+use buadive_core::trace::CompletedRun;
 use buadive_core::{
     AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
     SteerEvent, SteeringHub, TraceEventKind, UiLanguage,
@@ -312,6 +313,7 @@ pub struct CompanionState {
     text_steerer: IncrementalWordSteerer,
     text_session: u64,
     selected_run_id: Option<String>,
+    pending_clear_recent: Vec<CompletedRun>,
     fresh_session: bool,
     details: bool,
     open_trace: Option<String>,
@@ -450,6 +452,7 @@ impl CompanionState {
             setup_page: (!welcome_marker().is_file()).then_some(0),
             intro_seconds: 0.,
             selected_run_id: None,
+            pending_clear_recent: Vec::new(),
             toast: None,
             live_status: deps.harness.status(),
             voice_ui: deps.companion_voice(),
@@ -613,6 +616,7 @@ impl CompanionState {
             setup_page: None,
             intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
+            pending_clear_recent: Vec::new(),
             toast: None,
             live_status: LiveStatus {
                 running: false,
@@ -1448,6 +1452,30 @@ impl CompanionState {
         }
     }
 
+    fn close_sidebar(&mut self) {
+        self.menu_open = false;
+        self.pending_clear_recent.clear();
+    }
+
+    fn remove_recent(&mut self, entries: &[CompletedRun]) {
+        self.pending_clear_recent.clear();
+        self.toast = None;
+        if let Some(deps) = &self.deps {
+            if let Err(err) = deps.harness.traces.remove_completed(entries) {
+                self.toast = Some(i18n::could_not_delete(self.lang(), &err.to_string()));
+                return;
+            }
+            self.runs = deps.harness.traces.runs();
+        } else {
+            self.runs.retain(|r| !entries.iter().any(|entry| entry.matches(r)));
+        }
+        if self.selected_run_id.as_ref().is_some_and(|id| !self.runs.iter().any(|r| r.run_id == *id)) {
+            self.selected_run_id = self.runs.last().map(|r| r.run_id.clone());
+            self.open_trace = None;
+            self.details = false;
+        }
+    }
+
     fn clear_memory(&mut self) {
         let lang = self.lang();
         let store = buadive_core::MemoryStore::new_default();
@@ -1460,6 +1488,7 @@ impl CompanionState {
                 self.runs.clear();
                 self.selected_run_id = None;
                 self.fresh_session = true;
+                self.pending_clear_recent.clear();
                 self.toast = Some(
                     tr(
                         lang,
@@ -1830,7 +1859,8 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     if layout.compact {
         content = content.child(layout::navigation(s));
         if s.menu_open {
-            return content.child(shell::build_sidebar(s, &k, false, false).w_full().grow(1.).shrink().min_h(0.));
+            return content.child(shell::build_sidebar(s, &k, false, false).w_full().grow(1.).shrink().min_h(0.))
+                .children(toast_banner(s, true));
         }
     }
     if let Some(banner) = welcome::speech_model_banner(s, &k) {
@@ -3460,6 +3490,46 @@ mod tests {
             rt.frame(0.1);
             assert!(rt.find("restored-run-summary").is_none());
             assert!(rt.find("restored-run-note").is_some());
+        }
+    }
+
+    #[test]
+    fn recent_activity_controls_remove_only_completed_runs() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let run = |id: &str, success| RunTrace {
+                run_id: id.into(), success, ..RunTrace::new(id, "test", "model", "low")
+            };
+            state.runs = vec![run("first", Some(true)), run("second", Some(false)), run("active", None)];
+            state.selected_run_id = Some("second".into());
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if layout::Layout::new(size).compact {
+                rt.click("mobile-recent");
+            }
+            assert!(rt.find("remove-run-active").is_none());
+            rt.click("remove-run-first");
+            assert!(rt.find("run-first").is_none());
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("second"));
+
+            rt.click("clear-recent");
+            rt.click("cancel-clear-recent");
+            assert!(rt.find("run-second").is_some());
+            if layout::Layout::new(size).compact {
+                rt.click("clear-recent");
+                rt.click("mobile-timeline");
+                rt.click("mobile-recent");
+                assert!(rt.find("confirm-clear-recent").is_none());
+            }
+            rt.click("clear-recent");
+            // The running task finishes while the confirmation is open.
+            rt.update(|s, _| s.runs.last_mut().unwrap().success = Some(true));
+            rt.click("confirm-clear-recent");
+            assert_eq!(rt.state.runs.len(), 1);
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("active"));
+            rt.click("remove-run-active");
+            assert!(rt.state.selected_run_id.is_none());
+            assert!(rt.find("clear-recent").is_none());
         }
     }
 }
