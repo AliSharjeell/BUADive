@@ -2846,6 +2846,7 @@ mod tests {
             ("1Endpoint", "1endpoint.dev", "/api/v1"),
             ("DeepInfra", "api.deepinfra.com", "/v1/openai"),
             ("OpenCode Go", "opencode.ai", "/inference/go/openai/v1"),
+            ("QuickSilver Pro", "api.quicksilverpro.io", "/v1"),
         ] {
             let url = providers::openai::PRESETS.iter().find(|(l, _)| *l == label).unwrap().1;
             let parsed = reqwest::Url::parse(url).unwrap();
