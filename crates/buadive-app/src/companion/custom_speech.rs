@@ -114,8 +114,18 @@ impl CompanionState {
     ) {
         self.custom_speech_installing = None;
         match result {
-            Ok(model) => {
-                self.cfg_snapshot.voice = voice;
+            Ok(mut model) => {
+                // The download worked on a copy taken when it started. Take only what it changed,
+                // so settings picked while it ran are kept.
+                let current = &mut self.cfg_snapshot.voice;
+                if let Some(existing) = current.custom_speech_model(&model.id) {
+                    model.language = existing.language.clone();
+                }
+                current.transcribe_dll_path = voice.transcribe_dll_path;
+                current.vad_model_path = voice.vad_model_path;
+                current.upsert_custom_speech_model(model.clone());
+                current.stt_model_path = model.path.clone();
+                current.enabled = true;
                 self.active_custom_speech = Some(model.id.clone());
                 self.speech_installed = true;
                 self.setup_error = None;
@@ -236,5 +246,45 @@ impl CompanionState {
 
     pub(super) fn custom_speech_file_selected(&self, file: &HfModelFile) -> bool {
         self.custom_speech_selected.as_deref() == Some(file.path.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_download_keeps_settings_changed_while_it_ran() {
+        let mut state = CompanionState::preview_demo();
+        // The download works on a copy of the voice settings taken when it started.
+        let mut voice = state.cfg_snapshot.voice.clone();
+        let model = CustomSpeechModel {
+            id: "tiny".into(),
+            display_name: "Tiny".into(),
+            repo: "owner/tiny".into(),
+            revision: "abc".into(),
+            file: "tiny.gguf".into(),
+            path: "custom-models/tiny/tiny.gguf".into(),
+            size: 4,
+            sha256: None,
+            arch: String::new(),
+            variant: String::new(),
+            languages: Vec::new(),
+            language: None,
+            supports_language_detect: true,
+            supports_streaming: false,
+            max_audio_ms: 0,
+            added_at: 1,
+        };
+        voice.upsert_custom_speech_model(model.clone());
+        voice.stt_model_path = model.path.clone();
+        state.cfg_snapshot.voice.speech_volume = 50;
+
+        state.finish_custom_speech_install(voice, Ok(model.clone()));
+
+        assert_eq!(state.cfg_snapshot.voice.speech_volume, 50);
+        assert_eq!(state.cfg_snapshot.voice.stt_model_path, model.path);
+        assert_eq!(state.cfg_snapshot.voice.custom_speech_models, vec![model]);
+        assert_eq!(state.active_custom_speech.as_deref(), Some("tiny"));
     }
 }
