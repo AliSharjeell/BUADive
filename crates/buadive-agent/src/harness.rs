@@ -5465,13 +5465,20 @@ impl AgentHarness {
                                 break;
                             }
                             if planned.tool == "done" {
-                                recovery_note = format!(
-                                    "The user is still speaking. Cumulative goal so far: \"{}\". Do NOT call done yet; act on the latest chunk or continue.",
-                                    input.text
-                                );
+                                recovery_note = if input.is_final {
+                                    format!(
+                                        "The request changed while this plan ran. It is now: \"{}\". Do what is new before calling done.",
+                                        input.text
+                                    )
+                                } else {
+                                    format!(
+                                        "The user is still speaking. Cumulative goal so far: \"{}\". Do NOT call done yet; act on the latest chunk or continue.",
+                                        input.text
+                                    )
+                                };
                                 break;
                             }
-                            if planned.tool == "wait" {
+                            if planned.tool == "wait" && !input.is_final {
                                 if let Ok(Ok(ev)) = tokio::time::timeout(
                                     std::time::Duration::from_millis(140),
                                     steer_rx.recv(),
