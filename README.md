@@ -180,7 +180,7 @@ Turn it on in the model settings under **Local models** (about 620 MB). It needs
 
 ## Use it from your iPhone
 
-On a Mac, the companion app [Dive Remote](https://github.com/kcordoc/dive-remote) (iOS 26 or later) can send tasks, answer approvals and show the screen. It isn't on the App Store yet, so for now you build it yourself.
+On a Mac, the companion app [Dive Remote](https://github.com/kcordoc/dive-remote) (iOS 26 or later) can send tasks, answer approvals and show the screen. It isn't on the App Store yet. Get the beta from [TestFlight](https://testflight.apple.com/join/jDetY1F6), or build it yourself.
 
 1. Put the iPhone on the same Wi-Fi as the Mac.
 2. On the Mac, open **Settings → Phone**, turn on **Allow control from iPhone** and press **Pair iPhone**.
