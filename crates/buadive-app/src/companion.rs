@@ -2012,7 +2012,12 @@ fn apply_window_icon_from_exe() {
         WM_SETICON,
     };
     unsafe {
-        let hwnd = FindWindowW(PCWSTR::null(), w!("BUA Dive")).unwrap_or_default();
+        let title = if buadive_core::paths::profile_root().is_some() {
+            w!("BUA Dive (Development)")
+        } else {
+            w!("BUA Dive")
+        };
+        let hwnd = FindWindowW(PCWSTR::null(), title).unwrap_or_default();
         if hwnd.0.is_null() {
             return;
         }
@@ -2040,7 +2045,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         fonts: companion_fonts(),
         families: FAMILIES,
         ..AppSpec::new(
-            "BUA Dive",
+            if buadive_core::paths::profile_root().is_some() { "BUA Dive (Development)" } else { "BUA Dive" },
             (1140.0, 720.0),
             CompanionState::preview_demo,
             view,
