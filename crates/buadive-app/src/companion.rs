@@ -1146,20 +1146,30 @@ impl CompanionState {
     #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
     fn read_replies(&mut self, enabled: bool) {
         use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
-        let mode = if enabled { Conversational } else { Silent };
-        self.cfg_snapshot.voice.feedback_mode = mode;
-        if let Some(deps) = &self.deps {
-            deps.voice.speech_guard().set_mode(mode);
-            #[cfg(target_os = "macos")]
-            if enabled {
-                crate::tts::warm_action_voice(
-                    &deps.runtime,
-                    &deps.voice,
-                    self.cfg_snapshot.voice.always_listening,
-                );
+        #[cfg(target_os = "macos")]
+        {
+            let voice = &mut self.cfg_snapshot.voice;
+            if voice.narrate_task_execution.is_none() {
+                voice.narrate_task_execution = Some(voice.narrates_task_execution());
             }
         }
+        self.cfg_snapshot.voice.feedback_mode = if enabled { Conversational } else { Silent };
         self.commit_config(true);
+        if let Some(deps) = &self.deps {
+            deps.voice.speech_guard().set_mode(self.cfg_snapshot.voice.speech_guard_mode());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn narrate_task_execution(&mut self, enabled: bool) {
+        self.cfg_snapshot.voice.narrate_task_execution = Some(enabled);
+        self.commit_config(true);
+        if let Some(deps) = &self.deps {
+            deps.voice.speech_guard().set_mode(self.cfg_snapshot.voice.speech_guard_mode());
+            if enabled {
+                crate::tts::warm_action_voice(&deps.runtime, &deps.voice, &deps.config);
+            }
+        }
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -2938,7 +2948,7 @@ mod tests {
         state.tab = ActiveTab::Models;
         state.settings_page = 1;
         state.cfg_snapshot.voice.always_listening = true;
-        let mut rt = preview_runtime(state, (1140., 1000.), 1.);
+        let mut rt = preview_runtime(state, (1140., 1450.), 1.);
         rt.frame(0.);
         rt.click("sw-wake");
         assert!(rt.state.cfg_snapshot.voice.wake_on_hey_dive);
@@ -2968,9 +2978,19 @@ mod tests {
             rt.frame(0.3);
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+            assert!(!rt.state.cfg_snapshot.voice.narrates_task_execution());
+            rt.frame(0.3);
+            rt.click("sw-narrate-tasks");
+            assert!(rt.state.cfg_snapshot.voice.narrates_task_execution());
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
             rt.frame(0.3);
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+            assert!(rt.state.cfg_snapshot.voice.narrates_task_execution());
+            assert_eq!(rt.state.cfg_snapshot.voice.speech_guard_mode(), Conversational);
+            rt.frame(0.3);
+            rt.click("sw-narrate-tasks");
+            assert_eq!(rt.state.cfg_snapshot.voice.speech_guard_mode(), Silent);
         }
     }
 

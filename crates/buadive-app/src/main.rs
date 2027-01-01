@@ -493,7 +493,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .with_early_navigation(buadive_agent::controller::early_navigation_request);
     let voice = VoiceEngine::start(cfg.read().voice.clone(), voice_hub);
     #[cfg(target_os = "macos")]
-    let speaker = tts::Speaker::start(&rt, voice.clone(), cfg.read().voice.always_listening);
+    let speaker = tts::Speaker::start(&rt, voice.clone(), Arc::clone(&cfg));
     #[cfg(target_os = "macos")]
     {
         let speaker = speaker.clone();

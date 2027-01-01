@@ -231,17 +231,27 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             ));
     #[cfg(all(windows, target_arch = "x86_64"))]
     let controls = controls.child(spoken_replies(s, k, stack));
+    let page = col().w_full().gap(16.).child(input)
+        .child(section_card(tr(lang, "Voice and pointer"), controls));
     #[cfg(target_os = "macos")]
-    let voice_card = voice_card.child(toggle_row(
-        tr(lang, "Speak actions and replies"),
-        tr(lang, "Announces app launches and navigation, and reads replies in your Mac’s system voice."),
-        s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent,
-        "sw-read-replies",
-        |s| s.read_replies(s.cfg_snapshot.voice.feedback_mode == buadive_core::VoiceFeedbackMode::Silent),
-        k,
-    ));
-    col().w_full().gap(16.).child(input)
-        .child(section_card(tr(lang, "Voice and pointer"), controls)).child(voice_card)
+    let page = page.child(section_card(tr(lang, "Voice Output"), col().w_full().gap(12.)
+        .child(toggle_row(
+            tr(lang, "Read replies aloud"),
+            tr(lang, "Speak replies and final task results in your Mac’s system voice."),
+            s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent,
+            "sw-read-replies",
+            |s| s.read_replies(s.cfg_snapshot.voice.feedback_mode == buadive_core::VoiceFeedbackMode::Silent),
+            k,
+        ))
+        .child(toggle_row(
+            tr(lang, "Narrate task execution"),
+            tr(lang, "Announce actions such as opening apps and switching tabs."),
+            s.cfg_snapshot.voice.narrates_task_execution(),
+            "sw-narrate-tasks",
+            |s| s.narrate_task_execution(!s.cfg_snapshot.voice.narrates_task_execution()),
+            k,
+        ))));
+    page.child(voice_card)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

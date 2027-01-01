@@ -142,7 +142,7 @@ impl VoiceEngine {
         let confirm_intercept = Arc::new(AtomicBool::new(false));
         let confirm_transcript = Arc::new(RwLock::new(String::new()));
         let corrector = ContextSpeechCorrector::new();
-        let speech_guard = SpeechFeedbackGuard::new(cfg.feedback_mode);
+        let speech_guard = SpeechFeedbackGuard::new(cfg.speech_guard_mode());
 
         let ui_bg = Arc::clone(&ui_state);
         let flag_bg = Arc::clone(&listening_flag);
@@ -315,7 +315,7 @@ fn run_with_config(
     speech_guard: &SpeechFeedbackGuard,
     #[cfg(target_os = "linux")] user_activated: &mut bool,
 ) -> Option<VoiceConfig> {
-    speech_guard.set_mode(cfg.feedback_mode);
+    speech_guard.set_mode(cfg.speech_guard_mode());
     let profile = SpeakerProfile::load(&SpeakerProfile::default_path());
     let mut speaker_verifier = SpeakerVerifier::new(
         cfg.speaker_filter_enabled,

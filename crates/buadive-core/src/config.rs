@@ -352,6 +352,9 @@ pub struct VoiceConfig {
     /// Optional spoken feedback mode (defaults to Silent)
     #[serde(default)]
     pub feedback_mode: VoiceFeedbackMode,
+    /// macOS action announcements. Older profiles inherit their combined speech switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrate_task_execution: Option<bool>,
     /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
     #[serde(default = "default_voice_idle_unload_secs")]
     pub idle_unload_secs: u64,
@@ -436,7 +439,27 @@ impl Default for VoiceConfig {
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
+            narrate_task_execution: None,
             idle_unload_secs: default_voice_idle_unload_secs(),
+        }
+    }
+}
+
+impl VoiceConfig {
+    pub fn narrates_task_execution(&self) -> bool {
+        self.narrate_task_execution
+            .unwrap_or(self.feedback_mode != VoiceFeedbackMode::Silent)
+    }
+
+    /// Both types of playback share the same feedback and interruption guard.
+    pub fn speech_guard_mode(&self) -> VoiceFeedbackMode {
+        if cfg!(target_os = "macos")
+            && self.feedback_mode == VoiceFeedbackMode::Silent
+            && self.narrates_task_execution()
+        {
+            VoiceFeedbackMode::Conversational
+        } else {
+            self.feedback_mode
         }
     }
 }
@@ -1371,6 +1394,23 @@ mod tests {
                 cfg.cli_isolation_enabled(),
                 matches!(provider, ProviderKind::Antigravity | ProviderKind::Codex | ProviderKind::Claude)
             );
+        }
+    }
+
+    #[test]
+    fn action_narration_preserves_legacy_configs_and_round_trips_independently() {
+        let mut legacy = serde_json::to_value(VoiceConfig::default()).unwrap();
+        assert!(legacy.get("narrate_task_execution").is_none());
+        for (mode, legacy_narration) in [("silent", false), ("brief", true), ("conversational", true)] {
+            legacy["feedback_mode"] = mode.into();
+            let mut voice: VoiceConfig = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(voice.narrates_task_execution(), legacy_narration);
+
+            voice.narrate_task_execution = Some(!legacy_narration);
+            let saved = serde_json::to_value(&voice).unwrap();
+            let reloaded: VoiceConfig = serde_json::from_value(saved).unwrap();
+            assert_eq!(reloaded.feedback_mode, voice.feedback_mode);
+            assert_eq!(reloaded.narrates_task_execution(), !legacy_narration);
         }
     }
 
