@@ -89,9 +89,14 @@ running action:
   is finished and the planner writes a new one.
 
 Nothing is typed into a drawing, and nothing is declared done, while a sentence is still
-being spoken. `buadive run --steer-after "..."` replays this without a microphone. The one
-gap: while a reply is being read aloud on Windows, only commands about the reply ("shush",
-"hide the output") are heard, so the agent does not take its own voice as a command.
+being spoken. `buadive run --steer-after "..."` replays this without a microphone.
+
+While a reply is read aloud, speaking over it stops it, as long as the reply can't come back
+through the microphone (`buadive-voice/src/reply_echo.rs`): headphones or a headset, macOS
+voice processing, or a microphone whose driver cancels echo (checked with Windows' list of
+effects; what slips through is matched against the words being spoken). With speakers and no
+echo cancelling, and on Linux, only commands about the reply ("shush", "hide the output") are
+heard until it finishes, so the agent does not take its own voice as a command.
 
 ## Models
 

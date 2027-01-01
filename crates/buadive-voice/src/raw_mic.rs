@@ -151,7 +151,7 @@ impl Capture {
 }
 
 /// The microphone with this name. The default one is tried first because names can repeat.
-unsafe fn find(name: &str) -> Result<IMMDevice> { unsafe {
+pub(crate) unsafe fn find(name: &str) -> Result<IMMDevice> { unsafe {
     let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let called = |device: &IMMDevice| -> Result<bool> {
         Ok(device.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string() == name)

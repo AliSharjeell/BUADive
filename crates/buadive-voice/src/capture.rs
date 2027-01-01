@@ -4,6 +4,7 @@ mod replay;
 
 use crate::corrector::ContextSpeechCorrector;
 use crate::ffi::TranscribeEngine;
+use crate::reply_echo::ReplyEcho;
 use crate::resampler::Resampler16k;
 use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
@@ -11,7 +12,7 @@ use crate::speaker::{SpeakerProfile, SpeakerVerifier};
 use crate::speech_out::SpeechFeedbackGuard;
 use crate::steerer::{classify_speech_signal, IncrementalWordSteerer, SteerDecision};
 use anyhow::{anyhow, Result};
-use buadive_core::{SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
+use buadive_core::{SteerEvent, SteerSignal, SteeringHub, VoiceConfig, VoiceFeedbackMode};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::RwLock;
 use std::path::Path;
@@ -473,7 +474,7 @@ fn run_with_config(
                 let pcm_rx = pcm_rx.ok_or_else(|| anyhow!("no microphone started"))?;
                 {
                     let mut state = ui.write();
-                    state.mic_name = dev_name;
+                    state.mic_name = dev_name.clone();
                     state.listening = listening_flag.load(Ordering::SeqCst);
                     state.monitoring = !state.listening;
                 }
@@ -494,6 +495,7 @@ fn run_with_config(
                     corrector,
                     &mut speaker_verifier,
                     speech_guard,
+                    || crate::reply_echo::detect(&dev_name, cfg.raw_microphone),
                     #[cfg(target_os = "linux")]
                     user_activated,
                     #[cfg(target_os = "macos")]
@@ -780,16 +782,20 @@ fn run_continuous_listening(
     corrector: &ContextSpeechCorrector,
     speaker_verifier: &mut SpeakerVerifier,
     speech_guard: &SpeechFeedbackGuard,
+    reply_echo: impl Fn() -> ReplyEcho,
     #[cfg(target_os = "linux")] user_activated: &mut bool,
     #[cfg(target_os = "macos")] output_changed: impl Fn() -> bool,
 ) -> Result<ListenExit> {
-    // On macOS the voice-processed mic can hear a new command during a reply.
+    // With headphones or echo cancellation a new command can be heard during a reply.
     // Standby still handles only its existing local controls.
-    let suppress_playback = |standby| {
-        (standby || !cfg!(target_os = "macos")) && speech_guard.suppress_commands()
+    let reads_aloud = speech_guard.mode() != VoiceFeedbackMode::Silent;
+    let mut heard_back = if reads_aloud { reply_echo() } else { ReplyEcho::Audible };
+    let mut echo_checked = Instant::now();
+    let suppress_playback = |standby, heard_back| {
+        (standby || heard_back == ReplyEcho::Audible) && speech_guard.suppress_commands()
     };
-    let is_playback_echo = |heard: &str, is_stop| {
-        !cfg!(target_os = "macos") && speech_guard.is_likely_self_echo(heard, is_stop)
+    let is_playback_echo = |heard: &str, is_stop, heard_back| {
+        heard_back != ReplyEcho::None && speech_guard.is_likely_self_echo(heard, is_stop)
     };
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
@@ -879,6 +885,12 @@ fn run_continuous_listening(
             }
         }
 
+        // Headphones come and go, so look again between utterances.
+        if reads_aloud && !stream_active && echo_checked.elapsed() >= Duration::from_secs(2) {
+            heard_back = reply_echo();
+            echo_checked = Instant::now();
+        }
+
         // Pad the partial frame without taking any more microphone input.
         let chunk = if finish {
             vec![0.0; 512usize.saturating_sub(acc.len())]
@@ -921,7 +933,7 @@ fn run_continuous_listening(
 
             if !stream_active {
                 if voiced {
-                    playback = suppress_playback(standby);
+                    playback = suppress_playback(standby, heard_back);
                     stt.begin_stream()?;
                     stream_active = true;
                     utterance = crate::steerer::next_session();
@@ -970,7 +982,7 @@ fn run_continuous_listening(
 
             // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
             // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
-            playback |= suppress_playback(standby);
+            playback |= suppress_playback(standby, heard_back);
             if let Ok(text) = stt.feed_voiced(&frame, voiced) {
                 // D4.1 §2: Preserve trailing decoder boundary information BEFORE trimming!
                 let had_trailing_ws = text.ends_with(char::is_whitespace);
@@ -997,7 +1009,7 @@ fn run_continuous_listening(
                     let confirming = confirm_intercept.load(Ordering::Relaxed);
                     let stop = !confirming && is_immediate_stop(&last_partial);
                     let blocked = enrollment.is_some() || confirming || stop || speaker_verifier.requires_verification()
-                        || is_playback_echo(&last_partial, false)
+                        || is_playback_echo(&last_partial, false, heard_back)
                         || speech_epoch != hub.cancel_epoch();
                     #[cfg(target_os = "linux")]
                     let steering = partials.on_partial(ui, steerer, &previous, trimmed, PartialFrame {
@@ -1013,6 +1025,12 @@ fn run_continuous_listening(
                     });
                     #[cfg(not(target_os = "linux"))]
                     let steering = !blocked;
+                    // Talking over the reply stops it. Two words, so a cough or a stray one doesn't.
+                    if cfg!(windows) && speech_guard.is_speaking()
+                        && (stop || (!blocked && last_partial.split_whitespace().nth(1).is_some()))
+                    {
+                        speech_guard.cancel_on_barge_in();
+                    }
 
                     // While the confirmation card is waiting for a spoken Yes/No, route speech
                     // exclusively to the confirm prompt without launching a separate agent task.
@@ -1187,7 +1205,7 @@ fn run_continuous_listening(
                     return Ok(ListenExit::Muted);
                 }
                 let mut chosen_raw = chosen_raw;
-                let monitored = playback || suppress_playback(standby);
+                let monitored = playback || suppress_playback(standby, heard_back);
                 #[cfg(target_os = "macos")]
                 tracing::trace!(target: "buadive_echo_probe", utterance, playback = monitored, text = %chosen_raw, "ASR final before filtering");
                 if standby || monitored {
@@ -1244,7 +1262,7 @@ fn run_continuous_listening(
                 } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) && in_audience(&chosen_raw) {
                     let is_stop = !cfg!(target_os = "linux") && is_cancel_command(&chosen_raw);
                     let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
-                    let echo = is_playback_echo(&chosen_raw, is_stop);
+                    let echo = is_playback_echo(&chosen_raw, is_stop, heard_back);
                     let corr = if contextual_correction {
                         corrector.correct_with(&chosen_raw, fuzzy_names)
                     } else {
