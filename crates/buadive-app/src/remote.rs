@@ -30,12 +30,15 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 
 const MAX_NODES: usize = 200;
 const MAX_REQUEST: usize = 256 * 1024;
 const MAX_HEAD: usize = 8 * 1024;
 /// For the whole request, so a client can't hold a connection by trickling bytes.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// For the whole reply, so a client can't hold a connection by not reading it.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// How much of an unread body to throw away after an early reply. Closing with bytes waiting resets
 /// the connection, and the phone would see that instead of the reply.
 const MAX_DISCARD: u64 = 64 * 1024;
@@ -78,7 +81,6 @@ impl Access {
         self.live.load(Ordering::SeqCst)
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn revoke(&self) {
         self.live.store(false, Ordering::SeqCst);
     }
@@ -174,6 +176,10 @@ pub(crate) struct Remote {
     running: AtomicBool,
     /// Whose task is running. Changes only under the queue's lock.
     working_for: Mutex<Option<Arc<Access>>>,
+    /// Held during a tap or typing. A task waits for it before starting.
+    hands: tokio::sync::Mutex<()>,
+    /// Whose tap or typing is under way. Set only under the queue's lock.
+    acting_for: Mutex<Option<Arc<Access>>>,
     /// Tasks waiting their turn. Its lock also guards the handover to the next one.
     queue: Mutex<VecDeque<Task>>,
     done: Mutex<VecDeque<Value>>,
@@ -220,7 +226,6 @@ fn setup_path() -> std::path::PathBuf {
 }
 
 /// Whether the user set up remote access by hand.
-#[cfg(target_os = "macos")]
 pub(crate) fn is_set_up() -> bool {
     setup_path().is_file()
 }
@@ -315,9 +320,14 @@ where
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
         reply.status, reply.content_type, reply.body.len(), reply.headers
     );
-    let _ = stream.write_all(head.as_bytes()).await;
-    let _ = stream.write_all(&reply.body).await;
-    let _ = stream.shutdown().await;
+    let sent = tokio::time::timeout(SEND_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(&reply.body).await?;
+        stream.shutdown().await
+    });
+    if sent.await.is_err() {
+        return;
+    }
     if unread {
         let mut rest = stream.take(MAX_DISCARD);
         let _ = tokio::time::timeout(Duration::from_secs(1), tokio::io::copy(&mut rest, &mut tokio::io::sink())).await;
@@ -418,12 +428,28 @@ pub(crate) async fn route(remote: &Arc<Remote>, access: &Arc<Access>, path: &str
     remote.handle(access, path, &body).await
 }
 
+/// One tap or piece of typing from the phone, while it has the Mac.
+struct Acting<'a> {
+    remote: &'a Remote,
+    _hands: tokio::sync::MutexGuard<'a, ()>,
+    _escape: JoinSet<()>,
+}
+
+impl Drop for Acting<'_> {
+    fn drop(&mut self) {
+        *self.remote.acting_for.lock() = None;
+    }
+}
+
 impl Remote {
     fn new(cursor: Option<CursorAnimator>, uia: UiaEngine, local_model: Option<String>, local_brain: Option<String>) -> Arc<Self> {
+        let hub = SteeringHub::new();
+        // Otherwise a Stop at the Mac would keep refusing the phone's taps.
+        let cursor = cursor.map(|c| c.with_hub(hub.clone()));
         Arc::new(Self {
             local_model,
             local_brain,
-            hub: SteeringHub::new(),
+            hub,
             executor: ToolExecutor::new(uia.clone(), cursor.clone(), AppCatalog::new_indexed()),
             uia,
             cursor,
@@ -431,6 +457,8 @@ impl Remote {
             run: Mutex::new(None),
             running: AtomicBool::new(false),
             working_for: Mutex::new(None),
+            hands: tokio::sync::Mutex::new(()),
+            acting_for: Mutex::new(None),
             queue: Mutex::new(VecDeque::new()),
             done: Mutex::new(VecDeque::new()),
             pending: Mutex::new(None),
@@ -470,18 +498,16 @@ impl Remote {
     }
 
     /// Ends what one listener's phones started, and leaves the other's alone. Revoke `access` first.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn cut_off(&self, access: &Arc<Access>) {
         let mut queue = self.queue.lock();
         queue.retain(|t| !Arc::ptr_eq(&t.access, access));
-        if self.working_for.lock().as_ref().is_some_and(|a| Arc::ptr_eq(a, access)) {
+        if [&self.working_for, &self.acting_for].iter().any(|a| a.lock().as_ref().is_some_and(|a| Arc::ptr_eq(a, access))) {
             self.hub.request_cancel();
             self.answer(None, false);
         }
     }
 
     /// Whether a task from this listener is running or waiting.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn busy_for(&self, access: &Arc<Access>) -> bool {
         let queue = self.queue.lock();
         queue.iter().map(|t| &t.access).chain(self.working_for.lock().as_ref()).any(|a| Arc::ptr_eq(a, access))
@@ -565,7 +591,7 @@ impl Remote {
         Ok(Reply::ok(reply))
     }
 
-    async fn act(&self, access: &Access, body: &Value) -> Result<Reply> {
+    async fn act(&self, access: &Arc<Access>, body: &Value) -> Result<Reply> {
         if self.running.load(Ordering::SeqCst) {
             return Ok(Reply::conflict("A task is running. Stop it before tapping."));
         }
@@ -605,12 +631,11 @@ impl Remote {
         }
         // A tapped spot means "whatever is there", including menus and windows behind the front one.
         let target = if point.is_some() { None } else { snap.as_ref() };
-        self.hub.reset_for_run();
-        // After the reset, which would otherwise wipe the cancel that comes with being cut off.
-        if !access.live() {
-            return Ok(Reply::unauthorized());
-        }
-        Ok(match self.executor.execute(tool, args, target, &cfg).await {
+        let _acting = match self.begin_act(access).await {
+            Ok(acting) => acting,
+            Err(refused) => return Ok(refused),
+        };
+        Ok(match self.executor.execute_observed(tool, args, target, &cfg, true, Some(self.hub.clone())).await {
             Ok(done) => Reply::ok(json!({ "ok": true, "summary": done.summary })),
             Err(e) => {
                 let message = format!("{e:#}");
@@ -621,6 +646,41 @@ impl Remote {
                 }
             }
         })
+    }
+
+    /// Waits for an earlier tap to finish, then claims the Mac for this one.
+    async fn begin_act(&self, access: &Arc<Access>) -> Result<Acting<'_>, Reply> {
+        let epoch = self.hub.cancel_epoch();
+        let hands = self.hands.lock().await;
+        // Under the queue's lock, so the reset can't wipe a Stop meant for a task or for this tap.
+        let _queue = self.queue.lock();
+        if !access.live() {
+            return Err(Reply::unauthorized());
+        }
+        if self.running.load(Ordering::SeqCst) {
+            return Err(Reply::conflict("A task is running. Stop it before tapping."));
+        }
+        if epoch != self.hub.cancel_epoch() {
+            return Err(Reply::conflict("Stopped"));
+        }
+        self.hub.reset_for_run();
+        *self.acting_for.lock() = Some(Arc::clone(access));
+        Ok(Acting { remote: self, _hands: hands, _escape: self.watch_escape() })
+    }
+
+    /// Lets Escape at the Mac stop the phone's work, until the result is dropped.
+    fn watch_escape(&self) -> JoinSet<()> {
+        let hub = self.hub.clone();
+        let mut watch = JoinSet::new();
+        watch.spawn(async move {
+            loop {
+                if buadive_cursor::panel::escape_down() && !buadive_cursor::is_synthetic_escape_active() {
+                    hub.request_cancel();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        watch
     }
 
     async fn screen(&self, body: &Value) -> Result<Reply> {
@@ -817,6 +877,9 @@ impl Remote {
             traces: traces.clone(),
             result: None,
         });
+        // No tap can begin once a task is running, so only one in progress is worth waiting for.
+        drop(self.hands.lock().await);
+        let _escape = self.watch_escape();
         // A second task, so a panic inside a run still ends it for the phone.
         let work = tokio::spawn(Arc::clone(self).run_goal(AppConfig::load(), task.clone(), epoch, traces));
         let result = match work.await {
@@ -974,7 +1037,6 @@ fn at_login_window() -> bool {
     buadive_uia::foreground_window().is_some_and(|w| w.process_name.eq_ignore_ascii_case("loginwindow"))
 }
 
-#[cfg(target_os = "macos")]
 fn display_asleep() -> bool {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -985,15 +1047,7 @@ fn display_asleep() -> bool {
     unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn display_asleep() -> bool {
-    false
-}
-
 fn caffeinate(args: &[&str]) -> Option<tokio::process::Child> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
     tokio::process::Command::new("/usr/bin/caffeinate").args(args).kill_on_drop(false).spawn().ok()
 }
 
@@ -1207,7 +1261,6 @@ pub(crate) mod tests {
         assert_eq!(paired.status, "404 Not Found");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_stop_while_the_local_model_loads_ends_the_task() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1223,5 +1276,48 @@ pub(crate) mod tests {
         });
         std::fs::remove_file(script).unwrap();
         assert!(result.unwrap_err().to_string().contains("Cancelled"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_never_reads_is_let_go() {
+        let access = Access::new(KEY.into());
+        let (mut phone, mac) = tokio::io::duplex(1024);
+        phone.write_all(request(KEY, "", "").as_bytes()).await.unwrap();
+        let handler = |_, _| async { Ok(Reply::ok(json!({ "long": "a".repeat(10_000) }))) };
+        tokio::time::timeout(SEND_TIMEOUT * 2, serve(mac, &access, None, handler)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tap_never_wipes_a_stop_or_runs_beside_a_task() {
+        let remote = test_remote(None);
+        let access = Arc::new(Access::new(KEY.into()));
+
+        let first = remote.begin_act(&access).await.ok().unwrap();
+        let (second, ()) = tokio::join!(remote.begin_act(&access), async {
+            remote.stop();
+            assert!(remote.hub.is_cancelled());
+            drop(first);
+        });
+        assert!(second.is_err() && remote.hub.is_cancelled());
+
+        remote.running.store(true, Ordering::SeqCst);
+        assert!(remote.begin_act(&access).await.is_err() && remote.hub.is_cancelled());
+        remote.running.store(false, Ordering::SeqCst);
+        assert!(remote.begin_act(&access).await.is_ok() && !remote.hub.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn turning_access_off_stops_typing_under_way() {
+        let remote = test_remote(None);
+        let access = Arc::new(Access::new(KEY.into()));
+        let other = Arc::new(Access::new("other".into()));
+        let acting = remote.begin_act(&access).await.ok().unwrap();
+        remote.cut_off(&other);
+        assert!(!remote.hub.is_cancelled());
+        access.revoke();
+        remote.cut_off(&access);
+        assert!(remote.hub.is_cancelled());
+        drop(acting);
+        assert!(remote.begin_act(&access).await.is_err());
     }
 }

@@ -16,6 +16,7 @@ mod mcp;
 mod notch;
 #[cfg(target_os = "macos")]
 mod phone_access;
+#[cfg(target_os = "macos")]
 mod remote;
 mod startup;
 #[cfg(target_os = "linux")]
@@ -464,16 +465,18 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
-    let phone_host = remote::Host::new(cursor.clone());
     #[cfg(target_os = "macos")]
-    let phone_access = phone_access::PhoneAccess::new(Arc::clone(&phone_host));
-    #[cfg(target_os = "macos")]
-    rt.spawn(Arc::clone(&phone_access).start());
-    rt.spawn(async move {
-        if let Err(e) = remote::serve_if_configured(&phone_host).await {
-            tracing::error!("phone remote is off: {e:#}");
-        }
-    });
+    let phone_access = {
+        let host = remote::Host::new(cursor.clone());
+        let access = phone_access::PhoneAccess::new(Arc::clone(&host));
+        rt.spawn(Arc::clone(&access).start());
+        rt.spawn(async move {
+            if let Err(e) = remote::serve_if_configured(&host).await {
+                tracing::error!("phone remote is off: {e:#}");
+            }
+        });
+        access
+    };
     let providers = ProviderEngine::new();
     providers.set_startup_notify(|| notch::wake());
     let watcher = UiaEventWatcher::start(

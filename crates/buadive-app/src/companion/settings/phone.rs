@@ -214,13 +214,14 @@ pub(super) fn phone_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
         })
     };
     let actions = || row().gap(6.).flex_wrap();
+    let listening = matches!(state, State::On | State::Connected | State::Expired | State::Problem(Problem::NoNetwork));
 
     let section = match &state {
         _ if s.phone.confirm == Some(Confirm::TurnOff) => Some(confirm(
             lang, k, "A phone's task is running or waiting. Turning this off stops phone tasks.", "Turn off",
             |s| s.phone.run(PhoneAccess::turn_off),
         )),
-        State::On | State::Connected if s.phone.confirm == Some(Confirm::Disconnect) => Some(confirm(
+        _ if listening && s.phone.confirm == Some(Confirm::Disconnect) => Some(confirm(
             lang, k, "Phone tasks will stop, and every phone must pair again.", "Disconnect",
             |s| s.phone.run(PhoneAccess::disconnect),
         )),
@@ -235,14 +236,14 @@ pub(super) fn phone_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 .child(disconnect()))),
         State::Expired => Some(col().w_full().gap(12.)
             .child(body_text(lang, tr(lang, "This code expired.")))
-            .child(actions().child(pair("New code", ButtonVariant::Contrast)))),
+            .child(actions().child(pair("New code", ButtonVariant::Contrast)).child(disconnect()))),
         State::Problem(problem) => Some(col().w_full().gap(12.)
             .child(body_text(lang, problem_text(lang, problem)).color(warning_color()))
             .child(actions().child(if *problem == Problem::Damaged {
                 button(lang, k, "Reset phone access", ButtonVariant::Contrast, "phone-reset", |s| s.phone.run(PhoneAccess::reset))
             } else {
                 button(lang, k, "Try again", ButtonVariant::Contrast, "phone-retry", |s| s.phone.run(PhoneAccess::try_again))
-            }))),
+            }).children(listening.then(disconnect)))),
     };
 
     section_card(tr(lang, "Phone"), col().w_full().gap(14.)
@@ -324,8 +325,8 @@ mod tests {
             ("phone-pairing", vec!["phone-code", "phone-copy", "phone-cancel"]),
             ("phone-pairing-wifi", vec!["phone-code", "phone-wifi-only", "phone-copy", "phone-cancel"]),
             ("phone-connected", vec!["phone-done", "phone-pair", "phone-disconnect"]),
-            ("phone-expired", vec!["phone-pair"]),
-            ("phone-no-network", vec!["phone-retry"]),
+            ("phone-expired", vec!["phone-pair", "phone-disconnect"]),
+            ("phone-no-network", vec!["phone-retry", "phone-disconnect"]),
             ("phone-port", vec!["phone-retry"]),
             ("phone-damaged", vec!["phone-reset"]),
             ("phone-failed", vec!["phone-retry"]),

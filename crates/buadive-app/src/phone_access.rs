@@ -31,6 +31,8 @@ const CODE_LIFE: Duration = Duration::from_secs(120);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Counted before the handshake, so strangers on the network can't pile up work.
 const MAX_CONNECTIONS: usize = 32;
+/// So one device can't shut the others out.
+const MAX_PER_DEVICE: usize = 12;
 
 /// What the Phone page shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -301,7 +303,7 @@ impl PhoneAccess {
         let saved = self.inner.lock().saved.clone().ok_or_else(|| anyhow!("Phone access is not set up"))?;
         let (tls, fingerprint) = saved.tls()?;
         let remote = self.host.remote()?;
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, self.port)).await?;
+        let listener = bind(self.port).await?;
         tracing::info!("phone access listening on port {}", self.port);
         let access = Access::new(saved.key);
         let accepting = tokio::spawn(accept(
@@ -348,6 +350,18 @@ impl PhoneAccess {
     }
 }
 
+/// A program being started holds copies of this app's sockets for a few milliseconds, so a port
+/// that was just closed can still look taken.
+async fn bind(port: u16) -> std::io::Result<TcpListener> {
+    for _ in 0..10 {
+        match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => tokio::time::sleep(Duration::from_millis(20)).await,
+            bound => return bound,
+        }
+    }
+    TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await
+}
+
 async fn accept(
     listener: TcpListener,
     tls: TlsAcceptor,
@@ -356,6 +370,7 @@ async fn accept(
     access: Arc<Access>,
 ) {
     let mut connections = JoinSet::new();
+    let mut open: Vec<(IpAddr, Weak<()>)> = Vec::new();
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
@@ -366,11 +381,16 @@ async fn accept(
             }
         };
         while connections.try_join_next().is_some() {}
-        if connections.len() >= MAX_CONNECTIONS || !from_nearby(&stream) {
+        open.retain(|(_, held)| held.strong_count() > 0);
+        let Ok(from) = stream.peer_addr().map(|a| a.ip()) else { continue };
+        if !has_room(&open, from) || !from_nearby(&stream) {
             continue;
         }
+        let held_open = Arc::new(());
+        open.push((from, Arc::downgrade(&held_open)));
         let (tls, phones, remote, access) = (tls.clone(), phones.clone(), Arc::clone(&remote), Arc::clone(&access));
         connections.spawn(async move {
+            let _held_open = held_open;
             let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await else { return };
             let (phones, remote, held) = (&phones, &remote, &access);
             remote::serve(stream, held, Some(PAIR_PATH), |path, body| async move {
@@ -382,6 +402,10 @@ async fn accept(
             .await;
         });
     }
+}
+
+fn has_room(open: &[(IpAddr, Weak<()>)], from: IpAddr) -> bool {
+    open.len() < MAX_CONNECTIONS && open.iter().filter(|(ip, _)| *ip == from).count() < MAX_PER_DEVICE
 }
 
 fn from_nearby(stream: &TcpStream) -> bool {
@@ -576,6 +600,17 @@ pub(crate) mod tests {
         vec![("en0".into(), Ipv4Addr::new(169, 254, 3, 4)), ("en1".into(), Ipv4Addr::new(8, 8, 8, 8))]
     }
 
+    #[test]
+    fn one_device_cannot_take_every_connection() {
+        let held = Arc::new(());
+        let ip = |last| IpAddr::from([192, 168, 1, last]);
+        let mut open = vec![(ip(9), Arc::downgrade(&held)); MAX_PER_DEVICE];
+        assert!(!has_room(&open, ip(9)));
+        assert!(has_room(&open, ip(10)));
+        open.extend((20..40).map(|last| (ip(last), Arc::downgrade(&held))));
+        assert!(!has_room(&open, ip(10)));
+    }
+
     fn free_port() -> u16 {
         std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
     }
@@ -636,6 +671,14 @@ pub(crate) mod tests {
 
     fn is_open(port: u16) -> bool {
         std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    }
+
+    /// Allows for the delay `bind` describes.
+    fn closed(port: u16) -> bool {
+        (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            !is_open(port)
+        })
     }
 
     #[tokio::test]
@@ -715,7 +758,7 @@ pub(crate) mod tests {
         lock(0o500);
         Arc::clone(&phones).disconnect().await;
         assert_eq!(phones.state(), State::Problem(Problem::DisconnectNotSaved));
-        assert!(!is_open(phones.port));
+        assert!(closed(phones.port));
         lock(0o700);
         // Switching off and on must not bring the old key back either.
         Arc::clone(&phones).turn_off().await;
@@ -735,14 +778,14 @@ pub(crate) mod tests {
         let phones = phones_in(&dir);
         Arc::clone(&phones).start().await;
         assert_eq!(phones.state(), State::Off);
-        assert!(!is_open(phones.port) && !phones.path.exists());
+        assert!(closed(phones.port) && !phones.path.exists());
         Arc::clone(&phones).turn_on().await;
         assert!(is_open(phones.port));
         let (first, mode) = (fingerprint(&phones), |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777);
         assert_eq!(mode(&phones.path), 0o600);
         Arc::clone(&phones).turn_off().await;
         assert_eq!(phones.state(), State::Off);
-        assert!(!is_open(phones.port));
+        assert!(closed(phones.port));
         Arc::clone(&phones).turn_on().await;
         assert!(is_open(phones.port));
         Arc::clone(&phones).close().await;
@@ -765,7 +808,7 @@ pub(crate) mod tests {
         Arc::clone(&phones).turn_on().await;
         assert_eq!(phones.state(), State::Problem(Problem::Damaged));
         assert_eq!(std::fs::read_to_string(&phones.path).unwrap(), "{ \"on\": tr");
-        assert!(!is_open(phones.port));
+        assert!(closed(phones.port));
         Arc::clone(&phones).reset().await;
         assert_eq!(phones.state(), State::On);
     }

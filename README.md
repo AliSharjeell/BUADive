@@ -184,7 +184,7 @@ On a Mac, the companion app [Dive Remote](https://github.com/kcordoc/dive-remote
 
 1. Put the iPhone on the same Wi-Fi as the Mac.
 2. On the Mac, open **Settings → Phone**, turn on **Allow control from iPhone** and press **Pair iPhone**.
-3. Scan the code with the iPhone's Camera and open the link. If iOS asks, let Dive Remote find devices on your local network.
+3. Scan the code with the iPhone's Camera, open the link and tap **Pair**. If iOS asks, let Dive Remote find devices on your local network.
 
 The code works once and expires after two minutes. If [Tailscale](https://tailscale.com) is running on the Mac when you pair, the phone also works away from that Wi-Fi with Tailscale on. If you start using Tailscale later, pair again.
 

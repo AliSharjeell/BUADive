@@ -21,6 +21,8 @@ enum CursorCmd {
         y: i32,
         duration_ms: u64,
         ripple: bool,
+        /// Whose work this is, so Escape stops that work.
+        hub: SteeringHub,
     },
     Follow(i32, i32),
     Trace(Vec<Ink>),
@@ -51,6 +53,11 @@ impl CursorAnimator {
         Ok(Self { tx, hub })
     }
 
+    /// The same pointer for work with its own Stop.
+    pub fn with_hub(&self, hub: SteeringHub) -> Self {
+        Self { tx: self.tx.clone(), hub }
+    }
+
     /// Presentation runs independently. Never put animation on the input path.
     pub fn glide_to(
         &self,
@@ -69,6 +76,7 @@ impl CursorAnimator {
             y,
             duration_ms,
             ripple,
+            hub: self.hub.clone(),
         });
         true
     }
@@ -267,7 +275,7 @@ impl PointerMotion {
 
 fn run_overlay_loop(
     rx: mpsc::Receiver<CursorCmd>,
-    hub: SteeringHub,
+    mut hub: SteeringHub,
     _human_override: bool,
 ) -> Result<()> {
     let panel = Panel::new("BUADiveCursorOverlayClass", "BUADive Cursor")?;
@@ -297,7 +305,9 @@ fn run_overlay_loop(
                             y,
                             duration_ms,
                             ripple,
+                            hub: owner,
                         } => {
+                            hub = owner;
                             pointer.target(Instant::now(), x, y, duration_ms, ripple);
                             pending = None;
                         }
@@ -341,6 +351,16 @@ fn run_overlay_loop(
         }
     }
     Ok(())
+}
+
+#[test]
+fn stopping_one_kind_of_work_leaves_the_other_its_pointer() {
+    let (tx, _rx) = mpsc::channel();
+    let desktop = CursorAnimator { tx, hub: SteeringHub::new() };
+    let phone = desktop.with_hub(SteeringHub::new());
+    desktop.hub.request_cancel();
+    assert!(!desktop.glide_to(1, 1, 0, "", false));
+    assert!(phone.glide_to(1, 1, 0, "", false));
 }
 
 #[test]
