@@ -16,11 +16,13 @@ use base64::Engine as _;
 use buadive_agent::{AgentHarness, ToolExecutor};
 use buadive_core::{AppConfig, ProviderKind, SteerEvent, SteeringHub, TraceEventKind, TraceStore};
 use buadive_cursor::screenshot::{capture_screenshot, ScreenResolution, ScreenshotScope};
-use buadive_cursor::{AppCatalog, CursorAnimator};
+use buadive_cursor::{AppCatalog, CursorAnimator, EaseCurve};
 use buadive_providers::ProviderEngine;
 use buadive_uia::{UiSnapshot, UiaEngine, UiaEventWatcher, WindowInfo};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -30,6 +32,9 @@ use tokio::net::{TcpListener, TcpStream};
 const MAX_NODES: usize = 200;
 const MAX_REQUEST: usize = 256 * 1024;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_QUEUE: usize = 20;
+/// Finished runs kept, so the phone can't miss a result when the next task starts right away.
+const MAX_DONE: usize = 10;
 /// What a tap on the phone may do. Goals go through the harness, which has the full catalog.
 const DIRECT_TOOLS: [&str; 7] =
     ["click", "type_text", "hotkey", "scroll", "open_app", "open_url", "window_control"];
@@ -41,8 +46,22 @@ struct Pending {
     answer: mpsc::Sender<bool>,
 }
 
+#[derive(Clone)]
+struct Task {
+    id: u64,
+    goal: String,
+    local: bool,
+}
+
+impl Task {
+    fn brain(&self) -> &'static str {
+        if self.local { "local" } else { "main" }
+    }
+}
+
 /// The goal in progress, or the last one.
 struct Run {
+    id: u64,
     goal: String,
     brain: String,
     traces: TraceStore,
@@ -60,6 +79,9 @@ struct Remote {
     shown: Mutex<Option<(u64, UiSnapshot)>>,
     run: Mutex<Option<Run>>,
     running: AtomicBool,
+    /// Tasks waiting their turn. Its lock also guards the handover to the next one.
+    queue: Mutex<VecDeque<Task>>,
+    done: Mutex<VecDeque<Value>>,
     pending: Mutex<Option<Pending>>,
     next_id: AtomicU64,
     kept_awake: Mutex<Option<Instant>>,
@@ -121,6 +143,8 @@ pub async fn serve_if_configured(cursor: Option<CursorAnimator>) -> Result<()> {
         shown: Mutex::new(None),
         run: Mutex::new(None),
         running: AtomicBool::new(false),
+        queue: Mutex::new(VecDeque::new()),
+        done: Mutex::new(VecDeque::new()),
         pending: Mutex::new(None),
         next_id: AtomicU64::new(1),
         kept_awake: Mutex::new(None),
@@ -210,7 +234,14 @@ async fn route(remote: &Arc<Remote>, path: &str, body: Value) -> Result<Reply> {
     match path {
         // None of these need the display.
         "/v1/run/status" => return Ok(Reply::ok(remote.run_status(body["after"].as_u64().unwrap_or(0) as usize))),
+        "/v1/run/unqueue" => {
+            let id = body["id"].as_u64().ok_or_else(|| anyhow!("Missing task id"))?;
+            remote.queue.lock().retain(|t| t.id != id);
+            return Ok(Reply::ok(json!({ "ok": true })));
+        }
         "/v1/run/stop" => {
+            // Stop means stop: nothing waiting starts afterwards.
+            remote.queue.lock().clear();
             remote.hub.request_cancel();
             remote.answer(None, false);
             return Ok(Reply::ok(json!({ "ok": true })));
@@ -236,6 +267,7 @@ async fn route(remote: &Arc<Remote>, path: &str, body: Value) -> Result<Reply> {
         "/v1/screen" => remote.screen(&body).await,
         "/v1/apps" => remote.apps(&body).await,
         "/v1/focus" => remote.focus(&body).await,
+        "/v1/pointer" => remote.pointer(&body).await,
         "/v1/run" => remote.start_run(&body),
         _ => Ok(Reply::error("404 Not Found", "Unknown endpoint")),
     }
@@ -350,7 +382,9 @@ impl Remote {
             return Ok(Reply::error("403 Forbidden", "This app is on BUA Dive's private list, so it stays hands-off."));
         }
         if cfg.confirm_dialog_enabled && body["approved"] != true {
-            if let Some(label) = self.executor.approval_label(tool, args, snap.as_ref()) {
+            // The owner sees the spot they tapped, so a control with no name isn't worth asking about.
+            let label = self.executor.approval_label(tool, args, snap.as_ref()).filter(|l| l != "unlabeled control");
+            if let Some(label) = label {
                 return Ok(Reply::ok(json!({ "ok": false, "needs_approval": label })));
             }
         }
@@ -402,15 +436,62 @@ impl Remote {
                 result => break result?,
             }
         };
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(shot.base64_data)?;
+        let mut hasher = DefaultHasher::new();
+        (&jpeg, shot.orig_left, shot.orig_top, shot.orig_width, shot.orig_height).hash(&mut hasher);
+        let frame = format!("{:x}", hasher.finish());
+        let mut headers = format!(
+            "X-Screen-Rect: {},{},{},{}\r\nX-Frame: {frame}\r\n",
+            shot.orig_left, shot.orig_top, shot.orig_width, shot.orig_height
+        );
+        // The capture leaves the pointer out, so the phone draws it.
+        if let Some((x, y)) = buadive_cursor::cursor_pos() {
+            headers += &format!("X-Pointer: {x},{y}\r\n");
+        }
+        // Live view sends back the last frame it got, so a still screen costs almost nothing.
+        let same = body["since"].as_str() == Some(frame.as_str());
         Ok(Reply {
-            status: "200 OK",
+            status: if same { "204 No Content" } else { "200 OK" },
             content_type: "image/jpeg",
-            headers: format!(
-                "X-Screen-Rect: {},{},{},{}\r\n",
-                shot.orig_left, shot.orig_top, shot.orig_width, shot.orig_height
-            ),
-            body: base64::engine::general_purpose::STANDARD.decode(shot.base64_data)?,
+            headers,
+            body: if same { Vec::new() } else { jpeg },
         })
+    }
+
+    /// Trackpad motion, and the drag that ends a press-and-hold. Clicks and scrolls go through
+    /// `act`, which has the guards for them.
+    async fn pointer(&self, body: &Value) -> Result<Reply> {
+        if self.running.load(Ordering::SeqCst) {
+            return Ok(Reply::conflict("A task is running. Stop it before using the trackpad."));
+        }
+        let int = |v: &Value| v.as_i64().map(|v| v.clamp(-20_000, 20_000) as i32);
+        let (dx, dy) = (int(&body["dx"]).unwrap_or(0), int(&body["dy"]).unwrap_or(0));
+        let from = int(&body["from"][0]).zip(int(&body["from"][1]));
+        if from.is_some() {
+            let cfg = AppConfig::load();
+            let front = self.uia.foreground_window_info().await?;
+            let ends = [from, buadive_cursor::cursor_pos()];
+            let under = ends
+                .into_iter()
+                .flatten()
+                .filter_map(|(x, y)| buadive_uia::window_hit_at(x, y))
+                .filter_map(|h| buadive_uia::window_info(h.id));
+            if std::iter::once(front).chain(under).any(|w| cfg.is_app_excluded(&w.process_name, &w.title)) {
+                return Ok(Reply::error("403 Forbidden", "This app is on BUA Dive's private list, so it stays hands-off."));
+            }
+        }
+        let at = tokio::task::spawn_blocking(move || -> Result<(i32, i32)> {
+            let lost = || anyhow!("macOS did not report the pointer position");
+            if let Some((fx, fy)) = from {
+                let (tx, ty) = buadive_cursor::cursor_pos().ok_or_else(lost)?;
+                buadive_cursor::mouse_drag(0, fx, fy, tx, ty)?;
+            } else {
+                buadive_cursor::relative_move(0, dx, dy, 16, EaseCurve::Linear, || false)?;
+            }
+            buadive_cursor::cursor_pos().ok_or_else(lost)
+        })
+        .await??;
+        Ok(Reply::ok(json!({ "x": at.0, "y": at.1 })))
     }
 
     async fn apps(&self, body: &Value) -> Result<Reply> {
@@ -451,33 +532,59 @@ impl Remote {
         if goal.is_empty() {
             return Ok(Reply::error("400 Bad Request", "Type a task first"));
         }
-        let local = body["brain"] == "local";
-        if self.running.swap(true, Ordering::SeqCst) {
-            return Ok(Reply::conflict("A task is already running"));
+        let task = Task { id: self.next_id.fetch_add(1, Ordering::SeqCst), goal, local: body["brain"] == "local" };
+        {
+            let mut queue = self.queue.lock();
+            if self.running.swap(true, Ordering::SeqCst) {
+                if queue.len() >= MAX_QUEUE {
+                    return Ok(Reply::conflict("The queue is full"));
+                }
+                queue.push_back(task);
+                return Ok(Reply::ok(json!({ "ok": true, "queued": true })));
+            }
         }
+        let remote = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut next = Some(task);
+            while let Some(task) = next {
+                next = remote.run_task(task).await;
+            }
+        });
+        Ok(Reply::ok(json!({ "ok": true })))
+    }
+
+    /// Runs one task and hands back the next one waiting, if any.
+    async fn run_task(self: &Arc<Self>, task: Task) -> Option<Task> {
         let traces = TraceStore::new();
         *self.run.lock() = Some(Run {
-            goal: goal.clone(),
-            brain: if local { "local" } else { "main" }.into(),
+            id: task.id,
+            goal: task.goal.clone(),
+            brain: task.brain().into(),
             traces: traces.clone(),
             result: None,
         });
-        let remote = Arc::clone(self);
-        tokio::spawn(async move {
-            // A second task, so a panic inside a run still ends it for the phone.
-            let work = tokio::spawn(Arc::clone(&remote).run_goal(goal, local, traces));
-            let result = match work.await {
-                Ok(Ok(done)) => done,
-                Ok(Err(e)) => (false, format!("{e:#}")),
-                Err(e) => (false, format!("The task crashed: {e}")),
-            };
-            if let Some(run) = remote.run.lock().as_mut() {
-                run.result = Some(result);
-            }
-            remote.answer(None, false);
-            remote.running.store(false, Ordering::SeqCst);
-        });
-        Ok(Reply::ok(json!({ "ok": true })))
+        // A second task, so a panic inside a run still ends it for the phone.
+        let work = tokio::spawn(Arc::clone(self).run_goal(task.goal.clone(), task.local, traces));
+        let result = match work.await {
+            Ok(Ok(done)) => done,
+            Ok(Err(e)) => (false, format!("{e:#}")),
+            Err(e) => (false, format!("The task crashed: {e}")),
+        };
+        {
+            let mut done = self.done.lock();
+            done.push_front(json!({ "id": task.id, "goal": task.goal, "success": result.0, "summary": result.1 }));
+            done.truncate(MAX_DONE);
+        }
+        if let Some(run) = self.run.lock().as_mut() {
+            run.result = Some(result);
+        }
+        self.answer(None, false);
+        let mut queue = self.queue.lock();
+        let next = queue.pop_front();
+        if next.is_none() {
+            self.running.store(false, Ordering::SeqCst);
+        }
+        next
     }
 
     async fn run_goal(self: Arc<Self>, goal: String, local: bool, traces: TraceStore) -> Result<(bool, String)> {
@@ -571,9 +678,16 @@ impl Remote {
             .as_ref()
             .map(|p| json!({ "id": p.id, "action": p.action, "target": p.target }));
         let running = self.running.load(Ordering::SeqCst);
+        let queue: Vec<Value> = self
+            .queue
+            .lock()
+            .iter()
+            .map(|t| json!({ "id": t.id, "goal": t.goal, "brain": t.brain() }))
+            .collect();
+        let done: Vec<Value> = self.done.lock().iter().cloned().collect();
         let run = self.run.lock();
         let Some(run) = run.as_ref() else {
-            return json!({ "running": running, "pending": pending, "steps": [], "next": 0 });
+            return json!({ "running": running, "pending": pending, "steps": [], "next": 0, "queue": queue, "done": done });
         };
         let events = run.traces.latest_run().map(|t| t.events).unwrap_or_default();
         let steps: Vec<Value> = events
@@ -586,6 +700,7 @@ impl Remote {
             .collect();
         json!({
             "running": running, "pending": pending, "goal": run.goal, "brain": run.brain,
+            "run": run.id, "queue": queue, "done": done,
             "steps": steps, "next": events.len().max(after),
             "success": run.result.as_ref().map(|r| r.0), "summary": run.result.as_ref().map(|r| r.1.as_str()),
         })
