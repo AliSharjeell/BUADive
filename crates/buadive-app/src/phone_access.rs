@@ -517,7 +517,7 @@ fn save(path: &Path, saved: &Saved) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::remote::tests::test_host;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -581,8 +581,15 @@ mod tests {
         std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
     }
 
-    fn phones_in(dir: &tempfile::TempDir) -> Arc<PhoneAccess> {
+    pub(crate) fn phones_in(dir: &tempfile::TempDir) -> Arc<PhoneAccess> {
         PhoneAccess::with(test_host(), dir.path().join("phone.json"), free_port(), home_wifi)
+    }
+
+    /// Leaves a phone's task waiting.
+    pub(crate) fn queue_task(phones: &PhoneAccess) {
+        let inner = phones.inner.lock();
+        let open = inner.open.as_ref().unwrap();
+        crate::remote::tests::queue_task(&open.remote, &open.access);
     }
 
     async fn connect(phones: &PhoneAccess, fingerprint: &str) -> std::io::Result<TlsStream<TcpStream>> {

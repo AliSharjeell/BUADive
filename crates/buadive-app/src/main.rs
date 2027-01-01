@@ -742,6 +742,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         voice: voice.clone(),
         hub,
         config: cfg,
+        #[cfg(target_os = "macos")]
+        phone_access,
         runtime: rt.handle().clone(),
         open_companion_signal: open_companion,
         quit_signal: quit,

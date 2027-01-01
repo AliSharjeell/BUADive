@@ -215,9 +215,19 @@ struct Setup {
     local_brain: Option<String>,
 }
 
+fn setup_path() -> std::path::PathBuf {
+    AppConfig::config_path().with_file_name("remote.json")
+}
+
+/// Whether the user set up remote access by hand.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_set_up() -> bool {
+    setup_path().is_file()
+}
+
 impl Setup {
     fn load() -> Result<Option<Self>> {
-        let Ok(setup) = std::fs::read(AppConfig::config_path().with_file_name("remote.json")) else {
+        let Ok(setup) = std::fs::read(setup_path()) else {
             return Ok(None);
         };
         serde_json::from_slice(&setup).context("Cannot read remote.json").map(Some)
@@ -1114,6 +1124,11 @@ pub(crate) mod tests {
 
     pub(crate) fn test_host() -> Arc<Host> {
         Arc::new(Host { cursor: None, remote: Mutex::new(Some(test_remote(None))) })
+    }
+
+    /// Leaves a phone's task waiting.
+    pub(crate) fn queue_task(remote: &Remote, access: &Arc<Access>) {
+        assert!(remote.accept(task(1, access)).is_ok());
     }
 
     fn task(id: u64, access: &Arc<Access>) -> Task {

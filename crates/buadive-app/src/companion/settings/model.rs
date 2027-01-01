@@ -33,7 +33,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
     let mut tabs = row().key("settings-section").w_full().flex_wrap().gap(if stack { 2. } else { 10. })
         .border_sides([0., 0., 1., 0.], border_subtle());
     for (idx, en_label) in ["Model", "Voice", "Controls", "Providers", "Updates"].into_iter()
-        .chain(cfg!(target_os = "macos").then_some("Permissions")).enumerate()
+        .chain(["Permissions", "Phone"].into_iter().filter(|_| cfg!(target_os = "macos"))).enumerate()
     {
         let label = tr(lang, en_label);
         let active = s.settings_page == idx;
@@ -46,7 +46,10 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
                 s.confirm_delete = None;
                 s.refresh_downloads();
                 #[cfg(target_os = "macos")]
-                if idx == 5 && s.deps.is_some() { s.permissions = super::permissions::Permissions::check(); }
+                {
+                    if idx == 5 && s.deps.is_some() { s.permissions = super::permissions::Permissions::check(); }
+                    s.phone.forget_confirm();
+                }
             })
             .child(text(label).font(ui_style(lang, if stack { 12.5 } else { 14. }, if active { 560. } else { 450. }))
                 .color(if active { accent() } else { text_muted() })));
@@ -83,6 +86,8 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
             }
             #[cfg(target_os = "macos")]
             5 => super::permissions::permission_settings(s, k, stack),
+            #[cfg(target_os = "macos")]
+            6 => super::phone::phone_settings(s, k, stack),
             _ => model_settings(s, k, stack, &mut overlays),
         };
     let body = col().key(format!("settings-content-{}", s.settings_page)).w_full()
