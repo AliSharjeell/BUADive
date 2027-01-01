@@ -121,6 +121,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Copy update command", "复制更新命令"),
     ("Copy {short_name} update command", "复制 {short_name} 更新命令"),
     ("Could not clear memory: {err}", "无法清空记忆：{err}"),
+    ("Could not clear recent activity: {err}", "无法清空最近活动：{err}"),
     ("Could not delete it: {error}", "无法删除：{error}"),
     ("Could not install the voice. {message}", "无法安装语音包。{message}"),
     ("Could not remember setup: {err}", "无法保存引导状态：{err}"),

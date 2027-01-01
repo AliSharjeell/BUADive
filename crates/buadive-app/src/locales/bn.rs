@@ -121,6 +121,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("Copy update command", "আপডেট কমান্ড কপি করুন"),
     ("Copy {short_name} update command", "{short_name} আপডেট কমান্ড কপি করুন"),
     ("Could not clear memory: {err}", "মেমরি মোছা যায়নি: {err}"),
+    ("Could not clear recent activity: {err}", "সাম্প্রতিক কার্যক্রম মোছা যায়নি: {err}"),
     ("Could not delete it: {error}", "মোছা যায়নি: {error}"),
     ("Could not install the voice. {message}", "ভয়েস ইনস্টল করা যায়নি। {message}"),
     ("Could not remember setup: {err}", "সেটআপ মনে রাখা যায়নি: {err}"),

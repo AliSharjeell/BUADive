@@ -915,16 +915,20 @@ impl TraceStore {
     /// Clears all in-memory runs and removes any persisted run history file.
     /// Serialized with persistence writes so an older in-flight snapshot can never
     /// resurrect deleted traces on disk.
-    pub fn clear(&self) {
+    /// If the file can't be removed, the runs stay in memory for a retry.
+    pub fn clear(&self) -> std::io::Result<()> {
         let _persist_guard = self.persist_lock.lock();
+        if let Some(path) = &self.history_path
+            && let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
         {
-            let mut guard = self.inner.write();
-            guard.clear();
-            self.history_generation.fetch_add(1, Ordering::SeqCst);
+            return Err(e);
         }
-        if let Some(ref path) = self.history_path {
-            let _ = std::fs::remove_file(path);
-        }
+
+        let mut guard = self.inner.write();
+        guard.clear();
+        self.history_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<(String, TraceEvent)> {
@@ -1615,7 +1619,7 @@ fn persistent_trace_store_round_trips_sanitizes_caps_settles_interrupted_and_cle
     assert!(recovered.runs()[0].events.is_empty());
 
     // Clearing wipes both memory and disk file.
-    recovered.clear();
+    recovered.clear().unwrap();
     assert!(recovered.runs().is_empty());
     assert!(!path.exists());
 
@@ -1625,6 +1629,25 @@ fn persistent_trace_store_round_trips_sanitizes_caps_settles_interrupted_and_cle
     assert!(fallback.runs().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_clear_keeps_recent_activity_until_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recent-runs.json");
+    let store = TraceStore::with_history_path(&path);
+    let id = store.start_run(RunTrace::new("Saved run", "codex", "test", "low"));
+    store.finish_run(&id, true, "Done");
+
+    // Force remove_file to fail without relying on platform-specific permissions.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(store.clear().is_err());
+    assert!(store.get_run(&id).is_some());
+
+    std::fs::remove_dir(&path).unwrap();
+    store.clear().unwrap();
+    assert!(store.runs().is_empty());
 }
 
 #[test]
@@ -1676,7 +1699,7 @@ fn clear_prevents_in_flight_finish_snapshot_from_resurrecting_deleted_traces() {
         .recv()
         .expect("finish_run should reach the post-snapshot persistence seam");
 
-    store.clear();
+    store.clear().unwrap();
     assert!(store.runs().is_empty());
     assert!(!path.exists(), "clear() must delete the persisted history file");
 

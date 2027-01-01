@@ -277,6 +277,11 @@ pub fn could_not_clear_memory(lang: UiLanguage, err: impl std::fmt::Display) -> 
     t(lang, "Could not clear memory: {err}", &[("err", err.as_str())])
 }
 
+pub fn could_not_clear_recent_activity(lang: UiLanguage, err: impl std::fmt::Display) -> String {
+    let err = err.to_string();
+    t(lang, "Could not clear recent activity: {err}", &[("err", err.as_str())])
+}
+
 pub fn save_error(lang: UiLanguage, err: impl std::fmt::Display) -> String {
     let err = err.to_string();
     t(lang, "Save error: {err}", &[("err", err.as_str())])
