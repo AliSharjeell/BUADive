@@ -440,6 +440,13 @@ impl WarmByokClient {
                 body["max_tokens"] = json!(byok_max_output_tokens(&req.prompt));
             }
         }
+        if let Some(cap) = cerebras_bounded_max_completion_tokens(&base, req.effort, &req.prompt) {
+            body["max_completion_tokens"] = json!(cap);
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("max_tokens");
+                obj.remove("temperature");
+            }
+        }
 
         let mut request = self
             .http
@@ -1083,6 +1090,22 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
         || leaf.starts_with("o4")
         || leaf.starts_with("gpt-5")
         || leaf.starts_with("gpt-6")
+}
+
+/// Bounded Cerebras `max_completion_tokens` for admission pre-reservation. Cerebras reserves
+/// `input tokens + max_completion_tokens` against its uncached TPM bucket at request start; leaving
+/// it unset at `effort != None` reserves a large default budget (~16K+) per in-flight request, while
+/// a 512 cap at `effort == None` is tight if reasoning is active upstream.
+fn cerebras_bounded_max_completion_tokens(base: &str, effort: ReasoningEffort, prompt: &str) -> Option<u32> {
+    let is_cerebras = reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "api.cerebras.ai" || h.ends_with(".cerebras.ai"));
+    if !is_cerebras {
+        return None;
+    }
+    let floor = if effort == ReasoningEffort::None { 1024 } else { 2048 };
+    Some(byok_max_output_tokens(prompt).max(floor))
 }
 
 fn byok_max_output_tokens(prompt: &str) -> u32 {
@@ -2140,5 +2163,26 @@ mod tests {
             }]
         });
         assert_eq!(extract_gemini_non_stream_text(&resp), "{\"action\":\"done\"}");
+    }
+
+    #[test]
+    fn cerebras_max_completion_tokens_is_bounded() {
+        assert_eq!(
+            cerebras_bounded_max_completion_tokens("https://api.cerebras.ai/v1", ReasoningEffort::None, "Go"),
+            Some(1024)
+        );
+        assert_eq!(
+            cerebras_bounded_max_completion_tokens("https://api.cerebras.ai/v1", ReasoningEffort::Low, "Go"),
+            Some(2048)
+        );
+        assert_eq!(
+            cerebras_bounded_max_completion_tokens("https://api.cerebras.ai/v1", ReasoningEffort::High, "write an essay"),
+            Some(2048)
+        );
+        assert_eq!(
+            cerebras_bounded_max_completion_tokens("https://api.cerebras.ai.evil.com/v1", ReasoningEffort::Low, "Go"),
+            None
+        );
+        assert_eq!(cerebras_bounded_max_completion_tokens("https://api.openai.com/v1", ReasoningEffort::Low, "Go"), None);
     }
 }
