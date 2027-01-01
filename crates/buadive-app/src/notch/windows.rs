@@ -65,15 +65,20 @@ const WAKE: u32 = WM_APP + 18;
 const QUESTION_OPEN: u32 = WM_APP + 31;
 const QUESTION_CLOSE: u32 = WM_APP + 32;
 thread_local! { static QUESTION_DRAFT: std::cell::RefCell<Option<(String,bool)>> = const { std::cell::RefCell::new(None) }; }
-fn question_message(msg:u32) {
+fn question_message(msg: u32) {
     let raw = NOTCH_HWND.load(Ordering::Acquire);
-    if raw != 0 { let _ = unsafe { PostMessageW(HWND(raw as *mut _), msg, WPARAM(0), LPARAM(0)) }; }
+    if raw != 0 {
+        // Both lifecycle messages are synchronous: a posted OPEN must not
+        // arrive after a fast choice has already closed the question.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                HWND(raw as *mut _), msg, WPARAM(0), LPARAM(0),
+            );
+        }
+    }
 }
 pub fn open_question_input() { question_message(QUESTION_OPEN); }
-pub fn close_question_input() {
-    let raw = NOTCH_HWND.load(Ordering::Acquire);
-    if raw != 0 { unsafe { windows::Win32::UI::WindowsAndMessaging::SendMessageW(HWND(raw as *mut _), QUESTION_CLOSE, WPARAM(0), LPARAM(0)); } }
-}
+pub fn close_question_input() { question_message(QUESTION_CLOSE); }
 static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LENS_KEY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);

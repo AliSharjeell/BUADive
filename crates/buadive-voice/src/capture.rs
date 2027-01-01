@@ -802,6 +802,7 @@ fn run_continuous_listening(
     let mut last_voiced_ms: Option<u64> = None;
     let mut session_samples_16k: u64 = 0;
     let mut speech_epoch = hub.cancel_epoch();
+    let mut clarification_at_onset = None;
     #[cfg(target_os = "linux")]
     let mut active_at_onset = false;
     #[cfg(target_os = "linux")]
@@ -929,6 +930,7 @@ fn run_continuous_listening(
                     last_voiced_ms = Some(now_ms);
                     utterance_pcm.clear();
                     speech_epoch = hub.cancel_epoch();
+                    clarification_at_onset = hub.active_clarification_id();
                     #[cfg(target_os = "linux")]
                     {
                         active_at_onset = hub.task_active();
@@ -998,7 +1000,8 @@ fn run_continuous_listening(
                     let stop = !confirming && is_immediate_stop(&last_partial);
                     let blocked = enrollment.is_some() || confirming || stop || speaker_verifier.requires_verification()
                         || is_playback_echo(&last_partial, false)
-                        || speech_epoch != hub.cancel_epoch();
+                        || speech_epoch != hub.cancel_epoch()
+                        || clarification_at_onset.is_some() || hub.awaiting_clarification();
                     #[cfg(target_os = "linux")]
                     let steering = partials.on_partial(ui, steerer, &previous, trimmed, PartialFrame {
                         blocked,
@@ -1271,13 +1274,13 @@ fn run_continuous_listening(
                         hub.request_cancel();
                     } else if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
-                    } else if hub.awaiting_clarification() && speech_epoch == hub.cancel_epoch() {
+                    } else if let Some(question_id) = clarification_at_onset.or_else(|| hub.active_clarification_id()) {
                         // A single word can be a complete answer to a question.
                         // Preserve the usual speaker/echo/Stop checks above without
                         // interpreting the answer as a new desktop or app command.
                         let words = chosen.split_whitespace().count();
-                        if words != 0 {
-                            hub.send(SteerEvent::voice_final(chosen.clone(), words)
+                        if words != 0 && speech_epoch == hub.cancel_epoch() {
+                            hub.send_clarification_answer(question_id, SteerEvent::voice_final(chosen.clone(), words)
                                 .in_session(session).in_utterance(utterance)
                                 .with_intent_generation(hub.intent_generation()));
                         }

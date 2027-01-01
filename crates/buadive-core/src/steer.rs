@@ -579,26 +579,44 @@ impl SteeringHub {
         Some(ClarificationInbox { slot: self.answer_slot.clone(), id, receiver })
     }
 
-    pub fn awaiting_clarification(&self) -> bool { self.answer_slot.lock().is_some() }
+    pub fn active_clarification_id(&self) -> Option<uuid::Uuid> {
+        self.answer_slot.lock().as_ref().map(|question| question.id)
+    }
+
+    pub fn awaiting_clarification(&self) -> bool {
+        self.active_clarification_id().is_some()
+    }
+
+    /// Input explicitly captured as an answer must never become a new desktop
+    /// command if the user clicks a choice while ASR is still finalizing.
+    pub fn send_clarification_answer(&self, id: uuid::Uuid, event: SteerEvent) {
+        self.route_clarification_input(&event, Some(id));
+    }
+
+    fn route_clarification_input(&self, event: &SteerEvent, expected: Option<uuid::Uuid>) -> bool {
+        if event.signal == SteerSignal::Stop && self.awaiting_clarification() {
+            self.request_cancel();
+            return true;
+        }
+        let mut slot = self.answer_slot.lock();
+        let Some(answer) = slot.as_mut() else { return false; };
+        if expected.is_some_and(|id| id != answer.id) { return true; }
+        let text = event.text.trim();
+        // Keep accepting input until one valid answer wins. Never replay
+        // the originating utterance or accept an answer for a cancelled plan.
+        if answer.accept_input && answer.generation == self.intent_generation()
+            && event.is_final && !text.is_empty() && text.chars().count() <= 4000
+            && !text.contains('\0')
+            && !(event.session.is_some() && answer.origin == event.session.map(|session| (session, event.utterance)))
+        {
+            if let Some(tx) = answer.sender.take() { let _ = tx.send(text.to_owned()); }
+        }
+        true
+    }
 
     pub fn send(&self, mut event: SteerEvent) {
-        if event.is_user_intent() {
-            if event.signal == SteerSignal::Stop && self.awaiting_clarification() {
-                self.request_cancel();
-                return;
-            }
-            let mut slot = self.answer_slot.lock();
-            if let Some(answer) = slot.as_mut() {
-                // Consume only one final utterance belonging to this question, never
-                // the originating request or partial/repeated speech.
-                if answer.accept_input && answer.generation == self.intent_generation() && event.is_final
-                    && !event.text.trim().is_empty()
-                    && !(event.session.is_some() && answer.origin == event.session.map(|session| (session, event.utterance)))
-                {
-                    if let Some(tx) = answer.sender.take() { let _ = tx.send(event.text.clone()); }
-                }
-                return;
-            }
+        if event.is_user_intent() && self.route_clarification_input(&event, None) {
+            return;
         }
         if event.is_user_intent() && event.text_changed && event.pointer.is_none() {
             event.pointer = self.point_reader.as_ref().and_then(|read| read(&event.text));
@@ -853,6 +871,27 @@ fn casual_pointing_and_unrelated_requests() {
 #[cfg(test)]
 mod clarification_route_tests {
     use super::*;
+    #[test]
+    fn late_voice_answer_cannot_start_a_task_or_answer_a_new_question() {
+        let hub = SteeringHub::new();
+        let mut normal = hub.subscribe();
+        let first = hub.begin_clarification(hub.intent_generation(), None, true).unwrap();
+        let first_id = hub.active_clarification_id().unwrap();
+        hub.send_clarification_answer(first_id, SteerEvent::voice_final("x".repeat(4001), 1));
+        assert!(first.try_answer().is_none());
+        assert!(first.choose("First option"));
+        assert_eq!(first.try_answer().as_deref(), Some("First option"));
+        drop(first);
+        hub.send_clarification_answer(first_id, SteerEvent::voice_final("Open settings", 2));
+        assert!(normal.try_recv().is_err());
+        let next = hub.begin_clarification(hub.intent_generation(), None, true).unwrap();
+        let next_id = hub.active_clarification_id().unwrap();
+        hub.send_clarification_answer(first_id, SteerEvent::voice_final("Old answer", 2));
+        assert!(next.try_answer().is_none());
+        hub.send_clarification_answer(next_id, SteerEvent::voice_final("New answer", 2));
+        assert_eq!(next.try_answer().as_deref(), Some("New answer"));
+        assert!(normal.try_recv().is_err());
+    }
     #[test]
     fn answer_is_scoped_and_not_broadcast_as_a_new_task() {
         let hub = SteeringHub::new();

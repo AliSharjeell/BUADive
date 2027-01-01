@@ -467,7 +467,16 @@ mod native {
             if !manual {
                 crate::notch::open_question_input();
             }
-            let _ = SetTimer(choices, TIMER, 35, None);
+            if SetTimer(choices, TIMER, 35, None) == 0 {
+                let state = STATE.with(|slot| slot.borrow_mut().take());
+                let _ = DestroyWindow(choices);
+                let _ = DestroyWindow(question);
+                if !manual {
+                    crate::notch::close_question_input();
+                }
+                drop(state);
+                return None;
+            }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
@@ -475,12 +484,13 @@ mod native {
             }
             let state = STATE.with(|slot| slot.borrow_mut().take())?;
             let _ = DestroyWindow(question);
-            // Drop input route BEFORE restoring the normal notch focus.
+            // Restore the notch before removing the input route so trailing
+            // input cannot escape into a new desktop task during teardown.
             let answer = state.answer;
-            drop(state.inbox);
             if !manual {
                 crate::notch::close_question_input();
             }
+            drop(state.inbox);
             answer
         }
     }
