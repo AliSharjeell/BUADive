@@ -432,10 +432,13 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
         }
     }
 
-    // Single tool call: {"tool": "...", "args": {...}} or Dive 2 {"seq": 1, "op": "...", "args": {...}}
+    // Single tool call: {"tool": "...", "args": {...}} or Dive 2 {"seq": 1, "op": "...", "args": {...}}.
+    // Models used to function calling write {"name": "...", "args": {...}}.
+    let called = obj.contains_key("args") || obj.contains_key("arguments");
     if let Some(tool) = obj
         .get("tool")
         .or_else(|| obj.get("op"))
+        .or_else(|| obj.get("action").or_else(|| obj.get("name")).filter(|_| called))
         .and_then(|v| v.as_str())
     {
         let tool = tool.trim();
@@ -580,6 +583,16 @@ mod tests {
         // A done alone, or after prose, is still a done.
         assert!(matches!(extract_decision(r#"Looks good. {"done":"It is 42"}"#).unwrap(), AgentDecision::Done { .. }));
         assert!(matches!(extract_decision(r#"{"steps":[{"tool":"done","args":{"summary":"Ok"}}]}"#).unwrap(), AgentDecision::Done { .. }));
+    }
+
+    #[test]
+    fn a_single_call_may_name_its_tool_name_or_action() {
+        for raw in [r#"{"name":"screenshot","args":{}}"#, r#"{"action":"screenshot","arguments":{}}"#] {
+            let AgentDecision::Steps { steps, .. } = extract_decision(raw).unwrap() else { panic!("{raw}") };
+            assert_eq!(steps[0].tool, "screenshot", "{raw}");
+        }
+        // Without arguments it is not a call.
+        assert!(extract_decision(r#"{"name":"Rectangle"}"#).is_err());
     }
 
     #[test]
