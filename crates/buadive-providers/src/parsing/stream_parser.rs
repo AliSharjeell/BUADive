@@ -697,7 +697,7 @@ pub fn is_reversible_early_stream_tool(tool: &str, args: &Value) -> bool {
                 .unwrap_or("focus")
                 .trim()
                 .to_ascii_lowercase();
-            matches!(act.as_str(), "focus" | "restore" | "maximize")
+            matches!(act.as_str(), "focus" | "restore" | "maximize" | "snap" | "monitor" | "arrange")
         }
         "scroll" => {
             let dir = args

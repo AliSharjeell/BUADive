@@ -58,6 +58,11 @@ when the window loses focus, when the picture stops changing or at its time limi
 returns its report with the final picture. There are no per-game solvers: the script is
 the model's.
 
+Placing windows is also one call: `window_control` snaps, tiles and moves them between
+monitors natively (`buadive-cursor/src/window_layout.rs`, Windows only), so the model never
+drags a window or uses Win+arrows. "Snap this left" and "move this to the other monitor"
+run with no model at all (`local.rs`).
+
 ## Models
 
 `ProviderEngine` (`buadive-providers/src/engine.rs`) keeps one warm client per provider:

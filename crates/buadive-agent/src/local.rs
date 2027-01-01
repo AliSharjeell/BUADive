@@ -642,6 +642,16 @@ fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
         "maximize" | "maximize window" | "maximize this" | "maximize this window" => {
             Some(("window_control", json!({"action": "maximize", "title": ""})))
         }
+        "snap left" | "snap this left" | "snap this window left" | "snap this to the left" | "snap window to the left" => {
+            Some(("window_control", json!({"action": "snap", "side": "left", "title": ""})))
+        }
+        "snap right" | "snap this right" | "snap this window right" | "snap this to the right" | "snap window to the right" => {
+            Some(("window_control", json!({"action": "snap", "side": "right", "title": ""})))
+        }
+        "move this to the other monitor" | "move this window to the other monitor" | "move this to the other screen"
+        | "move this window to the other screen" | "move window to the other monitor" | "send this to the other monitor" => {
+            Some(("window_control", json!({"action": "monitor", "title": ""})))
+        }
         _ => None,
     }
 }
@@ -1961,4 +1971,10 @@ fn desktop_commands_wait_for_complete_speech() {
         assert!(launch_with_catalog_state(phrase, false, None).is_none());
     }
     assert!(desktop_command("do not go to workspace two").is_none());
+}
+
+#[test]
+fn windows_are_placed_without_a_model() {
+    assert_eq!(launch("Snap this to the left."), Some(("window_control", json!({"action":"snap","side":"left","title":""}))));
+    assert_eq!(launch("move this window to the other monitor").unwrap().1["action"], "monitor");
 }

@@ -17,6 +17,7 @@ mod placement;
 pub mod screenshot;
 pub mod som;
 pub mod typography;
+pub mod window_layout;
 
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
@@ -46,6 +47,7 @@ pub use lens::{
     classify_lens_stroke, DiveLensStore, LensGesture, LensMode, LensSelection, MonitorBinding,
 };
 pub use overlay::{CursorAnimator, CursorState};
+pub use window_layout::{arrange_windows, snap_window, Layout, Monitor, Side};
 pub use screenshot::{
     capture_raw_bgra_frame, capture_region_bgra, capture_screenshot, capture_screenshot_with_som,
     capture_snippet,

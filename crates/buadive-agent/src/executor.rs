@@ -12,6 +12,7 @@ use buadive_cursor::{
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction, shell_covering,
+    arrange_windows, snap_window, Layout, Monitor, Side,
 };
 use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
@@ -867,6 +868,62 @@ impl ToolExecutor {
                     .join("\n");
             }
 
+            // Placing a window is one native call, not drags or Win+arrow presses.
+            "window_control" if matches!(args["action"].as_str(), Some("snap" | "monitor" | "arrange")) => {
+                let text = |key: &str| match args.get(key) {
+                    Some(Value::String(s)) => s.trim().to_string(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => String::new(),
+                };
+                let action = args["action"].as_str().unwrap_or_default();
+                let monitor = match text("monitor") {
+                    m if m.is_empty() => None,
+                    m => Some(Monitor::parse(&m).ok_or_else(|| anyhow!("monitor is next, previous or a number, not '{m}'"))?),
+                };
+                if action == "arrange" {
+                    let titles: Vec<String> = args["windows"].as_array().into_iter().flatten()
+                        .filter_map(Value::as_str)
+                        .map(|t| t.trim().to_ascii_lowercase())
+                        .collect();
+                    anyhow::ensure!((2..=6).contains(&titles.len()), "arrange needs 'windows': the titles of 2 to 6 windows");
+                    // An app opened by the step before may still be showing its window.
+                    let deadline = Instant::now() + Duration::from_millis(2_500);
+                    let windows = loop {
+                        match match_windows(&self.uia.list_windows().await?, &titles) {
+                            Ok(windows) => break windows,
+                            Err(missing) if Instant::now() >= deadline || cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) => {
+                                return Err(anyhow!("no open window matching '{missing}'"));
+                            }
+                            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                        }
+                    };
+                    output = arrange_windows(&windows, Layout::parse(&text("layout")), monitor)?;
+                    summary = format!("Arranged {} windows", windows.len());
+                } else {
+                    let side = match text("side") {
+                        s if s.is_empty() => None,
+                        s => Some(Side::parse(&s).ok_or_else(|| anyhow!("side is left, right, top, bottom, a corner, center or full, not '{s}'"))?),
+                    };
+                    let monitor = monitor.or((action == "monitor").then_some(Monitor::Next));
+                    anyhow::ensure!(side.is_some() || monitor.is_some(), "snap needs a 'side' or a 'monitor'");
+                    let title = text("title").to_ascii_lowercase();
+                    let open = self.uia.list_windows().await?;
+                    let target = if title.is_empty() {
+                        open.iter()
+                            .find(|w| w.is_foreground && !buadive_uia::is_self_window(w))
+                            .map(|w| w.hwnd)
+                            .or_else(|| last_snap.map(|s| s.window.hwnd).filter(|&h| h != 0))
+                    } else {
+                        match_windows(&open, std::slice::from_ref(&title)).ok().map(|w| w[0])
+                    };
+                    let target = target.ok_or_else(|| anyhow!("no open window matching '{title}'"))?;
+                    output = snap_window(target, side, monitor)?;
+                    summary = "Placed the window".into();
+                }
+                need_dom_refresh = true;
+                settle_ms = 24;
+            }
+
             #[cfg(target_os = "linux")]
             "window_control"
                 if !matches!(
@@ -916,10 +973,7 @@ impl ToolExecutor {
                     action_str.to_ascii_lowercase().as_str(),
                     "minimize" | "close"
                 );
-                let is_generic_browser = matches!(
-                    title_q.as_str(),
-                    "browser" | "my browser" | "the browser" | "web browser"
-                );
+                let is_generic_browser = is_generic_browser_query(&title_q);
                 let wins = self.uia.list_windows().await?;
                 let target_opt = if title_q.is_empty() {
                     wins.into_iter().find(|w| w.is_foreground).or_else(|| {
@@ -3909,6 +3963,35 @@ fn window_matches_query(w: &WindowInfo, query_low: &str) -> bool {
         }
     }
     false
+}
+
+fn is_generic_browser_query(q: &str) -> bool {
+    matches!(q, "browser" | "my browser" | "the browser" | "web browser")
+}
+
+/// The window each lowercase title names, none used twice; `Err` is the first without one.
+fn match_windows(open: &[WindowInfo], titles: &[String]) -> std::result::Result<Vec<isize>, String> {
+    let mut chosen: Vec<isize> = Vec::new();
+    for title in titles {
+        let mut free = open.iter().filter(|w| !buadive_uia::is_self_window(w) && !chosen.contains(&w.hwnd));
+        let window = if is_generic_browser_query(title) {
+            best_browser_window(free.cloned().collect()).map(|w| w.hwnd)
+        } else {
+            free.find(|w| window_matches_query(w, title)).map(|w| w.hwnd)
+        };
+        chosen.push(window.ok_or_else(|| title.clone())?);
+    }
+    Ok(chosen)
+}
+
+#[test]
+fn arranged_windows_are_matched_once_each() {
+    let window = |hwnd, title: &str| WindowInfo { hwnd, title: title.into(), process_name: "notepad.exe".into(), ..Default::default() };
+    let open = [window(1, "a.txt - Notepad"), window(2, "b.txt - Notepad")];
+    let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(match_windows(&open, &names(&["notepad", "notepad"])), Ok(vec![1, 2]));
+    assert_eq!(match_windows(&open, &names(&["b.txt", "notepad"])), Ok(vec![2, 1]));
+    assert_eq!(match_windows(&open, &names(&["notepad", "paint"])), Err("paint".into()));
 }
 
 fn unique_open_label(wins: &[WindowInfo], query_low: &str) -> Option<WindowInfo> {
