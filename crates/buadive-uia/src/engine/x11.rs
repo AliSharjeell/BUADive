@@ -76,14 +76,38 @@ pub fn list_windows() -> Vec<X11Window> {
     list_with(&conn, root, &atoms).unwrap_or_default()
 }
 
-fn list_with(conn: &RustConnection, root: Window, atoms: &Atoms) -> Result<Vec<X11Window>> {
+// Use the same managed-window and self/overlay filters as the full inventory.
+pub(super) fn active_window() -> Option<X11Window> {
+    let (conn, root, atoms) = connect().ok()?;
+    let (clients, active) = managed_windows(&conn, root, &atoms);
+    let xid = active.filter(|xid| clients.contains(xid))?;
+    describe(&conn, root, xid, true, &atoms)
+}
+
+fn managed_windows(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &Atoms,
+) -> (Vec<Window>, Option<Window>) {
     let stacking = property32(conn, root, atoms.client_list_stacking).unwrap_or_default();
     let client_list = property32(conn, root, atoms.client_list).unwrap_or_default();
     let active = property32(conn, root, atoms.active_window)
         .and_then(|v| v.first().copied())
         .filter(|id| *id != 0);
-    let mut out = Vec::with_capacity(stacking.len().max(client_list.len()));
-    for xid in if stacking.is_empty() { client_list } else { stacking } {
+    (
+        if stacking.is_empty() {
+            client_list
+        } else {
+            stacking
+        },
+        active,
+    )
+}
+
+fn list_with(conn: &RustConnection, root: Window, atoms: &Atoms) -> Result<Vec<X11Window>> {
+    let (clients, active) = managed_windows(conn, root, atoms);
+    let mut out = Vec::with_capacity(clients.len());
+    for xid in clients {
         if let Some(window) = describe(conn, root, xid, active == Some(xid), atoms) {
             out.push(window);
         }

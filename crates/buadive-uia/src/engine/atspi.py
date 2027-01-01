@@ -119,13 +119,16 @@ def window_handle(pid, win):
     return (pid << 16) | row[0] if row else None
 
 
-def windows():
+def windows(only_pid=None):
     roots.clear()
     clients_by_id.clear()
     result = []
     for app in children(A.get_desktop(0)):
         pid = optional(app.get_process_id)
         if not pid or pid <= 0 or pid == os.getppid():
+            continue
+        # A background client can time out just listing its children.
+        if only_pid is not None and pid != only_pid:
             continue
         try:
             process = os.path.basename(os.readlink(f"/proc/{pid}/exe"))
@@ -144,6 +147,11 @@ def windows():
                     continue
                 if state.contains(S.DEFUNCT):
                     continue
+                rect = bounds(win)
+                # Window managers keep tiny untitled helper windows (xfwm4 has a 5x5 one
+                # off-screen). One of them must never be listed or taken as the active window.
+                if not title and 0 < rect["right"] - rect["left"] <= 8 and 0 < rect["bottom"] - rect["top"] <= 8:
+                    continue
                 handle = window_handle(pid, win)
                 if handle is None:
                     continue
@@ -154,7 +162,7 @@ def windows():
                         title=title,
                         process_name=process,
                         class_name=optional(win.get_role_name) or "",
-                        rect=bounds(win),
+                        rect=rect,
                         is_minimized=state.contains(S.ICONIFIED),
                         is_maximized=False,
                         is_foreground=state.contains(S.ACTIVE),
@@ -554,7 +562,7 @@ def dispatch(op, *args):
     while context.pending():
         context.iteration(False)
     if op == "windows":
-        return windows()
+        return windows(*args)
     if op == "snapshot":
         hwnd, limit, observe = args
         wins = windows()

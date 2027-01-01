@@ -486,10 +486,7 @@ async fn download_one_verified(
 }
 
 async fn atomic_replace(stage: &Path, dest: &Path) -> Result<()> {
-    #[cfg(windows)]
-    if dest.exists() {
-        let _ = tokio::fs::remove_file(dest).await;
-    }
+    // Rename replaces existing files on Windows too. Keep the old file if it fails.
     tokio::fs::rename(stage, dest).await?;
     Ok(())
 }
@@ -848,6 +845,27 @@ fn every_speech_model_has_a_pinned_download() {
         assert!(name.contains(buadive_providers::DIVE_VISION_VERSION) || name.ends_with(".gbnf"));
         assert!(size > 0 && hash.len() == 64);
     }
+}
+
+#[tokio::test]
+async fn atomic_replace_preserves_installed_model_until_replacement_succeeds() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("buadive-replace-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir(&dir)?;
+    let dest = dir.join("model");
+    let stage = dir.join("model.part");
+    std::fs::write(&dest, b"original")?;
+
+    // The staging file disappeared before promotion. The installed model must still work.
+    assert!(atomic_replace(&stage, &dest).await.is_err());
+    assert_eq!(std::fs::read(&dest)?, b"original");
+
+    std::fs::write(&stage, b"replacement")?;
+    atomic_replace(&stage, &dest).await?;
+    assert_eq!(std::fs::read(&dest)?, b"replacement");
+    assert!(!stage.exists());
+    std::fs::remove_file(&dest)?;
+    std::fs::remove_dir(dir)?;
+    Ok(())
 }
 
 #[tokio::test]

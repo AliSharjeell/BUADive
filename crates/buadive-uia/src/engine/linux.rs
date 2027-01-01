@@ -79,7 +79,53 @@ fn match_active_window(windows: &[WindowInfo], pid: Option<u32>, active: &Window
         _ => None,
     }
 }
+
+// On X11 only the active client's windows can match its accessibility twin.
+// Keep the full compositor merge for Wayland and the full scan for uncertain focus.
+fn x11_foreground() -> Option<WindowInfo> {
+    if [
+        "WAYLAND_DISPLAY",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "NIRI_SOCKET",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+    {
+        return None;
+    }
+    let before = super::x11::active_window()?;
+    let pid = before.pid?;
+    let windows: Vec<WindowInfo> = WINDOWS.call(json!(["windows", pid])).ok()?;
+    let after = super::x11::active_window()?;
+    resolve_foreground(before.info.hwnd, pid, &windows, after)
+}
+
+fn resolve_foreground(
+    xid: isize,
+    pid: u32,
+    windows: &[WindowInfo],
+    after: super::x11::X11Window,
+) -> Option<WindowInfo> {
+    // Focus can change while AT-SPI is answering, even within one process.
+    if after.pid != Some(pid) || after.info.hwnd != xid {
+        return None;
+    }
+    let Some(index) = match_active_window(windows, Some(pid), &after.info) else {
+        return Some(after.info);
+    };
+    let mut foreground = windows[index].clone();
+    // A failed AT-SPI extent query must not expand a window capture to the screen.
+    if foreground.rect.is_empty() {
+        foreground.rect = after.info.rect;
+    }
+    foreground.is_foreground = true;
+    Some(foreground)
+}
+
 pub fn foreground_window() -> Option<WindowInfo> {
+    if let Some(window) = x11_foreground() {
+        return Some(window);
+    }
     enumerate_visible_windows()
         .into_iter()
         .find(|w| w.is_foreground)
@@ -288,4 +334,41 @@ pub fn desktop_action(args: &serde_json::Value) -> Result<Option<String>> {
         4,
     );
     DESKTOP.call(json!([args]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_requires_stable_x11_identity_and_preserves_accessibility_handle() {
+        let rect = Rect {
+            left: 10,
+            top: 20,
+            right: 600,
+            bottom: 500,
+        };
+        let active = || crate::engine::x11::X11Window {
+            pid: Some(42),
+            info: WindowInfo {
+                hwnd: 7,
+                title: "Beta".into(),
+                rect,
+                is_foreground: true,
+                ..Default::default()
+            },
+        };
+        let windows = [(1, "Alpha"), (2, "Beta")].map(|(slot, title)| WindowInfo {
+            hwnd: (42 << 16) | slot,
+            title: title.into(),
+            ..Default::default()
+        });
+        let current = resolve_foreground(7, 42, &windows, active()).unwrap();
+        assert_eq!(current.hwnd, windows[1].hwnd);
+        assert!(current.is_foreground);
+        assert_eq!(current.rect, rect);
+        assert_eq!(resolve_foreground(7, 42, &[], active()).unwrap().hwnd, 7);
+        assert!(resolve_foreground(8, 42, &windows, active()).is_none());
+        assert!(resolve_foreground(7, 43, &windows, active()).is_none());
+    }
 }

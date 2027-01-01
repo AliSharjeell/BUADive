@@ -21,6 +21,7 @@ tracing.workspace = true
 unicode-bidi = "0.3"
 
 [target.'cfg(windows)'.dependencies]
+buadive-uia.workspace = true
 windows.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -42,4 +43,4 @@ buadive-uia.workspace = true
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "time"] }

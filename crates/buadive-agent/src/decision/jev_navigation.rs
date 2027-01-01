@@ -156,7 +156,7 @@ fn action(topic: Topic, selection: Navigation, text: &str) -> Option<LocalLaunch
 }
 
 #[derive(Clone)]
-pub(super) struct Hint {
+pub(crate) struct Hint {
     input: SteerEvent,
     generation: u64,
     epoch: u64,
@@ -181,7 +181,7 @@ impl Hint {
     }
 }
 
-pub(super) async fn classify(
+pub(crate) async fn classify(
     input: &SteerEvent,
     cfg: &AppConfig,
     snapshot: Option<&UiSnapshot>,
