@@ -151,6 +151,23 @@ pub(super) fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     if let Some(msg) = message {
         panel = panel.child(text(msg.clone()).font(ui_style(lang, 13., 440.).lh(18.)).color(text_muted()).truncate().help(msg.clone()));
     }
+    if s.live_status.running
+        && let (Some(selected), Some(latest)) = (&s.selected_run_id, s.runs.last())
+        && selected != &latest.run_id
+        && s.live_status.last_run_id.as_ref() == Some(&latest.run_id)
+    {
+        panel = panel.child(row().w_full().gap(8.).items_center()
+            .child(text(s.live_status.goal.clone()).grow(1.).shrink().min_w(0.).truncate()
+                .font(ui_style(lang, 13., 500.)).color(text_primary()).help(s.live_status.goal.clone()))
+            .child(Button::new(tr(lang, "Back to running task"))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut CompanionState| {
+                    s.fresh_session = false;
+                    s.selected_run_id = s.live_status.last_run_id.clone();
+                })
+                .build(k).key("back-to-running-task")));
+    }
     if stack {
         panel = panel.px(12.).pb(12.);
     }

@@ -153,7 +153,7 @@ pub fn navigation(s: &CompanionState) -> El {
                 !s.menu_open && s.tab == ActiveTab::Timeline,
             )
             .on_press(|s: &mut CompanionState| {
-                s.menu_open = false;
+                s.close_sidebar();
                 s.fresh_session = false;
                 s.tab = ActiveTab::Timeline;
             }),
@@ -165,13 +165,15 @@ pub fn navigation(s: &CompanionState) -> El {
                 !s.menu_open && s.tab == ActiveTab::Models,
             )
             .on_press(|s: &mut CompanionState| {
-                s.menu_open = false;
+                s.close_sidebar();
                 s.tab = ActiveTab::Models;
             }),
         )
         .child(
             item("mobile-recent", "Recent", s.menu_open)
-                .on_press(|s: &mut CompanionState| s.menu_open = !s.menu_open),
+                .on_press(|s: &mut CompanionState| {
+                    if s.menu_open { s.close_sidebar(); } else { s.menu_open = true; }
+                }),
         )
         .child(
             text(i18n::model_effort_label(lang, &s.cfg_snapshot))

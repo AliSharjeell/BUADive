@@ -12,6 +12,7 @@ use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
 };
+use buadive_core::trace::CompletedRun;
 use buadive_core::{
     AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
     SteerEvent, SteeringHub, TraceEventKind, UiLanguage,
@@ -250,6 +251,30 @@ enum SpeechPack {
     Failed(String),
 }
 
+/// How many fallback Gemini keys have a field. The credential store limits how much one entry holds.
+const GEMINI_FALLBACKS: usize = 9;
+
+/// Windows keeps at most 1280 characters in one credential.
+const GEMINI_KEYS_MAX_CHARS: usize = 1200;
+
+/// Finds Gemini keys in pasted text: one per line, in a list, or as `NAME=key`.
+fn gemini_keys_in(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+        .filter(|word| word.len() >= 30 && word.contains(|c: char| c.is_ascii_digit()))
+        .collect()
+}
+
+/// The field for one saved Gemini key. Keys beyond the last field stay together in it.
+fn gemini_key_field(api: &buadive_core::config::ByokConfig, index: usize) -> TextEdit {
+    let keys = api.gemini_keys();
+    let text = if index == GEMINI_FALLBACKS {
+        keys.get(index..).unwrap_or_default().join(",")
+    } else {
+        keys.get(index).copied().unwrap_or_default().to_string()
+    };
+    TextEdit::new(&text)
+}
+
 pub struct CompanionState {
     deps: Option<Arc<AppDeps>>,
     app_handle: Option<AppHandle<CompanionState>>,
@@ -266,6 +291,7 @@ pub struct CompanionState {
     anthropic_key_edit: TextEdit,
     anthropic_url_edit: TextEdit,
     gemini_key_edit: TextEdit,
+    gemini_fallback_edits: [TextEdit; GEMINI_FALLBACKS],
     freebuff_key_edit: TextEdit,
     gemini_url_edit: TextEdit,
     #[cfg(target_os = "linux")]
@@ -287,6 +313,7 @@ pub struct CompanionState {
     text_steerer: IncrementalWordSteerer,
     text_session: u64,
     selected_run_id: Option<String>,
+    pending_clear_recent: Vec<CompletedRun>,
     fresh_session: bool,
     details: bool,
     open_trace: Option<String>,
@@ -361,7 +388,8 @@ impl CompanionState {
             openai_url_edit: TextEdit::new(&cfg.api().openai_base_url),
             anthropic_key_edit: TextEdit::new(&cfg.api().anthropic_api_key),
             anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
-            gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
+            gemini_key_edit: gemini_key_field(cfg.api(), 0),
+            gemini_fallback_edits: std::array::from_fn(|i| gemini_key_field(cfg.api(), i + 1)),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             #[cfg(target_os = "linux")]
@@ -391,7 +419,11 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: if cfg.automatic_updates {
+                "Automatic updates enabled".into()
+            } else {
+                "Automatic updates disabled".into()
+            },
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -420,6 +452,7 @@ impl CompanionState {
             setup_page: (!welcome_marker().is_file()).then_some(0),
             intro_seconds: 0.,
             selected_run_id: None,
+            pending_clear_recent: Vec::new(),
             toast: None,
             live_status: deps.harness.status(),
             voice_ui: deps.companion_voice(),
@@ -522,6 +555,7 @@ impl CompanionState {
             anthropic_key_edit: TextEdit::new(""),
             anthropic_url_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
+            gemini_fallback_edits: std::array::from_fn(|_| TextEdit::new("")),
             freebuff_key_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
@@ -551,7 +585,11 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: if cfg.automatic_updates {
+                "Automatic updates enabled".into()
+            } else {
+                "Automatic updates disabled".into()
+            },
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -578,6 +616,7 @@ impl CompanionState {
             setup_page: None,
             intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
+            pending_clear_recent: Vec::new(),
             toast: None,
             live_status: LiveStatus {
                 running: false,
@@ -747,10 +786,8 @@ impl CompanionState {
     fn sync_from_live(&mut self) {
         let Some(ref deps) = self.deps else { return };
         let lang = self.lang();
-        let prior = self.runs.last().map(|r| r.run_id.clone());
         self.live_status = deps.harness.status();
         self.voice_ui = deps.companion_voice();
-        self.runs = deps.harness.traces.runs();
         self.active_lens_label = deps.harness.lens.current().map(|sel| {
             let win = if sel.window_title.is_empty() {
                 tr(lang, "selected region").to_string()
@@ -759,14 +796,22 @@ impl CompanionState {
             };
             format!("Dive Lens ({:?}) · {}", sel.mode, win)
         });
-        if self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
+        self.sync_runs(deps.harness.traces.runs());
+    }
+
+    fn sync_runs(&mut self, runs: Vec<RunTrace>) {
+        let previous = self.runs.last();
+        let latest = runs.last();
+        let new_run = previous.map(|r| &r.run_id) != latest.map(|r| &r.run_id);
+        if new_run {
             self.fresh_session = false;
         }
-        if self.selected_run_id.is_none() || self.live_status.running || self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
-            if let Some(last) = self.runs.last() {
-                self.selected_run_id = Some(last.run_id.clone());
-            }
+        // A follow-up reuses the run ID. Batched updates can skip the idle state between commands.
+        let follow_up = previous.zip(latest).is_some_and(|(old, new)| new.command_count > old.command_count);
+        if new_run || follow_up || self.selected_run_id.is_none() {
+            self.selected_run_id = latest.map(|r| r.run_id.clone());
         }
+        self.runs = runs;
     }
 
     fn copy_text(&mut self, payload: &str, label: &str) {
@@ -877,9 +922,13 @@ impl CompanionState {
         });
     }
 
-    fn check_updates(&mut self) {
+    fn check_updates(&mut self, force: bool) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.checking { return; }
+        if !force && !self.cfg_snapshot.automatic_updates {
+            self.update_status = "Automatic updates disabled".into();
+            return;
+        }
         self.checking = true;
         deps.runtime.spawn(async move {
             let result = crate::updates::check().await;
@@ -1216,6 +1265,42 @@ impl CompanionState {
         });
     }
 
+    /// Adds every Gemini key found in `text` after the saved ones. The status only says how many.
+    fn add_gemini_keys(&mut self, text: &str) {
+        self.commit_config(false);
+        let lang = self.lang();
+        let mut keys: Vec<String> = self.cfg_snapshot.api().gemini_keys().into_iter().map(Into::into).collect();
+        let (mut added, mut skipped) = (0, 0);
+        for key in gemini_keys_in(text) {
+            if keys.iter().any(|k| k == key) {
+                continue;
+            }
+            if keys.iter().map(|k| k.len() + 1).sum::<usize>() + key.len() > GEMINI_KEYS_MAX_CHARS {
+                skipped += 1;
+                continue;
+            }
+            keys.push(key.to_string());
+            added += 1;
+        }
+        if added > 0 {
+            self.gemini_key_edit = TextEdit::new(&keys.join(","));
+            self.gemini_fallback_edits = std::array::from_fn(|_| TextEdit::new(""));
+            self.commit_config(true);
+        }
+        self.byok_test_status = Some(if skipped > 0 {
+            (false, format!("{} {added}. {} {skipped}.", tr(lang, "Keys added:"), tr(lang, "No room for:")))
+        } else if added > 0 {
+            (true, format!("{} {added}.", tr(lang, "Keys added:")))
+        } else {
+            (false, tr(lang, "No new Gemini keys in the clipboard.").into())
+        });
+    }
+
+    fn paste_gemini_keys(&mut self) {
+        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+        self.add_gemini_keys(&text);
+    }
+
     fn test_current_byok(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.byok_testing { return; }
@@ -1373,18 +1458,48 @@ impl CompanionState {
         }
     }
 
+    fn close_sidebar(&mut self) {
+        self.menu_open = false;
+        self.pending_clear_recent.clear();
+    }
+
+    fn remove_recent(&mut self, entries: &[CompletedRun]) {
+        self.pending_clear_recent.clear();
+        self.toast = None;
+        if let Some(deps) = &self.deps {
+            if let Err(err) = deps.harness.traces.remove_completed(entries) {
+                self.toast = Some(i18n::could_not_delete(self.lang(), &err.to_string()));
+                return;
+            }
+            self.runs = deps.harness.traces.runs();
+        } else {
+            self.runs.retain(|r| !entries.iter().any(|entry| entry.matches(r)));
+        }
+        if self.selected_run_id.as_ref().is_some_and(|id| !self.runs.iter().any(|r| r.run_id == *id)) {
+            self.selected_run_id = self.runs.last().map(|r| r.run_id.clone());
+            self.open_trace = None;
+            self.details = false;
+        }
+    }
+
     fn clear_memory(&mut self) {
         let lang = self.lang();
         let store = buadive_core::MemoryStore::new_default();
         match store.clear_all() {
             Ok(_) => {
                 if let Some(ref deps) = self.deps {
-                    deps.harness.traces.clear();
+                    let result = deps.harness.traces.clear();
+                    // The saved session was cleared separately from recent activity.
                     deps.new_session_signal.store(true, Ordering::SeqCst);
+                    if let Err(e) = result {
+                        self.toast = Some(i18n::could_not_clear_recent_activity(lang, e));
+                        return;
+                    }
                 }
                 self.runs.clear();
                 self.selected_run_id = None;
                 self.fresh_session = true;
+                self.pending_clear_recent.clear();
                 self.toast = Some(
                     tr(
                         lang,
@@ -1466,7 +1581,20 @@ impl CompanionState {
         api.openai_base_url = self.openai_url_edit.text.trim().to_string();
         api.anthropic_api_key = self.anthropic_key_edit.text.trim().to_string();
         api.anthropic_base_url = self.anthropic_url_edit.text.trim().to_string();
-        api.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
+        api.gemini_api_key = std::iter::once(&self.gemini_key_edit)
+            .chain(&self.gemini_fallback_edits)
+            .map(|edit| edit.text.trim())
+            .filter(|key| !key.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        // Several keys in one field spread over the free ones.
+        let fields = std::iter::once(&mut self.gemini_key_edit).chain(&mut self.gemini_fallback_edits);
+        for (i, edit) in fields.enumerate() {
+            let saved = gemini_key_field(api, i);
+            if edit.text != saved.text {
+                *edit = saved;
+            }
+        }
         api.freebuff_api_key = self.freebuff_key_edit.text.trim().to_string();
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
@@ -1742,7 +1870,8 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     if layout.compact {
         content = content.child(layout::navigation(s));
         if s.menu_open {
-            return content.child(shell::build_sidebar(s, &k, false, false).w_full().grow(1.).shrink().min_h(0.));
+            return content.child(shell::build_sidebar(s, &k, false, false).w_full().grow(1.).shrink().min_h(0.))
+                .children(toast_banner(s, true));
         }
     }
     if let Some(banner) = welcome::speech_model_banner(s, &k) {
@@ -2094,7 +2223,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let updates = ready_handle.clone();
             ready_deps.runtime.spawn(async move {
                 loop {
-                    updates.update(|s, _| s.check_updates());
+                    updates.update(|s, _| s.check_updates(false));
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
                 }
             });
@@ -2384,6 +2513,14 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
             state.permissions = settings::permissions::Permissions::preview(screen == "permissions");
         }
         "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
+        "byok-gemini" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 0;
+            state.cfg_snapshot.provider = ProviderKind::GeminiByok;
+            state.cfg_snapshot.model = "gemini-helium".into();
+            state.model_edit = TextEdit::new("gemini-helium");
+            state.add_gemini_keys("demo-only-key-number-one-0000001 demo-only-key-number-two-0000002 demo-only-key-number-three-0003");
+        }
         "byok" | "trace-engine" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 0;
@@ -2585,6 +2722,56 @@ mod tests {
     }
 
     #[test]
+    fn gemini_fallback_keys_have_their_own_fields_and_survive_a_round_trip() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 0;
+        state.cfg_snapshot.provider = ProviderKind::GeminiByok;
+        state.model_edit = TextEdit::new("gemini-helium");
+        state.gemini_key_edit = TextEdit::new("key-one");
+        state.gemini_fallback_edits[0] = TextEdit::new("key-two, key-three");
+        state.gemini_fallback_edits[2] = TextEdit::new(" key-four ");
+        let mut rt = preview_runtime(state, (1140., 1200.), 1.);
+        rt.frame(0.);
+        rt.click("sw-gemini-free-key");
+        rt.frame(0.1);
+        let api = rt.state.cfg_snapshot.byok.clone();
+        assert!(api.gemini_free_key);
+        assert_eq!(api.gemini_keys(), ["key-one", "key-two", "key-three", "key-four"]);
+        let shown: Vec<String> = (0..=GEMINI_FALLBACKS).map(|i| gemini_key_field(&api, i).text.to_string()).collect();
+        assert_eq!(&shown[..5], ["key-one", "key-two", "key-three", "key-four", ""]);
+
+        // More keys than fields are kept, not dropped.
+        let many: Vec<String> = (0..13).map(|i| format!("k{i}")).collect();
+        let api = buadive_core::config::ByokConfig { gemini_api_key: many.join(","), ..Default::default() };
+        assert_eq!(gemini_key_field(&api, GEMINI_FALLBACKS).text.to_string(), "k9,k10,k11,k12");
+    }
+
+    #[test]
+    fn pasted_gemini_keys_fill_the_fields_in_any_layout() {
+        let key = |c: &str| format!("AIzaTest0-_{}", c.repeat(28));
+        let (a, b, c, d) = (key("a"), key("b"), key("c"), key("d"));
+        let mut state = CompanionState::preview_demo();
+        state.cfg_snapshot.provider = ProviderKind::GeminiByok;
+        state.gemini_key_edit = TextEdit::new(&a);
+        state.add_gemini_keys(&format!("# my keys\r\nGEMINI_API_KEY_FOR_PROJECT_NUMBER=\"{b}\"\r\n{c}, {a}; {d}\n"));
+        assert_eq!(state.cfg_snapshot.byok.gemini_keys(), [&a, &b, &c, &d]);
+        assert_eq!(state.gemini_key_edit.text.to_string(), a);
+        assert_eq!(state.gemini_fallback_edits[2].text.to_string(), d);
+        let status = state.byok_test_status.clone().unwrap();
+        assert!(status.0 && status.1.contains('3') && !status.1.contains("AIza"), "{status:?}");
+
+        state.add_gemini_keys("nothing useful");
+        assert!(!state.byok_test_status.clone().unwrap().0);
+        assert_eq!(state.cfg_snapshot.byok.gemini_keys().len(), 4);
+
+        let many: Vec<String> = (10..60).map(|i| format!("AIzaMany{i}{}", "x".repeat(29))).collect();
+        state.add_gemini_keys(&many.join("\n"));
+        assert!(!state.byok_test_status.clone().unwrap().0);
+        assert!(state.cfg_snapshot.byok.gemini_api_key.len() <= GEMINI_KEYS_MAX_CHARS);
+    }
+
+    #[test]
     fn martllm_preset_sets_only_the_openai_byok_endpoint() {
         let url = providers::openai::PRESETS
             .iter()
@@ -2727,6 +2914,62 @@ mod tests {
         assert!(rt.find("voice-level").is_none());
         assert!(rt.find("titlebar-kill-switch").is_none());
         assert!(!capture_state(VoiceUiState::default(), true).listening);
+    }
+
+    #[test]
+    fn timeline_keeps_history_open_during_live_updates() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let history = state.runs[0].sanitized_for_history();
+            let mut live = RunTrace::new("Open Calculator", "codex", "gpt-6-luna", "low");
+            live.command_count = 1;
+            state.live_status.running = true;
+            state.live_status.last_run_id = Some(live.run_id.clone());
+            state.live_status.goal = live.goal.clone();
+            state.sync_runs(vec![history.clone(), live.clone()]);
+            assert_eq!(state.selected_run_id.as_ref(), Some(&live.run_id));
+
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if size.0 < 800. {
+                rt.click("mobile-recent");
+                rt.frame(0.1);
+            }
+            rt.click(&format!("run-{}", history.run_id));
+            rt.frame(0.1);
+            assert!(rt.find("restored-run-note").is_some());
+
+            let event = buadive_core::TraceEvent::new(1, TraceEventKind::ToolResult, "Calculator", "Opened");
+            let event_key = format!("event-{}", event.id);
+            live.events.push(event);
+            rt.update(|s, _| s.sync_runs(vec![history, live]));
+            rt.frame(0.1);
+            assert!(rt.find("restored-run-note").is_some());
+            assert!(rt.find(&event_key).is_none());
+
+            rt.click_by_role("button", "Back to running task");
+            rt.frame(0.1);
+            assert!(rt.find(&event_key).is_some());
+            assert!(rt.find_by_role("button", "Back to running task").is_err());
+        }
+    }
+
+    #[test]
+    fn timeline_follows_a_new_command_but_not_completion() {
+        let mut state = CompanionState::preview_demo();
+        let history = state.runs[0].run_id.clone();
+        let mut run = RunTrace::new("Open Calculator", "codex", "gpt-6-luna", "low");
+        run.command_count = 1;
+        state.runs.push(run);
+        let mut runs = state.runs.clone();
+        runs[1].success = Some(true);
+        state.sync_runs(runs.clone());
+        assert_eq!(state.selected_run_id.as_ref(), Some(&history));
+
+        // The next command can finish before the next refresh.
+        runs[1].command_count += 1;
+        state.sync_runs(runs);
+        assert_eq!(state.selected_run_id.as_ref(), Some(&state.runs[1].run_id));
     }
 
     #[test]
@@ -2881,6 +3124,37 @@ mod tests {
             assert_eq!(s.cfg_snapshot.hotkeys.toggle_notch, expected);
             assert_eq!(s.hotkey_edit.text, expected);
         }
+    }
+
+    #[test]
+    fn welcome_switches_to_an_already_signed_in_provider() {
+        let mut state = CompanionState::preview_demo();
+        state.setup_page = Some(2);
+        let cfg = &mut state.cfg_snapshot;
+        cfg.add_account(ProviderKind::Codex, "Work", "saved-codex-model").unwrap();
+        let work = cfg.account_id(&ProviderKind::Codex).unwrap();
+        cfg.select_account(ProviderKind::Antigravity, None, "gemini-helium");
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+
+        assert_eq!(rt.state.cfg_snapshot.provider, ProviderKind::Antigravity);
+        assert!(rt.find_by_role("button", "Signed in  ·  Antigravity").unwrap().disabled);
+        assert!(!rt.find_by_role("button", "Use provider  ·  Codex").unwrap().disabled);
+        rt.click("welcome-codex");
+        rt.frame(0.1);
+
+        let cfg = &rt.state.cfg_snapshot;
+        assert_eq!(cfg.provider, ProviderKind::Codex);
+        assert_eq!(cfg.account_id(&ProviderKind::Codex), Some(work));
+        assert_eq!(cfg.model, "saved-codex-model");
+        assert_eq!(rt.state.setup_page, Some(2));
+        assert!(rt.find_by_role("button", "Signed in  ·  Codex").unwrap().disabled);
+        assert!(!rt.find_by_role("button", "Use provider  ·  Antigravity").unwrap().disabled);
+
+        rt.state.discovering_providers = true;
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.find_by_role("button", "Use provider  ·  Antigravity").unwrap().disabled);
     }
 
     #[test]
@@ -3208,6 +3482,33 @@ mod tests {
     }
 
     #[test]
+    fn recent_activity_can_scroll_to_and_open_the_oldest_run() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            state.runs = (1..=50)
+                .map(|i| RunTrace {
+                    run_id: i.to_string(),
+                    success: Some(true),
+                    ..RunTrace::new(format!("Run {i}"), "codex", "test", "low")
+                })
+                .collect();
+            state.selected_run_id = None;
+            state.fresh_session = true;
+
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if layout::Layout::new(size).compact {
+                rt.click("mobile-recent");
+            }
+
+            let (x, y) = rt.find("run-50").expect("newest run");
+            rt.wheel(x, y, -10_000.);
+            rt.click("run-1");
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("1"));
+        }
+    }
+
+    #[test]
     fn summary_messages_copy_selected_plain_text() {
         let mut state = CompanionState::preview_demo();
         let reply = "Files:\nα.txt\nβ.txt";
@@ -3311,6 +3612,46 @@ mod tests {
             rt.frame(0.1);
             assert!(rt.find("restored-run-summary").is_none());
             assert!(rt.find("restored-run-note").is_some());
+        }
+    }
+
+    #[test]
+    fn recent_activity_controls_remove_only_completed_runs() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let run = |id: &str, success| RunTrace {
+                run_id: id.into(), success, ..RunTrace::new(id, "test", "model", "low")
+            };
+            state.runs = vec![run("first", Some(true)), run("second", Some(false)), run("active", None)];
+            state.selected_run_id = Some("second".into());
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if layout::Layout::new(size).compact {
+                rt.click("mobile-recent");
+            }
+            assert!(rt.find("remove-run-active").is_none());
+            rt.click("remove-run-first");
+            assert!(rt.find("run-first").is_none());
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("second"));
+
+            rt.click("clear-recent");
+            rt.click("cancel-clear-recent");
+            assert!(rt.find("run-second").is_some());
+            if layout::Layout::new(size).compact {
+                rt.click("clear-recent");
+                rt.click("mobile-timeline");
+                rt.click("mobile-recent");
+                assert!(rt.find("confirm-clear-recent").is_none());
+            }
+            rt.click("clear-recent");
+            // The running task finishes while the confirmation is open.
+            rt.update(|s, _| s.runs.last_mut().unwrap().success = Some(true));
+            rt.click("confirm-clear-recent");
+            assert_eq!(rt.state.runs.len(), 1);
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("active"));
+            rt.click("remove-run-active");
+            assert!(rt.state.selected_run_id.is_none());
+            assert!(rt.find("clear-recent").is_none());
         }
     }
 }
