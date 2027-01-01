@@ -113,7 +113,7 @@ pub(crate) fn monitor_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
     })
 }
 
-pub(crate) fn escape_down() -> bool {
+pub fn escape_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 }
 }
 

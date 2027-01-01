@@ -294,7 +294,8 @@ impl ToolExecutor {
         self.execute_observed(tool, args, last_snap, cfg, true, None).await
     }
 
-    pub(crate) async fn execute_observed(
+    /// `execute`, ended early when `cancel_hub` is cancelled.
+    pub async fn execute_observed(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
@@ -1417,19 +1418,26 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     check_cancel()?;
                     if clear && !value_set {
                         send_hotkey(SELECT_ALL)?;
                         if text.is_empty() { send_hotkey("backspace")?; }
                     }
                     if !value_set && !text.is_empty() {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         check_cancel()?;
+                        #[cfg(not(target_os = "macos"))]
                         type_unicode_text(text)?;
+                        // One at a time, so Stop ends a long text part way.
+                        #[cfg(target_os = "macos")]
+                        for ch in text.chars() {
+                            check_cancel()?;
+                            type_unicode_text(ch.encode_utf8(&mut [0; 4]))?;
+                        }
                     }
                     if press_enter {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         check_cancel()?;
                         send_hotkey("enter")?;
                     }

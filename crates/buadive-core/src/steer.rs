@@ -67,7 +67,6 @@ pub struct SteerEvent {
     /// (target replacement, cancellation, or reversal). Simple additive extensions retain it.
     #[serde(default)]
     pub intent_generation: u64,
-    #[cfg(target_os = "linux")]
     /// Queue boundary for Stop, independent of plan revisions within a task.
     #[serde(skip)]
     pub queued_epoch: Option<u64>,
@@ -113,7 +112,6 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::VoicePartial,
@@ -141,7 +139,6 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::VoiceFinal,
@@ -172,7 +169,6 @@ impl SteerEvent {
             utterance: None,
             revision,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: false,
             source: SteerSource::VoiceFinal,
@@ -200,7 +196,6 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::TextPartial,
@@ -228,7 +223,6 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::TextFinal,
@@ -256,7 +250,6 @@ impl SteerEvent {
             utterance: None,
             revision: 0,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::DomChange,
@@ -284,7 +277,6 @@ impl SteerEvent {
             utterance: None,
             revision: 0,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::SystemRecovery,

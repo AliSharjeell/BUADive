@@ -14,6 +14,10 @@ mod companion;
 mod instance;
 mod mcp;
 mod notch;
+#[cfg(any(windows, target_os = "macos"))]
+mod phone_access;
+#[cfg(any(windows, target_os = "macos"))]
+mod remote;
 mod startup;
 #[cfg(target_os = "linux")]
 mod voice_route;
@@ -461,6 +465,18 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
+    #[cfg(any(windows, target_os = "macos"))]
+    let phone_access = {
+        let host = remote::Host::new(cursor.clone());
+        let access = phone_access::PhoneAccess::new(Arc::clone(&host));
+        rt.spawn(Arc::clone(&access).start());
+        rt.spawn(async move {
+            if let Err(e) = remote::serve_if_configured(&host).await {
+                tracing::error!("phone remote is off: {e:#}");
+            }
+        });
+        access
+    };
     let providers = ProviderEngine::new();
     providers.set_startup_notify(|| notch::wake());
     let watcher = UiaEventWatcher::start(
@@ -729,6 +745,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         voice: voice.clone(),
         hub,
         config: cfg,
+        #[cfg(any(windows, target_os = "macos"))]
+        phone_access,
         runtime: rt.handle().clone(),
         open_companion_signal: open_companion,
         quit_signal: quit,

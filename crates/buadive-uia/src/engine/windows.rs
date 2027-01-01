@@ -13,7 +13,7 @@ use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use windows::core::{BSTR, Interface, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED,
@@ -53,8 +53,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETTEXT,
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
+    WindowFromPoint, GA_ROOT, SMTO_ABORTIFHUNG, WM_GETTEXT,
 };
 
 /// Balances `CoInitializeEx`. Declared last in `Backend` so COM outlives every interface.
@@ -1082,6 +1083,12 @@ fn exec_scroll(
         message: format!("ScrollPattern unavailable on {}", id),
         center: Some(rect.center()),
     })
+}
+
+/// The app window a click at `(x, y)` would reach. Click-through overlays don't count.
+pub fn window_under(x: i32, y: i32) -> Option<WindowInfo> {
+    let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    (!root.0.is_null()).then(|| window_info_from_hwnd(root, false))
 }
 
 pub fn window_info_from_hwnd(hwnd: HWND, is_foreground: bool) -> WindowInfo {
