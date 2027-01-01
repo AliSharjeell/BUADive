@@ -518,6 +518,31 @@ impl AgentHarness {
         self.run_with_events(initial, cfg, pinned_hwnd, None, &mut events).await
     }
 
+    /// The control a step describes, waiting briefly for a screen that is still arriving.
+    async fn find_control(
+        &self,
+        wanted: &str,
+        pinned: Option<isize>,
+        last_snap: &mut Option<UiSnapshot>,
+    ) -> crate::resolve::Resolved {
+        use crate::resolve::Resolved;
+        let deadline = Instant::now() + Duration::from_millis(2_500);
+        loop {
+            let found = last_snap.as_ref().map_or(Resolved::Missing, |snap| crate::resolve::resolve(snap, wanted));
+            if found != Resolved::Missing || Instant::now() >= deadline || self.hub.is_cancelled() {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let fresh = match pinned {
+                Some(hwnd) => self.executor.uia.snapshot_window(hwnd, 160).await,
+                None => self.executor.uia.snapshot_foreground(160).await,
+            };
+            if let Ok(snap) = fresh {
+                *last_snap = Some(snap);
+            }
+        }
+    }
+
     pub async fn run_with_events(
         &self, mut input: SteerEvent, cfg: AppConfig, pinned_hwnd: Option<isize>,
         resume: Option<&AgentRunOutcome>, steer_rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
@@ -3861,6 +3886,8 @@ impl AgentHarness {
                         if s_act.is_consequential
                             || violates_draft_hold(&input.text, &s_act.step.tool, &s_act.step.args)
                             || blocks_automatic_reload(&input.text, &s_act.step.tool, &s_act.step.args, last_snap.as_ref()).is_some()
+                            // Found on screen only when its turn comes, and later steps wait for it.
+                            || s_act.step.args.get("find").is_some()
                             || streamed_in_turn >= chain_limit
                             || crate::plan_guard::blocks_click_for_highlight_goal(
                                 &input.text,
@@ -5217,6 +5244,26 @@ impl AgentHarness {
                         };
                         if exec_gate.already_executed(&step_key) {
                             continue;
+                        }
+                        // A step may name a control on a screen the model has not seen yet.
+                        if matches!(planned.tool.as_str(), "click" | "type_text" | "toggle" | "select" | "expand")
+                            && let Some(wanted) = planned.args.get("find").and_then(|v| v.as_str())
+                                .filter(|w| !w.trim().is_empty()).map(str::to_string)
+                        {
+                            let found = self.find_control(&wanted, pinned_hwnd, &mut last_snap).await;
+                            if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
+                            match found {
+                                crate::resolve::Resolved::Found(id) => planned.args["id"] = id.into(),
+                                other => {
+                                    let why = match other {
+                                        crate::resolve::Resolved::Ambiguous(ids) =>
+                                            format!("\"{wanted}\" fits several controls ({}); pick one by id", ids.join(", ")),
+                                        _ => format!("nothing on screen matches \"{wanted}\""),
+                                    };
+                                    batch_reports.push(format!("- {}: {why}, so it and the steps after it did not run.", planned.tool));
+                                    break;
+                                }
+                            }
                         }
                         if let Some((seq, hwnd, at)) = navigation_snapshot.take()
                             && seq + 1 == step_seq && idx + 1 == batch_len

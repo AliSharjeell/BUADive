@@ -29,6 +29,7 @@ pub mod numbers;
 pub mod observer;
 pub mod plan_guard;
 pub mod play;
+pub mod resolve;
 pub mod prepare;
 pub mod prompt;
 pub mod reflex_guard;

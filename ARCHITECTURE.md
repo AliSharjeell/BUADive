@@ -38,6 +38,12 @@ for the next actions, checks them, performs them and looks again.
    window run that way too, so drawing starts while the plan is still arriving. Every
    desktop action passes `gate.rs` (current cancel generation, never replayed) and
    `consent.rs` (confirm consequential actions by the control actually hit).
+
+   A step can name a control it has not seen, `click {"find": "Reply on Dana's message"}`.
+   `resolve.rs` matches the label, role, ordinal and row text against the screen the step
+   runs on, waiting up to 2.5 s for it to arrive, before consent sees the control. Several
+   matches or none stop the batch and go back to the planner. So one reply can carry steps
+   for screens it has not seen.
 6. `executor.rs` performs the tool, waits for the screen to settle (`settle.rs`),
    and returns what changed. The loop repeats until `done`, a stop, or a failure.
 

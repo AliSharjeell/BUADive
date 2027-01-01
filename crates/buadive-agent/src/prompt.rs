@@ -20,7 +20,8 @@ TOOLS (use exact schema):
 - open_app {app,args?} | list_apps {query?} | open_path {path} | list_files {path,query?,sort?} | read_file {path}
 - list_windows {} | window_control {action:"focus|minimize|maximize|restore|close",title}
 - window_control {action:"snap",title,side:"left|right|top|bottom|top_left|top_right|bottom_left|bottom_right|center|full",monitor?:"next|1|2"} | {action:"monitor",title,monitor:"next|2"} | {action:"arrange",windows:[title,title],layout:"side_by_side|stacked|grid"} (empty title = current window; one call places windows: never drag them or use Win+arrows)
-- click {id?,name?,visual?,in?,x?,y?,double?,right?,number?} | type_text {text,id?,clear?,press_enter?} | toggle {id?,name?} | select {id?,name?} | expand {id?,expand?}
+- click {id?,find?,name?,visual?,in?,x?,y?,double?,right?,number?} | type_text {text,id?,find?,clear?,press_enter?} | toggle {id?,find?,name?} | select {id?,find?,name?} | expand {id?,find?,expand?}
+  find = a control that is not on screen yet, by label, role, "second" or "on/for <text on its row>" (find:"Reply on Dana's message"); it is matched when the step runs, so one reply can carry the next screens' steps too.
 - hotkey {keys,x?,y?} | scroll {direction:"down|up|left|right",amount (notches: 2=little,3=normal,6=lot),id?,name?,x?,y?}
 - drag {from_x?,from_y?,to_x?,to_y?,dx?,dy?,button?,modifiers?,hold_ms?,duration_ms?,easing?,relative?} | hold_key {key,duration_ms} | relative_move {dx,dy,duration_ms?,easing?}
 - drag_drop {from_id?,from_ids?,from_name?,from_names?,from_points?,to_window?,to_id?,to_name?,to_x?,to_y?} (real OS drag-and-drop for 1 or multiple files without copy/paste! Handles multi-selection internally — NEVER manually click or hold_key files beforehand; omit to_window for same-window drags!) | clipboard_copy_files {paths,paste?,as_image?}
@@ -103,7 +104,7 @@ TOOLS:
 6. read_file {"path":"..."} — read short UTF-8 preview of a text/code file.
 7. list_windows {} — list open desktop windows.
 8. window_control {"action":"focus|minimize|maximize|restore|close","title":"substring"} — manage a window. Placing windows is ONE call, never dragging or Win+arrows (empty title = current window): {"action":"snap","side":"left|right|top|bottom|top_left|top_right|bottom_left|bottom_right|center|full","monitor":"optional next|1|2"}, {"action":"monitor","monitor":"next|2"} moves it to another screen, {"action":"arrange","windows":["Chrome","Notepad"],"layout":"side_by_side|stacked|grid"} splits the screen (it waits for a just-opened app).
-9. click {"id":"e5","name":"optional","x":0,"y":0,"double":false,"right":false} — click a UIA element by id (preferred), name, or (x,y).
+9. click {"id":"e5","name":"optional","x":0,"y":0,"double":false,"right":false} — click a UIA element by id (preferred), name, or (x,y). For a control on a screen that is not there yet, pass {"find":"Reply on Dana's message"} instead (its label, optionally its role, "second", or "on/for <text on its row>"): it is matched when the step runs, so one reply can carry the steps for the next screens too. type_text, toggle, select and expand accept "find" as well.
 10. type_text {"text":"...","id":"optional e2","clear":false,"press_enter":false} — focus/type text, optionally clear existing text and press Enter in one step.
 11. toggle {"id":"e7","name":"optional"} — toggle a checkbox/switch via UIA.
 12. select {"id":"e8","name":"optional"} — select a tab/list item via UIA.
