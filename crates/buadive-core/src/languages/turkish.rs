@@ -25,6 +25,25 @@ pub fn command(text: &str) -> Option<String> {
     }.into())
 }
 
+/// A spoken yes or no on the confirmation card. A refusal anywhere wins. An approval must be the
+/// whole phrase and not a question, so "tamam ama silme" or "olur mu?" approves nothing.
+pub fn answer(raw: &str) -> Option<bool> {
+    let folded = fold(raw);
+    let words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    const REFUSALS: [&str; 11] = [
+        "hay\u{131}r", "hayir", "iptal", "vazge\u{e7}", "yapma", "g\u{f6}nderme", "silme", "reddet", "durdur", "dur", "olmaz",
+    ];
+    if words.iter().any(|w| REFUSALS.contains(w)) {
+        return Some(false);
+    }
+    let approved = matches!(
+        words.join(" ").as_str(),
+        "evet" | "tamam" | "olur" | "onayla" | "onayl\u{131}yorum" | "izin ver" | "devam et"
+            | "evet onayla" | "evet izin ver" | "evet devam et" | "tamam devam et"
+    );
+    (approved && !raw.contains('?')).then_some(true)
+}
+
 /// The command. Turkish has no partial openings yet.
 pub fn interpret(raw: &str) -> Option<String> {
     command(raw)
@@ -40,5 +59,24 @@ mod tests {
         assert_eq!(to_english("Durdur!").as_deref(), Some("stop"));
         assert_eq!(to_english("Yeni sekme a\u{e7}.").as_deref(), Some("open a new tab"));
         assert!(command("dur yaz").is_none());
+    }
+
+    #[test]
+    fn only_a_clear_turkish_yes_approves() {
+        for text in ["Hayır.", "HAYIR", "İptal", "Tamam ama silme", "Evet, hayır"] {
+            assert_eq!(answer(text), Some(false), "{text}");
+        }
+        for text in ["Evet", "Evet, devam et.", "Tamam", "İzin ver", "Onaylıyorum"] {
+            assert_eq!(answer(text), Some(true), "{text}");
+        }
+        for text in ["", "Olur mu?", "Tamam?", "Evet ama sonra", "Yes"] {
+            assert_eq!(answer(text), None, "{text}");
+        }
+        // The confirm card asks the other languages first, so none of them may claim these.
+        for text in ["Evet", "Tamam", "Hayır", "İptal", "Devam et", "İzin ver"] {
+            assert_eq!(crate::indonesian::answer(text), None, "{text}");
+            assert_eq!(crate::romanian::answer(text), None, "{text}");
+            assert_eq!(crate::french::answer(text), None, "{text}");
+        }
     }
 }

@@ -21,7 +21,12 @@ pub(super) fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, comp
             .on_press(move |s: &mut CompanionState| s.choose_speech_model(model))
             .build(k).key(format!("speech-{}", model.file_name())));
     }
-    choices
+    let better = SpeechModel::cohere_for_memory(buadive_core::hardware::installed_memory_gib().unwrap_or(0));
+    if s.speech_model != SpeechModel::Cohere2Nano || better == SpeechModel::Cohere2Nano {
+        return choices;
+    }
+    let note = col().w_full().gap(8.).child(choices).child(field_label(&i18n::better_model_for_memory(lang, better)));
+    if compact || s.setup_page.is_some() { note.items_center() } else { note }
 }
 
 pub(super) fn language_toggle(s: &CompanionState, k: &Kit, key: &'static str) -> El {

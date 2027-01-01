@@ -15,6 +15,7 @@ pub mod speech_out;
 mod playback;
 pub use playback::play_speech;
 pub mod steerer;
+mod tiny_asr;
 pub mod vad;
 
 pub use capture::{list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};

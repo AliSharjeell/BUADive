@@ -191,6 +191,8 @@ pub struct AppDeps {
     pub quit_signal: Arc<AtomicBool>,
     pub instance: Arc<crate::instance::Instance>,
     pub new_session_signal: Arc<AtomicBool>,
+    /// Set when a settings change should move the session to a new provider conversation.
+    pub reconfigured_signal: Arc<AtomicBool>,
     pub start_in_background: bool,
 }
 
@@ -308,6 +310,10 @@ pub struct CompanionState {
     connection_note: Option<String>,
     installing: Option<u8>,
     setup_error: Option<String>,
+    /// Downloads on disk with their sizes, for their delete buttons.
+    downloads: Vec<(crate::install::storage::Downloaded, u64)>,
+    /// The download waiting for a second press before it is deleted.
+    confirm_delete: Option<crate::install::storage::Downloaded>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     speech_pack: SpeechPack,
     onejev_installing: Option<u8>,
@@ -395,6 +401,8 @@ impl CompanionState {
             connection_note: None,
             installing: None,
             setup_error: None,
+            downloads: crate::install::storage::downloaded(),
+            confirm_delete: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
             speech_pack: if crate::install::piper::directory().is_ok_and(|p| crate::install::piper::ready(&p)) {
                 SpeechPack::Ready
@@ -553,6 +561,8 @@ impl CompanionState {
             connection_note: None,
             installing: None,
             setup_error: None,
+            downloads: Vec::new(),
+            confirm_delete: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
             speech_pack: SpeechPack::Missing,
             onejev_installing: None,
@@ -847,7 +857,7 @@ impl CompanionState {
                 s.connecting = None;
                 s.logging_out = false;
                 s.set_providers(list);
-                if result.is_ok() && installed { s.reset_session(); }
+                if result.is_ok() && installed { s.reconfigure_session(); }
                 if onboarding && result.is_ok() && s.setup_page.is_some() {
                     if s.providers.iter().any(|p| p.kind == kind && p.installed) {
                         s.choose_account(kind, id);
@@ -918,6 +928,74 @@ impl CompanionState {
         self.toast = Some(i18n::speech_model_status(lang, label, installed_now));
     }
 
+    fn refresh_downloads(&mut self) {
+        if self.deps.is_some() {
+            self.downloads = crate::install::storage::downloaded();
+        }
+    }
+
+    /// Deletes a download to free disk space, after letting go of its files.
+    fn delete_download(&mut self, item: crate::install::storage::Downloaded) {
+        use crate::install::storage::Downloaded;
+        self.confirm_delete = None;
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        match item {
+            // The voice engine holds the model in use open: unload it first.
+            Downloaded::Speech(model) if model == self.speech_model => {
+                let mut off = self.cfg_snapshot.voice.clone();
+                off.enabled = false;
+                deps.voice.reload(off);
+            }
+            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+            Downloaded::ReplyVoice => self.read_replies(false),
+            _ => {}
+        }
+        let runtime = deps.runtime.clone();
+        runtime.spawn(async move {
+            if matches!(item, Downloaded::DiveVision | Downloaded::OneJev | Downloaded::Reflex) {
+                buadive_providers::shared_onejev().shutdown().await;
+                deps.harness.local_reflex.shutdown().await;
+            }
+            let result = delete_when_released(item).await;
+            handle.update(move |s, _| s.finish_delete(item, result));
+        });
+    }
+
+    fn finish_delete(&mut self, item: crate::install::storage::Downloaded, result: anyhow::Result<()>) {
+        use crate::install::storage::Downloaded;
+        let lang = self.lang();
+        self.toast = Some(match result {
+            Ok(()) => tr(lang, "Deleted from this computer").into(),
+            Err(e) => i18n::could_not_delete(lang, &format!("{e:#}")),
+        });
+        match item {
+            Downloaded::Speech(model) if model == self.speech_model => {
+                // Use a copy kept elsewhere, such as the Hugging Face cache, or offer the download again.
+                let copy = model.installed_path();
+                self.speech_installed = copy.is_some();
+                if let Some(path) = copy {
+                    self.cfg_snapshot.voice.stt_model_path = path;
+                }
+                if let Some(deps) = &self.deps {
+                    deps.voice.reload(self.cfg_snapshot.voice.clone());
+                }
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Downloaded::ReplyVoice => self.speech_pack = SpeechPack::Missing,
+            Downloaded::DiveVision | Downloaded::OneJev | Downloaded::Reflex => {
+                if buadive_providers::discover_local_reflex().model_path.is_none() {
+                    self.cfg_snapshot.local_reflex_enabled = false;
+                }
+                if !buadive_providers::discover_onejev().is_installed() {
+                    self.cfg_snapshot.onejev_enabled = false;
+                }
+                self.commit_config(true);
+            }
+            _ => {}
+        }
+        self.refresh_downloads();
+    }
+
     fn install_voice(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.installing.is_some() { return; }
@@ -949,6 +1027,7 @@ impl CompanionState {
             };
             handle.update(move |s, _| {
                 s.installing = None;
+                s.refresh_downloads();
                 match result {
                     Ok((Some(dir), _)) => {
                         crate::install::configure(&mut s.cfg_snapshot.voice, &dir, model);
@@ -969,7 +1048,7 @@ impl CompanionState {
         let next = !self.cfg_snapshot.ultra_fast_mode;
         self.cfg_snapshot.set_ultra_fast_mode(next);
         self.commit_config(true);
-        self.reset_session();
+        self.reconfigure_session();
         if next {
             let missing_mb = crate::install::ultra_fast_missing_mb();
             let runtime_missing = buadive_providers::discover_dive_vision().server_exe.is_none();
@@ -1005,6 +1084,7 @@ impl CompanionState {
             }
             handle.update(move |s, _| {
                 s.reflex_installing = None;
+                s.refresh_downloads();
                 match result {
                     Ok(_) => {
                         s.cfg_snapshot.local_reflex_enabled = true;
@@ -1043,6 +1123,7 @@ impl CompanionState {
             }
             handle.update(move |s, _| {
                 s.ultra_fast_installing = None;
+                s.refresh_downloads();
                 match result {
                     Ok(_) => {
                         if enable_local_models {
@@ -1091,12 +1172,15 @@ impl CompanionState {
                     handle.update(move |s, _| s.speech_pack = SpeechPack::Installing(percent));
                 }).await
             }.await;
-            handle.update(move |s, _| match result {
-                Ok(()) => {
-                    s.speech_pack = SpeechPack::Ready;
-                    s.read_replies(true);
+            handle.update(move |s, _| {
+                s.refresh_downloads();
+                match result {
+                    Ok(()) => {
+                        s.speech_pack = SpeechPack::Ready;
+                        s.read_replies(true);
+                    }
+                    Err(e) => s.speech_pack = SpeechPack::Failed(format!("{e:#}")),
                 }
-                Err(e) => s.speech_pack = SpeechPack::Failed(format!("{e:#}")),
             });
         });
     }
@@ -1115,6 +1199,7 @@ impl CompanionState {
             .await;
             handle.update(move |s, _| {
                 s.onejev_installing = None;
+                s.refresh_downloads();
                 match result {
                     Ok(_) => {
                         s.cfg_snapshot.onejev_enabled = true;
@@ -1701,6 +1786,19 @@ fn style_for_text(label: &str, size: f32, weight: f32) -> TextStyle {
     }
 }
 
+/// Retries while whatever had the files open lets go: Windows refuses to delete an open file.
+async fn delete_when_released(item: crate::install::storage::Downloaded) -> anyhow::Result<()> {
+    let mut attempt = 0;
+    loop {
+        let result = tokio::task::spawn_blocking(move || crate::install::storage::delete(item)).await?;
+        attempt += 1;
+        if result.is_ok() || attempt == 20 {
+            return result;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 fn section_card(title: &str, content: El) -> El {
     col().w_full().gap(13.).px(19.).py(18.).radius(14.)
         .fill(bg_surface()).border(1., border_subtle())
@@ -2030,7 +2128,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         if old.signed_in == fresh.signed_in && old.account_email == fresh.account_email {return;}
                         *old = fresh;
                         s.connection_note = None;
-                        s.reset_session();
+                        s.reconfigure_session();
                         if let Some(deps) = &s.deps {
                             let engine = deps.harness.providers.for_account(id);
                             deps.runtime.spawn(async move { engine.disconnect(&kind).await; });
@@ -2100,7 +2198,10 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     if open_req { pulse_handle.open(); }
                     if (running || listening) && !was_active { crate::notch::wake(); }
                     let pulse_voice = pulse_deps.companion_voice();
-                    let next = (pulse_voice.ready, pulse_voice.listening, pulse_voice.monitoring, pulse_voice.last_error.clone());
+                    // The status text and load count too: a reload can end in the same state it started in,
+                    // and leaving either out left the UI on "Checking speech files…" (#97).
+                    let next = (pulse_voice.ready, pulse_voice.listening, pulse_voice.monitoring, pulse_voice.last_error.clone(),
+                        pulse_voice.backend_label.clone(), pulse_voice.revision);
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     if voice_changed { crate::notch::wake(); }
                     voice_state = Some(next);
@@ -3086,6 +3187,14 @@ mod tests {
         assert!(rt.find_by_role("button", "নতুন সেশন").is_ok());
         assert!(rt.find_by_role("button", "টাইমলাইন").is_ok());
         assert!(rt.find_by_role("button", "সেটিংস").is_ok());
+
+        rt.try_click_by_role_in("seg-ui-language", "radio", "Türkçe")
+            .expect("Turkish option in Controls language toggle");
+        rt.frame(0.1);
+        assert_eq!(rt.state.cfg_snapshot.ui_language, UiLanguage::Turkish);
+        assert!(rt.find_by_role("button", "Yeni oturum").is_ok());
+        assert!(rt.find_by_role("button", "Zaman çizelgesi").is_ok());
+        assert!(rt.find_by_role("button", "Ayarlar").is_ok());
 
         rt.try_click_by_role_in("seg-ui-language", "radio", "English")
             .expect("English option in Controls language toggle");

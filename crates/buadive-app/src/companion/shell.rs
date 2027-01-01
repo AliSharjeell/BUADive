@@ -154,6 +154,8 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
             s.tab = ActiveTab::Timeline;
             if let Some(d) = &s.deps {
                 d.new_session_signal.store(true, Ordering::SeqCst);
+                // Dropped now too, so a relaunch before the next command does not bring it back.
+                d.harness.forget_session();
             }
             s.fresh_session = true;
             s.details = false;

@@ -294,6 +294,11 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
     perform_click(x, y, false, false)
 }
 
+/// The Dock is not clicked through by mistake here; see the Windows version.
+pub fn shell_covering(_window: isize, _x: i32, _y: i32) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
 /// Clicks at `(x, y)`, then returns the pointer to where the user left it.
 pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
     let hit = check_target(window, x, y)?;

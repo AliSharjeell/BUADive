@@ -100,10 +100,14 @@ impl SessionPreparer {
             {
                 return Some(cached);
             }
-            let snap = uia.snapshot_foreground(90).await.ok();
+            let snap = uia
+                .snapshot_foreground(crate::executor::VIEW_NODES)
+                .await
+                .ok();
             if hub.is_cancelled() || intent != hub.intent_generation() {
                 return None;
             }
+            
             if let Some(ref s) = snap {
                 self.store_snapshot(s.clone(), ticket);
             }

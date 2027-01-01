@@ -78,6 +78,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         SpeechModel::GigaAm => "Russian + English, runs locally",
         SpeechModel::Qwen3Asr => "Chinese, Indonesian + English, runs locally",
         SpeechModel::WhisperUrdu => "Urdu (Pakistan), runs locally",
+        SpeechModel::WhisperSindhi => "Sindhi (Pakistan), runs locally",
         SpeechModel::IndicFlexBengali => {
             "Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat. Bengali, native script."
         }
@@ -85,8 +86,20 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         SpeechModel::WhisperBengali => "Bengali (Bangladesh), runs locally",
         SpeechModel::ParakeetUltra => "Romanian + 24 European languages, runs locally",
         SpeechModel::Moonshine => "Legacy English model (retired — Cohere 2 Nano recommended)",
+        SpeechModel::TinyAsrEnglish => "English with Telegram's TinyASR, small and fast on any CPU",
+        SpeechModel::TinyAsrBengali => "Bengali with Telegram's TinyASR, small and fast on any CPU",
+        SpeechModel::TinyAsrTurkish => "Turkish (Türkçe) with Telegram's TinyASR, small and fast on any CPU",
     };
     tr(lang, en)
+}
+
+/// Says a larger, more accurate speech model fits this computer.
+pub fn better_model_for_memory(lang: UiLanguage, model: SpeechModel) -> String {
+    t(
+        lang,
+        "This computer has the memory for {model}, which makes fewer mistakes than Nano.",
+        &[("model", speech_display_name(lang, model))],
+    )
 }
 
 /// Localized model + reasoning effort label (e.g. `"Gemini Helium · Low"` / `"Gemini Helium · 低"`).
@@ -447,6 +460,14 @@ pub fn install_cohere_btn(lang: UiLanguage, mb: u64) -> String {
         "Install Cohere 2 Nano  ·  {mb} MB",
         &[("mb", mb.as_str())],
     )
+}
+
+pub fn confirm_delete(lang: UiLanguage, name: &str, size: &str) -> String {
+    t(lang, "Delete {name} ({size}) from this computer?", &[("name", name), ("size", size)])
+}
+
+pub fn could_not_delete(lang: UiLanguage, error: &str) -> String {
+    t(lang, "Could not delete it: {error}", &[("error", error)])
 }
 
 pub fn retry_model_download(lang: UiLanguage, model: &str) -> String {

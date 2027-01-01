@@ -33,6 +33,7 @@ pub mod prompt;
 pub mod reflex_guard;
 pub mod sandbox;
 pub mod settle;
+pub mod stream_shadow;
 pub mod task_record;
 pub mod thought_spec;
 pub mod tictactoe;
@@ -49,4 +50,5 @@ pub use sandbox::{
 };
 pub use task_record::TaskRecord;
 
+mod session_chain;
 mod session_recall;

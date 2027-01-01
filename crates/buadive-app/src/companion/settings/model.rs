@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::install::storage::Downloaded;
 
 pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let lang = s.lang();
@@ -42,6 +43,8 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
             .border_sides([0., 0., 2., 0.], if active { accent() } else { Color::TRANSPARENT })
             .on_press(move |s: &mut CompanionState| {
                 s.settings_page = idx;
+                s.confirm_delete = None;
+                s.refresh_downloads();
                 #[cfg(target_os = "macos")]
                 if idx == 5 && s.deps.is_some() { s.permissions = super::permissions::Permissions::check(); }
             })
@@ -51,6 +54,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
     let mut overlays = Vec::new();
     let page = match s.settings_page {
             1 => col().w_full().gap(16.).child(super::voice::voice_settings(s, k, stack, &mut overlays)).child(super::super::welcome::voice_setup(s,k))
+                .children(super::storage::downloads_card(s, k, |item| matches!(item, Downloaded::Speech(_) | Downloaded::ReplyVoice), stack))
                 .child(Button::new(tr(lang, "Review setup")).variant(ButtonVariant::GhostMuted)
                     .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
                     .build(k).key("review-setup")),
@@ -228,7 +232,7 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.cli_isolation = !s.cfg_snapshot.cli_isolation;
                     s.commit_config(true);
-                    s.reset_session();
+                    s.reconfigure_session();
                 },
                 k,
             ));
@@ -621,6 +625,9 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
         .child(active_card)
         .child(section_card(tr(lang, "Execution"), execution))
         .child(section_card(tr(lang, "Local models"), local_models))
+        .children(super::storage::downloads_card(s, k, |item| {
+            matches!(item, Downloaded::DiveVision | Downloaded::OneJev | Downloaded::Reflex)
+        }, stack))
 }
 
 pub(super) fn ultra_fast_card(

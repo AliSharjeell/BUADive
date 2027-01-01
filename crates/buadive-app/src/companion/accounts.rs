@@ -10,9 +10,11 @@ fn supports_accounts(kind: &ProviderKind) -> bool {
 }
 
 impl CompanionState {
-    pub(super) fn reset_session(&self) {
+    /// Moves the session to a new provider conversation on the next command, with its
+    /// context handed over. Only "New session" and "Clear memory" drop the session.
+    pub(super) fn reconfigure_session(&self) {
         if let Some(deps) = &self.deps {
-            deps.new_session_signal.store(true, Ordering::SeqCst);
+            deps.reconfigured_signal.store(true, Ordering::SeqCst);
         }
     }
 
@@ -48,7 +50,7 @@ impl CompanionState {
             .select_account(kind.clone(), id, &fallback);
         self.reload_account();
         if changed {
-            self.reset_session();
+            self.reconfigure_session();
             self.refresh_account(&kind);
         } else if self
             .providers
@@ -90,7 +92,7 @@ impl CompanionState {
         }
         fill(self.cfg_snapshot.api_mut());
         self.reload_account();
-        self.reset_session();
+        self.reconfigure_session();
         self.refresh_account(&kind);
         Ok(())
     }
@@ -119,7 +121,7 @@ impl CompanionState {
         }
         self.account_name = TextEdit::new("");
         self.reload_account();
-        self.reset_session();
+        self.reconfigure_session();
         self.refresh_account(&kind);
         let lang = self.lang();
         if kind.is_byok() {
@@ -161,7 +163,7 @@ impl CompanionState {
                 .unwrap_or_default();
         }
         self.reload_account();
-        self.reset_session();
+        self.reconfigure_session();
         self.refresh_account(&kind);
     }
 }

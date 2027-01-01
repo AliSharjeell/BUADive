@@ -36,6 +36,7 @@ reqwest.workspace = true
 ring = "0.17"
 semver = "1"
 sha2 = "0.10"
+flate2 = "1"
 zip = { version = "6", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
