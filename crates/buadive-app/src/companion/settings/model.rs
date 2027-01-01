@@ -186,6 +186,9 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
         .open_state(&s.model_picker, |s: &mut CompanionState| &mut s.model_picker)
         .on_choose(move |s: &mut CompanionState, value, _| {
             let Some(model) = provider_models.iter().find(|m| m.id == value) else { return };
+            if s.cfg_snapshot.model != model.id {
+                s.reset_byok_test();
+            }
             s.cfg_snapshot.model = model.id.clone();
             s.model_edit = TextEdit::new(&model.id);
             let effort = s.cfg_snapshot.reasoning_effort;
@@ -565,6 +568,7 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                                 TextInput::new(&s.model_edit)
                                     .width(None)
                                     .on_edit(|s: &mut CompanionState| &mut s.model_edit)
+                                    .on_change(|s: &mut CompanionState, _| s.reset_byok_test())
                                     .on_blur(|s: &mut CompanionState, _| {
                                         s.commit_config(true);
                                         s.prewarm_selected_provider();

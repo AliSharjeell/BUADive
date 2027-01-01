@@ -32,7 +32,7 @@ impl CompanionState {
         self.remove_confirm = false;
         self.signout_confirm = None;
         self.connection_note = None;
-        self.byok_test_status = None;
+        self.reset_byok_test();
         self.adding_account = None;
         self.commit_config(true);
     }
