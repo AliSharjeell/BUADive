@@ -39,6 +39,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("BUA Dive · Click to toggle the mic · Right-click to open or quit", "BUA Dive · 点击切换麦克风 · 右键打开或退出"),
     ("BUA Dive — Confirm", "BUA Dive — 操作确认"),
     ("Back", "返回"),
+    ("Back to running task", "返回运行中的任务"),
     ("Bengali", "孟加拉语"),
     ("Bengali (Bangladesh), runs locally", "孟加拉语，本地离线运行"),
     ("Bengali with Telegram's TinyASR, small and fast on any CPU", "用 Telegram 的 TinyASR 识别孟加拉语，体积小，任何 CPU 都很快"),

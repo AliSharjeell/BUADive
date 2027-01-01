@@ -747,10 +747,8 @@ impl CompanionState {
     fn sync_from_live(&mut self) {
         let Some(ref deps) = self.deps else { return };
         let lang = self.lang();
-        let prior = self.runs.last().map(|r| r.run_id.clone());
         self.live_status = deps.harness.status();
         self.voice_ui = deps.companion_voice();
-        self.runs = deps.harness.traces.runs();
         self.active_lens_label = deps.harness.lens.current().map(|sel| {
             let win = if sel.window_title.is_empty() {
                 tr(lang, "selected region").to_string()
@@ -759,14 +757,22 @@ impl CompanionState {
             };
             format!("Dive Lens ({:?}) · {}", sel.mode, win)
         });
-        if self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
+        self.sync_runs(deps.harness.traces.runs());
+    }
+
+    fn sync_runs(&mut self, runs: Vec<RunTrace>) {
+        let previous = self.runs.last();
+        let latest = runs.last();
+        let new_run = previous.map(|r| &r.run_id) != latest.map(|r| &r.run_id);
+        if new_run {
             self.fresh_session = false;
         }
-        if self.selected_run_id.is_none() || self.live_status.running || self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
-            if let Some(last) = self.runs.last() {
-                self.selected_run_id = Some(last.run_id.clone());
-            }
+        // A follow-up reuses the run ID. Batched updates can skip the idle state between commands.
+        let follow_up = previous.zip(latest).is_some_and(|(old, new)| new.command_count > old.command_count);
+        if new_run || follow_up || self.selected_run_id.is_none() {
+            self.selected_run_id = latest.map(|r| r.run_id.clone());
         }
+        self.runs = runs;
     }
 
     fn copy_text(&mut self, payload: &str, label: &str) {
@@ -2727,6 +2733,62 @@ mod tests {
         assert!(rt.find("voice-level").is_none());
         assert!(rt.find("titlebar-kill-switch").is_none());
         assert!(!capture_state(VoiceUiState::default(), true).listening);
+    }
+
+    #[test]
+    fn timeline_keeps_history_open_during_live_updates() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let history = state.runs[0].sanitized_for_history();
+            let mut live = RunTrace::new("Open Calculator", "codex", "gpt-6-luna", "low");
+            live.command_count = 1;
+            state.live_status.running = true;
+            state.live_status.last_run_id = Some(live.run_id.clone());
+            state.live_status.goal = live.goal.clone();
+            state.sync_runs(vec![history.clone(), live.clone()]);
+            assert_eq!(state.selected_run_id.as_ref(), Some(&live.run_id));
+
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if size.0 < 800. {
+                rt.click("mobile-recent");
+                rt.frame(0.1);
+            }
+            rt.click(&format!("run-{}", history.run_id));
+            rt.frame(0.1);
+            assert!(rt.find("restored-run-note").is_some());
+
+            let event = buadive_core::TraceEvent::new(1, TraceEventKind::ToolResult, "Calculator", "Opened");
+            let event_key = format!("event-{}", event.id);
+            live.events.push(event);
+            rt.update(|s, _| s.sync_runs(vec![history, live]));
+            rt.frame(0.1);
+            assert!(rt.find("restored-run-note").is_some());
+            assert!(rt.find(&event_key).is_none());
+
+            rt.click_by_role("button", "Back to running task");
+            rt.frame(0.1);
+            assert!(rt.find(&event_key).is_some());
+            assert!(rt.find_by_role("button", "Back to running task").is_err());
+        }
+    }
+
+    #[test]
+    fn timeline_follows_a_new_command_but_not_completion() {
+        let mut state = CompanionState::preview_demo();
+        let history = state.runs[0].run_id.clone();
+        let mut run = RunTrace::new("Open Calculator", "codex", "gpt-6-luna", "low");
+        run.command_count = 1;
+        state.runs.push(run);
+        let mut runs = state.runs.clone();
+        runs[1].success = Some(true);
+        state.sync_runs(runs.clone());
+        assert_eq!(state.selected_run_id.as_ref(), Some(&history));
+
+        // The next command can finish before the next refresh.
+        runs[1].command_count += 1;
+        state.sync_runs(runs);
+        assert_eq!(state.selected_run_id.as_ref(), Some(&state.runs[1].run_id));
     }
 
     #[test]

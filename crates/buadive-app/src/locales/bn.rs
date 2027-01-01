@@ -39,6 +39,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("BUA Dive · Click to toggle the mic · Right-click to open or quit", "BUA Dive · মাইক টগল করতে ক্লিক করুন · খুলতে বা বন্ধ করতে রাইট-ক্লিক করুন"),
     ("BUA Dive — Confirm", "BUA Dive — নিশ্চিত করুন"),
     ("Back", "পেছনে"),
+    ("Back to running task", "চলমান কাজে ফিরুন"),
     ("Bengali", "বাংলা"),
     ("Bengali (Bangladesh), runs locally", "বাংলা (বাংলাদেশ), লোকালি চলে"),
     ("Bengali with Telegram's TinyASR, small and fast on any CPU", "Telegram-এর TinyASR দিয়ে বাংলা, ছোট এবং যেকোনো CPU-তে দ্রুত"),
