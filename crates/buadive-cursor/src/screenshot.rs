@@ -244,6 +244,18 @@ pub fn capture_raw_bgra_frame(
     })
 }
 
+/// Part of the screen scaled to exactly `out_w` x `out_h` BGRA pixels, without smoothing, so
+/// colours stay exact. For loops that read the same region many times a second.
+pub fn capture_region_bgra(
+    (left, top, width, height): (i32, i32, i32, i32),
+    (out_w, out_h): (i32, i32),
+) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    return platform::capture_stretched(None, left, top, width, height, out_w, out_h, false);
+    #[cfg(not(windows))]
+    return capture_scaled_bgra(None, left, top, width, height, out_w, out_h);
+}
+
 /// Ultra-fast pure-Rust screenshot (96p / 144p / 240p / 360p / 480p / 720p JPEG).
 pub fn capture_screenshot(
     resolution: ScreenResolution,

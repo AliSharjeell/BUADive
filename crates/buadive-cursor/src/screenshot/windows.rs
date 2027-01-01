@@ -64,6 +64,21 @@ pub(crate) fn capture_scaled_bgra(
     out_w: i32,
     out_h: i32,
 ) -> Result<Vec<u8>> {
+    // Smoothing costs a frame on large captures; only fine text needs it.
+    capture_stretched(target_hwnd, left, top, width, height, out_w, out_h, out_h > 360)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capture_stretched(
+    target_hwnd: Option<isize>,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    out_w: i32,
+    out_h: i32,
+    smooth: bool,
+) -> Result<Vec<u8>> {
     let target_hwnd = target_hwnd.map(as_hwnd);
     unsafe {
         let screen_dc = GetDC(None);
@@ -86,11 +101,11 @@ pub(crate) fn capture_scaled_bgra(
         let old_dst = SelectObject(dst_dc, dst_bmp);
         // Use fast COLORONCOLOR up to 360p (5-8x faster than HALFTONE CPU resampling on 4K displays!)
         // and reserve HALFTONE for fine-text 480p / 720p captures.
-        if out_h <= 360 {
-            SetStretchBltMode(dst_dc, COLORONCOLOR);
-        } else {
+        if smooth {
             SetStretchBltMode(dst_dc, HALFTONE);
             let _ = SetBrushOrgEx(dst_dc, 0, 0, None);
+        } else {
+            SetStretchBltMode(dst_dc, COLORONCOLOR);
         }
 
         let mut captured = false;

@@ -8217,6 +8217,11 @@ fn violates_draft_hold(goal: &str, tool: &str, args: &serde_json::Value) -> bool
         "hotkey" | "press" | "key" | "press_key" | "keypress" | "hold_key" =>
             crate::executor::extract_hotkey_string(args).split('+')
                 .any(|key| matches!(key.trim().to_ascii_lowercase().as_str(), "enter" | "return")),
+        // A script names its keys in quotes.
+        "play" => args["script"].as_str().is_some_and(|s| {
+            let s = s.to_ascii_lowercase();
+            ["\"enter\"", "\"return\""].iter().any(|key| s.contains(key))
+        }),
         "type_text" | "set_value" => {
             let body = args["text"].as_str().or_else(|| args["value"].as_str()).unwrap_or("");
             args["press_enter"].as_bool() == Some(true)

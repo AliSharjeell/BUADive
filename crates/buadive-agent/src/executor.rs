@@ -174,6 +174,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "drag" => "Dragging",
         "drag_drop" => "Dragging and dropping",
         "hold_key" => "Holding key",
+        "play" => "Playing",
         "relative_move" => "Moving pointer",
         "clipboard_copy_files" => "Copying files",
         "clipboard_read" => "Reading clipboard",
@@ -1755,6 +1756,50 @@ impl ToolExecutor {
                 }
                 let held_ms = res?;
                 output = format!("Held '{}' for {}ms and released cleanly.", key, held_ms);
+                need_dom_refresh = true;
+                settle_ms = 20;
+            }
+
+            "play" => {
+                let script = args.get("script").and_then(Value::as_str).unwrap_or("").trim();
+                anyhow::ensure!(!script.is_empty(), "play requires a non-empty 'script'");
+                let seconds = args.get("seconds").and_then(Value::as_u64).unwrap_or(20).clamp(1, 90);
+                let area = *self.last_shot.lock();
+                let report = crate::play::on_desktop(
+                    script.to_string(),
+                    seconds,
+                    area,
+                    last_snap,
+                    !independent,
+                    cancel_hub.clone(),
+                )
+                .await?;
+                summary = format!("Played {:.0}s", report.elapsed.as_secs_f64());
+                output = report.to_string();
+                // The game as play left it, so the model judges it without another step.
+                let resolution = if area.is_some_and(|a| a.img_height > 480) { ScreenResolution::P720 } else { ScreenResolution::P480 };
+                let region = area.map(|a| ScreenshotScope::Region { left: a.orig_left, top: a.orig_top, width: a.orig_width, height: a.orig_height });
+                if let Some(Ok(shot)) = region.map(|region| capture_screenshot(resolution, region, &[])) {
+                    *self.last_shot.lock() = Some(ShotTransform {
+                        orig_left: shot.orig_left,
+                        orig_top: shot.orig_top,
+                        orig_width: shot.orig_width,
+                        orig_height: shot.orig_height,
+                        img_width: shot.img_width as i32,
+                        img_height: shot.img_height as i32,
+                    });
+                    output.push_str(&format!("\nThe picture ({}x{}) is the game now; play uses its pixels.", shot.img_width, shot.img_height));
+                    image_meta = Some(ExecutedImageMeta {
+                        #[cfg(target_os = "linux")]
+                        progress_frame: shot.progress_frame,
+                        width: shot.img_width,
+                        height: shot.img_height,
+                        encode_ms: 0,
+                        encoded_bytes: shot.base64_data.len() as u64,
+                        is_snippet: false,
+                    });
+                    attached_image = Some(ChatImage { mime_type: shot.mime_type, base64_data: shot.base64_data });
+                }
                 need_dom_refresh = true;
                 settle_ms = 20;
             }

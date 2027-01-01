@@ -151,6 +151,16 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Presses or releases one key without waiting, tracked so Stop releases it. For a loop that
+/// times its own holds; checking focus is the caller's job.
+pub fn set_key(key: &str, down: bool) -> Result<()> {
+    let parts = split_combo(key)?;
+    let [name] = parts.as_slice() else {
+        return Err(anyhow!("'{key}' is not a single key"));
+    };
+    platform::set_key(name, down)
+}
+
 /// Physical pointer position on the desktop.
 pub fn cursor_pos() -> Option<(i32, i32)> {
     platform::cursor_pos()

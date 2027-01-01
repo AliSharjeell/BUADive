@@ -65,6 +65,19 @@ Switch with switch_tab(target:"whatsapp",fallback_url:"https://web.whatsapp.com/
 const ADDENDUM_GAMES: &str = r#"[APP GUIDE: TIMED GAMES]
 Zero preamble, minimal tokens! Krillion: [type_text(id,text,press_enter:true), wait(wait_for_button:"DESCEND ▼|SURFACE ▲",ms:7500), click(one_of:"DESCEND ▼|SURFACE ▲"), wait(wait_for:"Your answer|Come back tomorrow|Share results",ms:6500)]. Chess: [click(from), click(to), wait(until_change:true,ms:3500)]; verify checkmate before reporting winner."#;
 
+/// For moving and timed games, where a model call per move is far too slow.
+const ADDENDUM_PLAY: &str = r#"[APP GUIDE: REAL-TIME GAMES]
+A model call per move is far too slow for a moving or timed game. Call play {"script":"...","seconds":30}: the script runs on this PC about 60 times a second on the game picture. Its coordinates are the pixels of the newest screenshot you were sent (take a 480p one first if you have none). If the game waits for a key or click to start or restart, send it from inside the script after look(): anything sent before play runs plays on with nobody watching. A click that only gives the game the focus is fine first.
+The script is Rhai (Rust-like: let, if, while, loop, for i in 0..n, arrays, #{maps}, fn; a fn sees only its parameters). Colours are 0xRRGGBB.
+- look() next frame; width() height(); color(x,y); near(a,b[,tol])
+- count(c,x,y,w,h[,tol]) pixels of colour c; other(c,x,y,w,h[,tol]) pixels not c, for obstacles on a plain background
+- find(c,x,y,w,h[,tol]) and find_other(...) give patches [#{x,y,w,h,n}], largest first, x,y = centre
+- changed(x,y,w,h) and moved(x,y,w,h): what moved since the last look()
+- grid(x,y,w,h,cols,rows): rows of cell colours, for boards
+- tap(key[,ms]) press(key) release(key) click(x,y) hover(x,y) drag(x1,y1,x2,y2,ms); keys left right up down space enter shift a-z 0-9
+- sleep(ms) now() print(x) done(why)
+Loop on look(). Keep state (positions, speed) and act ahead of time rather than late; for board games search for the best move each turn. Check on the next frame that your own move took, call done() when the game ends, and print what you need to know. You get that back with a picture of the game as play left it: judge from it, do not wait on a finished game, and if it lost, fix the script and play again."#;
+
 /// Ultra-compact, high-signal system prompt tuned so even lightweight fast models
 /// (`Gemini Helium Low`) execute real Windows desktop tasks accurately in minimal turns.
 const SYSTEM_PROMPT: &str = r#"You are BUADive-Computer, an ultra-fast native Windows desktop automation agent.
@@ -234,6 +247,16 @@ You control the desktop through JSON steps. read_page {find?} returns the page's
 
 #[cfg(windows)]
 #[test]
+fn real_time_games_get_the_play_tool() {
+    for (title, goal) in [("Dinosaur Game", "play it"), ("", "play snake and get 10 points"), ("Connect 4", "beat it")] {
+        assert!(lazy_app_addendum("chrome.exe", title, goal).contains("play {"), "{title} {goal}");
+    }
+    for goal in ["claim the refund", "play some jazz on spotify", "open my emails"] {
+        assert!(!lazy_app_addendum("chrome.exe", "", goal).contains("play {"), "{goal}");
+    }
+}
+
+#[test]
 fn both_planners_know_start_search() {
     for prompt in [core_system_prompt(), system_prompt()] {
         assert!(prompt.contains(r#"hotkey {"keys":"win"}"#));
@@ -281,10 +304,25 @@ pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String
     if hay.contains("whatsapp") {
         parts.push(ADDENDUM_WHATSAPP);
     }
-    if hay.contains("krillion") || hay.contains("chess") || hay.contains("tetris") || hay.contains("falling") {
+    if hay.contains("krillion") || hay.contains("chess") {
         parts.push(ADDENDUM_GAMES);
     }
+    if real_time_game(&hay) {
+        parts.push(ADDENDUM_PLAY);
+    }
     parts.join("\n")
+}
+
+/// Whole words only, so "claim" is not "aim".
+fn real_time_game(hay: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "game", "games", "aim", "aimlab", "aimlabs", "aimtrainer", "snake", "tetris", "tetrio", "falling", "dino",
+        "trex", "bubble", "nibbles", "pingus", "quadrapassel", "2048", "flappy", "pong", "breakout", "reaction",
+        "surfers", "minesweeper", "arcade", "whack", "doodle",
+    ];
+    const PHRASES: &[&str] = &["connect 4", "connect four", "t-rex", "fruit ninja", "geometry dash"];
+    hay.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
+        || PHRASES.iter().any(|phrase| hay.contains(phrase))
 }
 
 pub fn controls_prompt() -> &'static str {

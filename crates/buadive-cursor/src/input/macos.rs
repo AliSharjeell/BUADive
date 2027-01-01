@@ -377,6 +377,21 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     Ok(())
 }
 
+pub(super) fn set_key(key: &str, down: bool) -> Result<()> {
+    let &[code] = parse_keys(key)?.as_slice() else {
+        bail!("unknown key '{key}'");
+    };
+    let flags = if down {
+        require_access()?;
+        track_key_down(code);
+        modifier_flag(code).unwrap_or(CGEventFlags(0))
+    } else {
+        untrack_key(code);
+        CGEventFlags(0)
+    };
+    key_event(code, down, flags)
+}
+
 /// Holds a key combination for `duration_ms`, clamped to 20..=5000. Returns the time held.
 pub fn hold_key<F: Fn() -> bool>(window: isize, combo: &str, duration_ms: u64, cancelled: F) -> Result<u64> {
     let keys = parse_keys(combo)?;

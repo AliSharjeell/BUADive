@@ -579,6 +579,7 @@ pub fn is_allowed_tool(tool: &str) -> bool {
             | "drag"
             | "drag_drop"
             | "hold_key"
+            | "play"
             | "relative_move"
             | "clipboard_copy_files"
             | "clipboard_read"
@@ -647,6 +648,11 @@ pub fn validate_tool_schema(tool: &str, args: &Value) -> Result<(), String> {
         "app_control" => {
             if args.get("action").and_then(|v| v.as_str()).and_then(buadive_core::AppCommand::from_id).is_none() {
                 return Err("app_control requires action stop_listening, hide_notch, show_notch or open_window".into());
+            }
+        }
+        "play" => {
+            if args.get("script").and_then(|v| v.as_str()).is_none_or(|s| s.trim().is_empty()) {
+                return Err("play requires non-empty 'script'".into());
             }
         }
         "hold_key" => {

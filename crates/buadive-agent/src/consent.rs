@@ -102,6 +102,8 @@ pub(crate) fn approval_label(
         }
         "drag_drop" => None,
         "window_control" | "focus_window" => None,
+        // Presses only game keys, never a send, buy or delete button, and stops with the window.
+        "play" => None,
         // Default-deny any unrecognized/future tool (#62).
         other => Some(format!("run tool '{other}'")),
     }

@@ -563,6 +563,18 @@ pub(super) fn release(keys: &[u16], buttons: &[MouseButton]) {
     let _ = send_inputs_raw(&inputs);
 }
 
+pub(super) fn set_key(key: &str, down: bool) -> Result<()> {
+    let vk = parse_vk(key).ok_or_else(|| anyhow!("unknown key '{key}'"))?;
+    if down {
+        super::ensure_not_confirm_dialog(0)?;
+        track_key_down(vk.0);
+    } else {
+        untrack_key(vk.0);
+    }
+    // A release must get through even if a confirm dialog has just opened.
+    send_inputs_raw(&[vk_input(vk, !down)])
+}
+
 /// Bounded keyboard hold gesture (`duration_ms` clamped to `20..=5000` ms) with tracked
 /// emergency release on completion, cancellation, focus loss, timeout, or error (DIVE2.md §Desktop).
 pub fn hold_key<F: Fn() -> bool>(

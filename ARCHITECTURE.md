@@ -49,6 +49,15 @@ Games, video and canvas pages have no controls to read. The harness finds the pi
 (`media_region`), sends frames of just that region, and caps waits at 3 seconds,
 because a game does not wait for the model.
 
+A model call per move is far too slow for a moving or timed game, so the planner writes a
+short [Rhai](https://rhai.rs) script once and `play` (`play.rs`) runs it on the game
+picture about 60 times a second. It reads pixels (colour patches, board cells, what moved)
+and presses game keys or the mouse, in the coordinates of the newest screenshot. It cannot
+press Ctrl, Alt, Windows or Escape, or click a send, buy or delete button. It ends on Stop,
+when the window loses focus, when the picture stops changing or at its time limit, and
+returns its report with the final picture. There are no per-game solvers: the script is
+the model's.
+
 ## Models
 
 `ProviderEngine` (`buadive-providers/src/engine.rs`) keeps one warm client per provider:
