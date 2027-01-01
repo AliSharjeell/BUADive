@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 /// Notes written when a full conversation is replaced, oldest first.
 const SESSION_SUMMARIES: &str = "session-summaries.md";
@@ -275,7 +276,7 @@ impl MemoryStore {
         };
         let mut kept = Vec::new();
         let mut used = 0usize;
-        for (heading, body) in split_markdown_blocks(&scratch).into_iter().rev() {
+        for (heading, body) in split_markdown_blocks(&scratch, false).into_iter().rev() {
             if !heading.starts_with("## ") || updated_epoch(&body).is_none_or(|at| at < since) {
                 continue;
             }
@@ -340,7 +341,7 @@ impl MemoryStore {
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            let blocks = split_markdown_blocks(&content);
+            let blocks = split_markdown_blocks(&content, file == "session-log.md");
             let count = blocks.len().max(1) as f64;
             for (idx, (heading, body)) in blocks.into_iter().enumerate() {
                 let text = format!("{}\n{}", heading, body).trim().to_string();
@@ -593,7 +594,7 @@ impl MemoryStore {
         let now = Local::now().timestamp();
 
         if let Ok(scratch) = fs::read_to_string(self.root.join("scratchpad.md")) {
-            let blocks = split_markdown_blocks(&scratch);
+            let blocks = split_markdown_blocks(&scratch, false);
             let mut active: Vec<String> = blocks
                 .into_iter()
                 .filter(|(h, b)| !h.starts_with("# BUADive") && !b.trim().is_empty())
@@ -613,7 +614,7 @@ impl MemoryStore {
         }
 
         if let Ok(mem) = fs::read_to_string(self.root.join("memory.md")) {
-            let blocks = split_markdown_blocks(&mem);
+            let blocks = split_markdown_blocks(&mem, false);
             let mut saved: Vec<String> = blocks
                 .into_iter()
                 .filter(|(h, b)| h.starts_with("## ") && !b.trim().is_empty())
@@ -898,13 +899,16 @@ fn parse_session_log_age_secs(line: &str, now_epoch: i64) -> Option<i64> {
 
 fn sanitize_slug(raw: &str) -> String {
     let slug: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .nfc()
+        .flat_map(char::to_lowercase)
+        .nfc()
+        .map(|c| if c.is_alphanumeric() || is_combining_mark(c) { c } else { '-' })
         .collect();
     let trimmed = slug.trim_matches('-');
     if trimmed.is_empty() {
         "note".to_string()
     } else {
+        // At most 192 UTF-8 bytes, even with four-byte letters.
         trimmed.chars().take(48).collect()
     }
 }
@@ -947,7 +951,7 @@ fn upsert_markdown_section(existing: &str, key: &str, new_body: &str) -> String 
     out.join("\n")
 }
 
-fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
+fn split_markdown_blocks(content: &str, session_log: bool) -> Vec<(String, String)> {
     let mut blocks = Vec::new();
     let mut cur_heading = String::new();
     let mut cur_body = String::new();
@@ -959,7 +963,7 @@ fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
             }
             cur_heading = line.trim().to_string();
             cur_body.clear();
-        } else if line.strip_prefix("- [").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) {
+        } else if session_log && line.strip_prefix("- [").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) {
             // Session log lines are each their own searchable unit
             if !cur_heading.is_empty() || !cur_body.trim().is_empty() {
                 blocks.push((cur_heading.clone(), cur_body.clone()));
@@ -981,6 +985,76 @@ fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_topic_notes_stay_separate_when_saved_and_read_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_path_buf());
+        store.save("note", "خوراک", "Buy groceries").unwrap();
+        store.save("note", "موسم", "Check the forecast").unwrap();
+        let food = store.read("خوراک", 1024).unwrap();
+        let weather = store.read("موسم", 1024).unwrap();
+        assert!(food.contains("Buy groceries"));
+        assert!(!food.contains("Check the forecast"));
+        assert!(weather.contains("Check the forecast"));
+        assert!(!weather.contains("Buy groceries"));
+    }
+
+    #[test]
+    fn topic_slugs_keep_equivalent_spellings_and_safe_filename_bounds() {
+        assert_eq!(sanitize_slug("CAFE\u{301}"), sanitize_slug("Café"));
+        assert_ne!(sanitize_slug("عِلْم"), sanitize_slug("عَلَم"));
+        assert_eq!(sanitize_slug("../A/B\\C..."), "a-b-c");
+        assert_eq!(sanitize_slug("Work  Notes"), "work--notes");
+        assert_eq!(sanitize_slug("..."), "note");
+        assert_eq!(sanitize_slug(&"𐐨".repeat(100)), "𐐨".repeat(48));
+    }
+
+    #[test]
+    fn saving_a_unicode_note_leaves_the_old_ascii_note_file_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_path_buf());
+        let legacy = "## [2026-12-01 09:00] خوراک\nOriginal entry\n";
+        fs::write(dir.path().join("notes/note.md"), legacy).unwrap();
+
+        store.save("note", "موسم", "New entry").unwrap();
+        assert_eq!(store.read("notes/note.md", 1024).unwrap(), legacy);
+    }
+
+    #[test]
+    fn search_keeps_link_bullets_with_their_note_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_owned());
+        let idea = "Orbiting project cards";
+        let source = "- [2026 portfolio](https://ada.example/work)";
+        store.save("note", "Portfolio", &format!("{idea}\n{source}")).unwrap();
+        store.append_session_turn("First task", "Alpha result");
+        store.append_session_turn("Second task", "Beta result");
+
+        let reopened = MemoryStore::in_dir(dir.path().to_owned());
+        for query in ["orbiting", "ada.example"] {
+            let hits = reopened.search(query, 5).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].heading.contains("Portfolio"));
+            assert!(hits[0].snippet.contains(idea));
+            assert!(hits[0].snippet.contains(source));
+        }
+        let turns = reopened.search("result", 5).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert!(turns.iter().all(|hit| hit.heading == "session-log"));
+    }
+
+    #[test]
+    fn a_link_late_in_a_long_note_stays_visible_when_searching_its_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_owned());
+        let link = "- [2026 portfolio](https://ada.example/work)";
+        let body = format!("{}\n{link}", "案例".repeat(220));
+        store.save("note", "Long note", &body).unwrap();
+        let hit = store.search("ada.example", 1).unwrap().remove(0);
+        assert!(hit.heading.contains("Long note"));
+        assert!(hit.snippet.contains(link));
+    }
 
     #[test]
     fn unicode_memory_and_tab_search_preserve_display_case() {

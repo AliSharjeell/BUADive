@@ -62,6 +62,9 @@ fn presets_row(spec: &'static ByokUi, s: &CompanionState) -> El {
                 .border(1.0, if active { text_primary().alpha(0.55) } else { border_subtle() })
                 .hover(bg_hover())
                 .on_press(move |s: &mut CompanionState| {
+                    if url_edit_mut(s).text.trim() != target_url {
+                        s.reset_byok_test();
+                    }
                     // A key entered for another endpoint must not go to AI API.
                     if !active && target_url == openai::AIAPI_NETWORK_URL {
                         *(spec.key_edit_mut)(s) = TextEdit::new("");
@@ -93,9 +96,11 @@ pub(super) fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool
         .width(None)
         .placeholder(spec.key_placeholder)
         .on_edit(move |s: &mut CompanionState| key_edit_mut(s))
+        .on_change(|s: &mut CompanionState, _| s.reset_byok_test())
         .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
         .label(key_label)
-        .build(k);
+        .build(k)
+        .key("byok-access-key");
 
     let url_input = if let Some(note) = spec.url_note {
         field_label(tr(lang, note))
@@ -106,11 +111,13 @@ pub(super) fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool
             .width(None)
             .placeholder(spec.url_placeholder)
             .on_edit(move |s: &mut CompanionState| url_edit_mut(s))
+            .on_change(|s: &mut CompanionState, _| s.reset_byok_test())
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
             .label(tr(lang, "Custom endpoint"))
             .build(k)
     };
 
+    let testing = s.byok_test_id.is_some();
     let status_el = if let Some((ok, ref msg)) = s.byok_test_status {
         text(msg.clone())
             .font(ui_style(lang, 12.5, 500.).lh(17.))
@@ -153,8 +160,8 @@ pub(super) fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool
                 .gap(10.0)
                 .items_center()
                 .child(
-                    Button::new(tr(lang, if s.byok_testing { "Testing…" } else { "Test connection" }))
-                        .disabled(s.byok_testing)
+                    Button::new(tr(lang, if testing { "Testing…" } else { "Test connection" }))
+                        .disabled(testing)
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut CompanionState| s.test_current_byok())
@@ -200,8 +207,11 @@ pub(super) fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, p
     }
     let installed = p.installed;
     let is_signed_in = p.signed_in == Some(true);
+    let use_existing = prefix == "welcome" && installed && is_signed_in && kind != s.cfg_snapshot.provider;
     let verb = tr(lang, if s.connecting.as_ref() == Some(&kind) {
         if s.logging_out { "Signing out…" } else if installed { "Signing in…" } else { "Installing…" }
+    } else if use_existing {
+        "Use provider"
     } else if is_signed_in {
         "Signed in"
     } else if installed {
@@ -217,9 +227,15 @@ pub(super) fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, p
         verb.to_string()
     };
     Button::new(label)
-        .variant(if is_signed_in { ButtonVariant::GhostMuted } else { ButtonVariant::Neutral })
-        .disabled(is_signed_in || s.connecting.is_some() || s.discovering_providers || s.live_status.running)
-        .on_press(move |s: &mut CompanionState| s.connect_provider(kind.clone(), installed, false))
+        .variant(if is_signed_in && !use_existing { ButtonVariant::GhostMuted } else { ButtonVariant::Neutral })
+        .disabled((is_signed_in && !use_existing) || s.connecting.is_some() || s.discovering_providers || s.live_status.running)
+        .on_press(move |s: &mut CompanionState| {
+            if use_existing {
+                s.choose_account(kind.clone(), s.cfg_snapshot.account_id(&kind));
+            } else {
+                s.connect_provider(kind.clone(), installed, false);
+            }
+        })
         .build(k)
         .key(format!("{prefix}-{}", p.id))
 }

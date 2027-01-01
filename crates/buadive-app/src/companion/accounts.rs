@@ -26,13 +26,14 @@ impl CompanionState {
         self.openai_url_edit = TextEdit::new(&api.openai_base_url);
         self.anthropic_key_edit = TextEdit::new(&api.anthropic_api_key);
         self.anthropic_url_edit = TextEdit::new(&api.anthropic_base_url);
-        self.gemini_key_edit = TextEdit::new(&api.gemini_api_key);
+        self.gemini_key_edit = super::gemini_key_field(api, 0);
+        self.gemini_fallback_edits = std::array::from_fn(|i| super::gemini_key_field(api, i + 1));
         self.freebuff_key_edit = TextEdit::new(&api.freebuff_api_key);
         self.gemini_url_edit = TextEdit::new(&api.gemini_base_url);
         self.remove_confirm = false;
         self.signout_confirm = None;
         self.connection_note = None;
-        self.byok_test_status = None;
+        self.reset_byok_test();
         self.adding_account = None;
         self.commit_config(true);
     }
