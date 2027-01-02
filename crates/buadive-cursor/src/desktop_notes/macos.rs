@@ -143,7 +143,7 @@ impl NotePanel {
         }
         let panel: Retained<Self> = unsafe {
             msg_send![
-                super(Self::alloc(mtm)),
+                Self::alloc(mtm),
                 initWithContentRect: appkit_rect(0, 0, 16, 16),
                 styleMask: mask,
                 backing: NSBackingStoreType::Buffered,
