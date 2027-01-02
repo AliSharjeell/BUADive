@@ -19,8 +19,10 @@ hands off the mouse and keyboard while it runs.
 | `pages` | `pages/wizard.html` and `pages/flights.html`: a setup wizard and a flight search form | The page title shows the asked values |
 | `reflex` | Our own games in `reflex/`: click grid, aim, moles, fruit, breakout, birds, runner. The model writes the script | Score in the title, no fixed bar |
 | `engine` | The same games with hand-written scripts (`reflex/ceiling.py`): the engine's limit | Score in the title |
-| `sites` | Human Benchmark aim, aimtrainer.io challenge, Fruit Ninja, Google Snake | Check each run's `end.png` |
+| `sites` | Human Benchmark aim, aimtrainer.io challenge, Fruit Ninja, Google Snake, Dino, Subway Surfers (`BENCH_SITES` picks some) | Check each run's `end.png` |
 | `driver` | The trained drive adapter on its held-out examples | Exact replies and latency |
+| `desktop` | Drag three files into a folder, drag between two windows side by side, split screen | Where the files and windows end up |
+| `android` | Dark theme, screen timeout and the aim game on an Android emulator (booted if none runs, about 3 GB) | The phone's own state, read with `adb` |
 
 ## Setup
 

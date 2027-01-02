@@ -1,7 +1,7 @@
 """Runs BUA Dive's benchmarks and writes one summary. See README.md.
 
-    python benchmarks/run.py [suite ...]    web games pages reflex engine sites driver
-                                            (default: web games pages reflex)
+    python benchmarks/run.py [suite ...]    web games pages reflex engine sites driver desktop android
+                                            (default: web games pages reflex desktop)
 
 Results go to %LOCALAPPDATA%\\BUADive-Computer\\bench-results\\<time>\\summary.md.
 Keep your hands off the mouse and keyboard while it runs.
@@ -44,6 +44,10 @@ SITES = [
      "Play Fruit Ninja on this page: click Play now, get past any advert without clicking it, start a Classic game, slice as many fruits as you can and never slice bombs, until the game ends or about 60 seconds of play. Then report the score."),
     ("google-snake", "https://www.google.com/fbx?fbx=snake_arcade", "Snake",
      "Play the snake game on this page: press Play and eat as many apples as you can without crashing. Stop after about 60 seconds or when the game ends, then report the score."),
+    ("dino", "https://chromedino.com/", "Dinosaur Game",
+     "Play the dinosaur game on this page: press space to start, jump over the cacti and duck under the birds, and get the highest score you can until you crash or about 60 seconds pass. Then report the score."),
+    ("subway-surfers", "https://poki.com/en/g/subway-surfers", "Subway Surfers",
+     "Play Subway Surfers on this page: start the game, get past any advert without clicking on it, then run as far as you can, changing lanes with left and right, jumping with up and rolling with down, until you crash or about 60 seconds pass. Then report the score."),
 ]
 
 
@@ -146,13 +150,31 @@ def engine():
 def sites():
     """Real sites. The result is on the page: check end.png in each run's folder."""
     rows = []
+    only = os.environ.get("BENCH_SITES")  # names, comma separated
     for name, url, word, goal in SITES:
+        if only and name not in only.split(","):
+            continue
         r = own_page(name, url, word, goal, MAX="1", SHOT="1", TASK_SECONDS="240")
         trace = Path(r["log"]) / "trace.md"
         text = trace.read_text(encoding="utf-8", errors="replace") if trace.exists() else ""
         summary = re.search(r"\*\*Summary\*\*: (.*)", text)
         rows.append((name, summary.group(1) if summary else " ".join(r["titles"]), f"{r['seconds']} s", r["log"]))
     write("Real sites", ["site", "agent's report", "time", "folder"], rows)
+
+
+def desktop():
+    """Dragging files and placing windows, judged from where they end up."""
+    import desktop_tasks
+
+    write("Desktop: files and windows", ["task", "result", "time", "what happened"],
+          [desktop_tasks.run(name, out / name) for name in desktop_tasks.TASKS])
+
+
+def android():
+    """Tasks on an Android emulator, judged from the phone's own state."""
+    import android_tasks
+
+    write("Android emulator", ["task", "result", "time", "what happened"], android_tasks.run_all(out))
 
 
 def driver():
@@ -174,8 +196,9 @@ def driver():
 if __name__ == "__main__":
     suites = {"web": lambda: realtime("web", range(10), os.environ.get("BENCH_EFFORT", "off")),
               "games": lambda: realtime("games", range(10, 15), os.environ.get("BENCH_EFFORT", "adaptive")),
-              "pages": pages, "reflex": reflex, "engine": engine, "sites": sites, "driver": driver}
-    chosen = sys.argv[1:] or ["web", "games", "pages", "reflex"]
+              "pages": pages, "reflex": reflex, "engine": engine, "sites": sites, "driver": driver,
+              "desktop": desktop, "android": android}
+    chosen = sys.argv[1:] or ["web", "games", "pages", "reflex", "desktop"]
     unknown = [name for name in chosen if name not in suites]
     if unknown:
         sys.exit(f"unknown suite {unknown[0]}; choose from {', '.join(suites)}")
