@@ -105,6 +105,7 @@ impl ProviderCapabilities {
         match kind {
             ProviderKind::Antigravity
             | ProviderKind::Cursor
+            | ProviderKind::Grok
             | ProviderKind::Kiro
             | ProviderKind::OpenCode => Self {
                 supports_streaming_actions: true,
@@ -126,7 +127,7 @@ impl ProviderCapabilities {
                 supports_sidecar_compaction: true,
                 supports_persistent_session: true,
             },
-            ProviderKind::Grok | ProviderKind::Pi => Self {
+            ProviderKind::Pi => Self {
                 supports_streaming_actions: false,
                 supports_sidecar_compaction: false,
                 supports_persistent_session: false,

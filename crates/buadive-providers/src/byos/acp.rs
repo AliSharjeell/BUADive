@@ -63,15 +63,70 @@ impl AcpWorkspace {
         }
     }
 
-    fn args(&self) -> &'static [&'static str] {
+    fn args(&self, kind: &ProviderKind) -> &'static [&'static str] {
         match self {
-            Self::Default(_) => &["acp"],
+            Self::Default(_) => acp_spawn_args(kind),
             Self::IsolatedAntigravity(_) => &["acp", "--agent", "buadive"],
         }
     }
 }
 
-/// Persistent warm JSON-RPC 2.0 ACP client (e.g. `agy acp`, `opencode acp`, `cursor-agent acp`).
+/// CLI subcommand arguments that launch each ACP-capable provider over stdio.
+pub(crate) fn acp_spawn_args(kind: &ProviderKind) -> &'static [&'static str] {
+    match kind {
+        ProviderKind::Grok => &["agent", "--no-leader", "stdio"],
+        _ => &["acp"],
+    }
+}
+
+/// Non-interactive ACP authentication methods advertised or available for Grok.
+/// Never returns `"grok.com"` because that triggers an interactive browser OAuth flow
+/// that blocks headless stdio sessions.
+pub(crate) fn grok_acp_auth_methods(
+    init: &Value,
+    env: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut methods = Vec::new();
+    let mut push_unique = |id: &str| {
+        let trimmed = id.trim();
+        if !trimmed.is_empty()
+            && trimmed != "grok.com"
+            && !methods.iter().any(|existing: &String| existing == trimmed)
+        {
+            methods.push(trimmed.to_string());
+        }
+    };
+
+    if let Some(default_id) = init
+        .pointer("/_meta/defaultAuthMethodId")
+        .and_then(|v| v.as_str())
+    {
+        push_unique(default_id);
+    }
+    if let Some(arr) = init.get("authMethods").and_then(|v| v.as_array()) {
+        for item in arr {
+            if item.get("id").and_then(|v| v.as_str()) == Some("cached_token") {
+                push_unique("cached_token");
+            }
+        }
+    }
+    let has_xai_api_key = env.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("XAI_API_KEY") && !v.trim().is_empty()
+    });
+    if has_xai_api_key {
+        push_unique("xai.api_key");
+    }
+    methods
+}
+
+fn grok_advertises_auth(init: &Value) -> bool {
+    init.get("authMethods")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+/// Persistent warm JSON-RPC 2.0 ACP client (e.g. `agy acp`, `opencode acp`, `cursor-agent acp`,
+/// `grok agent --no-leader stdio`).
 /// Keeps the child process, auth, AND a pre-configured standby session warm for 0ms first-turn setup!
 pub struct WarmAcpClient {
     kind: ProviderKind,
@@ -89,10 +144,14 @@ pub struct WarmAcpClient {
     active_session_id: Arc<Mutex<Option<String>>>,
     /// What the agent last reported about each session's size.
     session_fills: Arc<Mutex<HashMap<String, ContextFill>>>,
+    /// Context window sizes reported per model ID (e.g. Grok `_meta.totalContextTokens`).
+    model_context_windows: Arc<Mutex<HashMap<String, u64>>>,
     standby_session: Arc<Mutex<Option<StandbySession>>>,
     current_model: Arc<Mutex<String>>,
     current_effort: Arc<Mutex<ReasoningEffort>>,
+    effort_config_id: Arc<Mutex<String>>,
     supports_sys_prompt_append: bool,
+    supports_images: bool,
 }
 
 impl WarmAcpClient {
@@ -118,10 +177,12 @@ impl WarmAcpClient {
         isolated: bool,
     ) -> Result<Self> {
         let workspace = AcpWorkspace::new(&kind, isolated)?;
-        let mut cmd = spawn_cli_command(&exe, workspace.args());
+        let env = account_env(&kind, account)?;
+        let args = workspace.args(&kind);
+        let mut cmd = spawn_cli_command(&exe, args);
         cmd.current_dir(workspace.path())
             .env_clear()
-            .envs(account_env(&kind, account)?)
+            .envs(&env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -130,7 +191,7 @@ impl WarmAcpClient {
 
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("failed to spawn {} acp", exe.display()))?;
+            .with_context(|| format!("failed to spawn {} {}", exe.display(), args.join(" ")))?;
         let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
         let stdout = child.stdout.take().unwrap();
 
@@ -275,6 +336,11 @@ impl WarmAcpClient {
             }
         });
 
+        let default_effort_id = if matches!(kind, ProviderKind::Grok) {
+            "reasoning_effort"
+        } else {
+            "thought_level"
+        };
         let mut client = Self {
             kind: kind.clone(),
             workspace,
@@ -287,10 +353,13 @@ impl WarmAcpClient {
             child: Arc::new(Mutex::new(Some(child))),
             active_session_id,
             session_fills,
+            model_context_windows: Arc::new(Mutex::new(HashMap::new())),
             standby_session: Arc::new(Mutex::new(None)),
             current_model: Arc::new(Mutex::new(String::new())),
             current_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
+            effort_config_id: Arc::new(Mutex::new(default_effort_id.to_string())),
             supports_sys_prompt_append: false,
+            supports_images: true,
         };
 
         let init = client
@@ -309,6 +378,13 @@ impl WarmAcpClient {
             .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        client.supports_images = init
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        client
+            .record_model_context_windows(init.pointer("/_meta/modelState/availableModels"))
+            .await;
 
         if matches!(kind, ProviderKind::Antigravity) {
             client
@@ -319,9 +395,66 @@ impl WarmAcpClient {
                 )
                 .await
                 .context("Antigravity ACP authenticate failed — run `agy login`")?;
+        } else if matches!(kind, ProviderKind::Grok) {
+            let candidates = grok_acp_auth_methods(&init, &env);
+            if candidates.is_empty() {
+                if grok_advertises_auth(&init) {
+                    client.shutdown().await;
+                    return Err(anyhow!(
+                        "Grok CLI is not authenticated — run `grok login` or set XAI_API_KEY"
+                    ));
+                }
+            } else {
+                let mut last_err = None;
+                for method_id in candidates {
+                    match client
+                        .request(
+                            "authenticate",
+                            json!({ "methodId": method_id }),
+                            Duration::from_secs(15),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(err) = last_err {
+                    client.shutdown().await;
+                    return Err(err.context(
+                        "Grok ACP authenticate failed — run `grok login` or set XAI_API_KEY",
+                    ));
+                }
+            }
         }
 
         Ok(client)
+    }
+
+    async fn record_model_context_windows(&self, available: Option<&Value>) {
+        let Some(arr) = available.and_then(|v| v.as_array()) else {
+            return;
+        };
+        let mut windows = self.model_context_windows.lock().await;
+        for item in arr {
+            let Some(id) = item
+                .get("modelId")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            if let Some(tokens) = item
+                .pointer("/_meta/totalContextTokens")
+                .and_then(|v| v.as_u64())
+                .filter(|n| *n > 0)
+            {
+                windows.insert(id.to_string(), tokens);
+            }
+        }
     }
 
     pub(crate) fn is_isolated(&self) -> bool {
@@ -534,10 +667,27 @@ impl WarmAcpClient {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("ACP session/new returned no sessionId"))?
             .to_string();
+        self.record_model_context_windows(sess.pointer("/models/availableModels"))
+            .await;
 
         self.apply_model_and_effort(&sid, model, effort, &sess, update_active_state)
             .await?;
         Ok((sid, sess))
+    }
+
+    fn format_initial_prompt(&self, system_prompt: &str, prompt: &str) -> String {
+        if !self.supports_sys_prompt_append && !system_prompt.is_empty() {
+            if matches!(self.kind, ProviderKind::Grok) {
+                format!(
+                    "Do not call CLI or MCP tools; output only the requested response.\n{}\n\n{}",
+                    system_prompt, prompt
+                )
+            } else {
+                format!("{}\n\n{}", system_prompt, prompt)
+            }
+        } else {
+            prompt.to_string()
+        }
     }
 
     /// Runs an isolated, non-blocking sidecar prompt on a separate ACP `sessionId` over the same
@@ -553,11 +703,7 @@ impl WarmAcpClient {
         let (sid, _) = self
             .create_configured_session(model, effort, system_prompt, false)
             .await?;
-        let prompt_text = if !self.supports_sys_prompt_append && !system_prompt.is_empty() {
-            format!("{}\n\n{}", system_prompt, prompt)
-        } else {
-            prompt.to_string()
-        };
+        let prompt_text = self.format_initial_prompt(system_prompt, prompt);
 
         let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
         self.session_streams
@@ -665,19 +811,21 @@ impl WarmAcpClient {
             };
 
             let mut content_blocks = Vec::new();
-            let prompt_text = if need_new && !self.supports_sys_prompt_append && !req.system_prompt.is_empty() {
-                format!("{}\n\n{}", req.system_prompt, req.prompt)
+            let prompt_text = if need_new {
+                self.format_initial_prompt(&req.system_prompt, &req.prompt)
             } else {
                 req.prompt.clone()
             };
             content_blocks.push(json!({ "type": "text", "text": prompt_text }));
 
-            for img in &req.images {
-                content_blocks.push(json!({
-                    "type": "image",
-                    "mimeType": img.mime_type,
-                    "data": img.base64_data
-                }));
+            if self.supports_images {
+                for img in &req.images {
+                    content_blocks.push(json!({
+                        "type": "image",
+                        "mimeType": img.mime_type,
+                        "data": img.base64_data
+                    }));
+                }
             }
 
             let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
@@ -730,11 +878,22 @@ impl WarmAcpClient {
                             text = fallback.to_string();
                         }
                     }
+                    let context = match self.session_fills.lock().await.get(&session_id).copied() {
+                        Some(fill) => Some(fill),
+                        None => {
+                            let model_id = res_val
+                                .pointer("/_meta/modelId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&req.model);
+                            let window = self.model_context_windows.lock().await.get(model_id).copied();
+                            prompt_result_context_fill(&res_val, window)
+                        }
+                    };
                     return Ok(TurnResponse {
                         raw_text: text,
                         thoughts,
                         elapsed_ms: started.elapsed().as_millis() as u64,
-                        context: self.session_fills.lock().await.get(&session_id).copied(),
+                        context,
                     });
                 }
                 Err(err) if attempts < 3 && is_session_busy_or_cancelling(&err) => {
@@ -913,9 +1072,12 @@ impl WarmAcpClient {
                 })
             });
         let (effort_id, current_effort_val, effort_values, should_set_effort) = match effort_opt {
-            Some((id, cur, vals)) => (id, cur, vals, true),
+            Some((id, cur, vals)) => {
+                *self.effort_config_id.lock().await = id.clone();
+                (id, cur, vals, true)
+            }
             None => (
-                "thought_level".to_string(),
+                self.effort_config_id.lock().await.clone(),
                 String::new(),
                 Vec::new(),
                 !matches!(self.kind, ProviderKind::OpenCode),
@@ -927,6 +1089,13 @@ impl WarmAcpClient {
                 .find(|v| matches!(v.to_ascii_lowercase().as_str(), "none" | "off" | "minimal"))
                 .map(|s| s.as_str())
                 .unwrap_or("low")
+        } else if inferred_effort == ReasoningEffort::XHigh
+            && !effort_values.is_empty()
+            && !effort_values
+                .iter()
+                .any(|v| matches!(v.to_ascii_lowercase().as_str(), "xhigh" | "max"))
+        {
+            "high"
         } else {
             inferred_effort.as_str()
         };
@@ -935,7 +1104,7 @@ impl WarmAcpClient {
             && !base_family.contains("orchestrator")
             && !current_effort_val.eq_ignore_ascii_case(target_effort_val)
         {
-            let _ = self
+            let set_res = self
                 .request(
                     "session/set_config_option",
                     json!({
@@ -946,6 +1115,22 @@ impl WarmAcpClient {
                     Duration::from_secs(5),
                 )
                 .await;
+            if set_res.is_err()
+                && target_effort_val == "xhigh"
+                && !current_effort_val.eq_ignore_ascii_case("high")
+            {
+                let _ = self
+                    .request(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": session_id,
+                            "configId": effort_id,
+                            "value": "high"
+                        }),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+            }
         }
 
         if update_active_state {
@@ -970,6 +1155,16 @@ impl WarmAcpClient {
 fn context_fill(update: &Value) -> Option<ContextFill> {
     let used = update.get("used").and_then(Value::as_u64).filter(|n| *n > 0)?;
     let window = update.get("size").and_then(Value::as_u64).filter(|n| *n > 0);
+    Some(ContextFill { used, window })
+}
+
+/// Token usage reported directly on a `session/prompt` result (e.g. Grok `_meta.totalTokens`).
+fn prompt_result_context_fill(result: &Value, window: Option<u64>) -> Option<ContextFill> {
+    let used = result
+        .pointer("/_meta/totalTokens")
+        .or_else(|| result.pointer("/_meta/usage/totalTokens"))
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)?;
     Some(ContextFill { used, window })
 }
 
@@ -1011,12 +1206,19 @@ fn infer_effort_from_model(model: &str) -> Option<ReasoningEffort> {
 #[test]
 fn isolation_uses_a_private_workspace_agent_only_for_antigravity() -> Result<()> {
     let default = AcpWorkspace::new(&ProviderKind::Antigravity, false)?;
-    assert_eq!(default.args(), ["acp"]);
+    assert_eq!(default.args(&ProviderKind::Antigravity), ["acp"]);
     for kind in [ProviderKind::Cursor, ProviderKind::Kiro, ProviderKind::OpenCode] {
-        assert_eq!(AcpWorkspace::new(&kind, true)?.args(), ["acp"]);
+        assert_eq!(AcpWorkspace::new(&kind, true)?.args(&kind), ["acp"]);
     }
+    assert_eq!(
+        AcpWorkspace::new(&ProviderKind::Grok, false)?.args(&ProviderKind::Grok),
+        ["agent", "--no-leader", "stdio"]
+    );
     let workspace = AcpWorkspace::new(&ProviderKind::Antigravity, true)?;
-    assert_eq!(workspace.args(), ["acp", "--agent", "buadive"]);
+    assert_eq!(
+        workspace.args(&ProviderKind::Antigravity),
+        ["acp", "--agent", "buadive"]
+    );
     let path = workspace.path().join(".agents/agents/buadive.md");
     let agent = std::fs::read_to_string(&path)?;
     for line in [
@@ -1030,6 +1232,45 @@ fn isolation_uses_a_private_workspace_agent_only_for_antigravity() -> Result<()>
     drop(workspace);
     assert!(!path.exists());
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn grok_auth_method_selection_never_picks_interactive_browser_login() {
+    let empty_env = HashMap::new();
+    let mut key_env = HashMap::new();
+    key_env.insert("xai_api_key".into(), "xai-test".into());
+
+    // Signed out, no API key -> empty (caller fails fast instead of hanging on grok.com OAuth).
+    let signed_out = json!({
+        "authMethods": [{ "id": "grok.com", "name": "Grok" }],
+        "_meta": { "defaultAuthMethodId": null }
+    });
+    assert!(grok_acp_auth_methods(&signed_out, &empty_env).is_empty());
+    assert!(grok_advertises_auth(&signed_out));
+
+    // Signed out with XAI_API_KEY in env (case-insensitive) -> xai.api_key.
+    assert_eq!(
+        grok_acp_auth_methods(&signed_out, &key_env),
+        vec!["xai.api_key"]
+    );
+
+    // Signed in via `grok login` -> cached_token first, then xai.api_key fallback if set.
+    let signed_in = json!({
+        "authMethods": [
+            { "id": "cached_token", "name": "cached_token" },
+            { "id": "grok.com", "name": "Grok" }
+        ],
+        "_meta": { "defaultAuthMethodId": "cached_token" }
+    });
+    assert_eq!(
+        grok_acp_auth_methods(&signed_in, &empty_env),
+        vec!["cached_token"]
+    );
+    assert_eq!(
+        grok_acp_auth_methods(&signed_in, &key_env),
+        vec!["cached_token", "xai.api_key"]
+    );
 }
 
 #[cfg(test)]
@@ -1119,6 +1360,145 @@ for line in sys.stdin:
             let next = client.send_turn(&turn("search for rust", false), None).await?;
             assert_eq!(next.raw_text, after_cancel, "{kind:?}");
             client.shutdown().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grok_acp_authenticates_uses_reasoning_effort_streams_and_respects_image_capability() -> Result<()> {
+        const MOCK_GROK_ACP: &str = r#"
+import json, sys
+def send(message):
+    sys.stdout.write(json.dumps(dict(message, jsonrpc="2.0")) + "\n")
+    sys.stdout.flush()
+authed = False
+sessions = 0
+effort_seen = []
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, ident, params = msg.get("method"), msg.get("id"), msg.get("params", {})
+    if method == "initialize":
+        send({"id": ident, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"promptCapabilities": {"image": False}},
+            "authMethods": [{"id": "cached_token"}, {"id": "grok.com"}],
+            "_meta": {
+                "defaultAuthMethodId": "cached_token",
+                "modelState": {
+                    "currentModelId": "grok-4.6",
+                    "availableModels": [{"modelId": "grok-4.6", "_meta": {"totalContextTokens": 500000}}]
+                }
+            }
+        }})
+    elif method == "authenticate":
+        if params.get("methodId") == "cached_token":
+            authed = True
+            send({"id": ident, "result": {}})
+        else:
+            send({"id": ident, "error": {"code": -32602, "message": "unsupported auth method"}})
+    elif method == "session/new":
+        if not authed:
+            send({"id": ident, "error": {"code": -32000, "message": "Authentication required"}})
+        else:
+            sessions += 1
+            send({"id": ident, "result": {
+                "sessionId": f"grok_ses_{sessions}",
+                "models": {"currentModelId": "grok-4.6", "availableModels": [{"modelId": "grok-4.6", "_meta": {"totalContextTokens": 500000}}]},
+                "configOptions": [
+                    {"id": "model", "category": "model", "currentValue": "grok-4.6", "options": [{"value": "grok-4.6"}]},
+                    {"id": "reasoning_effort", "category": "thought_level", "currentValue": "high", "options": [{"value": "xhigh"}, {"value": "high"}, {"value": "medium"}, {"value": "low"}]}
+                ]
+            }})
+    elif method == "session/set_config_option":
+        if params.get("configId") != "reasoning_effort":
+            send({"id": ident, "error": {"code": -32602, "message": "unknown config option"}})
+        else:
+            effort_seen.append(params.get("value"))
+            send({"id": ident, "result": {}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        blocks = [b.get("type") for b in params.get("prompt", [])]
+        send({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "plan"}}}})
+        reply = f"{sid}|efforts={','.join(effort_seen)}|blocks={','.join(blocks)}"
+        send({"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}})
+        send({"id": ident, "result": {"stopReason": "end_turn", "_meta": {"modelId": "grok-4.6", "totalTokens": 240}}})
+    elif ident is not None:
+        send({"id": ident, "result": {}})
+"#;
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("grok_acp_mock.py");
+        std::fs::write(&script, MOCK_GROK_ACP)?;
+        let client = WarmAcpClient::launch(ProviderKind::Grok, python_shim(&script), None, false).await?;
+
+        let mut req = TurnRequest {
+            system_prompt: "You are a desktop assistant.".into(),
+            prompt: "say OK".into(),
+            images: vec![crate::types::ChatImage {
+                mime_type: "image/png".into(),
+                base64_data: "AAAA".into(),
+            }],
+            model: "grok-4.6".into(),
+            effort: ReasoningEffort::Low,
+            codex_fast: false,
+            new_session: true,
+        };
+        let first = client.send_turn(&req, None).await?;
+        assert_eq!(first.raw_text, "grok_ses_1|efforts=low|blocks=text");
+        assert_eq!(first.thoughts, "plan");
+        assert_eq!(first.context, Some(ContextFill { used: 240, window: Some(500_000) }));
+
+        // Turn 2 reuses the same warm session and switches effort via `reasoning_effort` (not `thought_level`).
+        req.new_session = false;
+        req.effort = ReasoningEffort::Medium;
+        let second = client.send_turn(&req, None).await?;
+        assert_eq!(second.raw_text, "grok_ses_1|efforts=low,medium|blocks=text");
+
+        // Sidecar prompt runs on a separate session without clobbering active_session_id.
+        let sidecar = client
+            .run_sidecar_prompt("grok-4.6", ReasoningEffort::Low, "Summarize.", "history")
+            .await?;
+        assert!(sidecar.starts_with("grok_ses_2|"), "unexpected sidecar reply: {sidecar}");
+        assert!(client.has_conversation().await);
+        let third = client.send_turn(&req, None).await?;
+        assert!(third.raw_text.starts_with("grok_ses_1|"), "main session should stay grok_ses_1: {}", third.raw_text);
+
+        client.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "Spawns the locally installed grok CLI over ACP"]
+    async fn live_grok_acp_connects_and_prewarms_session() -> Result<()> {
+        let started = Instant::now();
+        match WarmAcpClient::connect(ProviderKind::Grok, None).await {
+            Ok(client) => {
+                assert!(client.is_alive().await, "grok ACP process should stay alive");
+                client
+                    .prewarm_session("grok-4.6", ReasoningEffort::Low, "You are a desktop assistant.")
+                    .await?;
+                assert!(client.is_alive().await, "grok ACP process should remain warm after prewarm");
+                eprintln!(
+                    "live grok ACP connect + prewarm succeeded in {}ms",
+                    started.elapsed().as_millis()
+                );
+                client.shutdown().await;
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("not authenticated"),
+                    "unexpected live grok ACP error: {msg}"
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "signed-out grok ACP should fail fast, took {:?}",
+                    started.elapsed()
+                );
+                eprintln!(
+                    "live grok ACP failed fast when signed out in {}ms: {msg}",
+                    started.elapsed().as_millis()
+                );
+            }
         }
         Ok(())
     }

@@ -61,7 +61,7 @@ because a game does not wait for the model.
 - Claude: `claude -p` with stream-json in and out (`byos/claude_stream.rs`). Effort is
   passed in a settings file, because a `CLAUDE_CODE_EFFORT_LEVEL` in the user's Claude
   settings would override `--effort`
-- Antigravity, Cursor, Kiro, OpenCode: ACP (`byos/acp.rs`)
+- Antigravity, Cursor, Grok (`grok agent --no-leader stdio`), Kiro, OpenCode: ACP (`byos/acp.rs`). Grok and OpenCode fall back to their CLI runners if ACP cannot start
 - API keys (OpenAI, Anthropic, Gemini, Freebuff, OpenAI-compatible): direct HTTP
   (`byok/client.rs`); keys are stored in the OS keyring
 
