@@ -133,7 +133,7 @@ static ICON_WIN_CLOSE: Icon = Icon {
 };
 
 const FEEDBACK_FORM_URL: &str = "https://forms.gle/5bHhbgA2NSRwJCUM9";
-const APP_SHORT_VERSION: &str = "v6.0";
+const APP_SHORT_VERSION: &str = "v7.0";
 
 static ICON_FEEDBACK: Icon = Icon {
     name: "buadive-feedback",
@@ -3978,7 +3978,7 @@ mod tests {
 
     #[test]
     fn sidebar_shows_v5_brand_and_feedback_button_below_model_selection() {
-        assert_eq!(APP_SHORT_VERSION, "v6.0");
+        assert_eq!(APP_SHORT_VERSION, "v7.0");
         assert_eq!(FEEDBACK_FORM_URL, "https://forms.gle/5bHhbgA2NSRwJCUM9");
         let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
         rt.frame(0.);
