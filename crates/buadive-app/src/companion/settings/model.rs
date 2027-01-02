@@ -58,7 +58,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
                 .child(Button::new(tr(lang, "Review setup")).variant(ButtonVariant::GhostMuted)
                     .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
                     .build(k).key("review-setup")),
-            2 => super::controls::control_settings(s, k, stack),
+            2 => super::controls::control_settings(s, k, stack, &mut overlays),
             3 => super::super::providers::provider_settings(s, k, stack),
             4 => {
                 let ready = crate::updates::ready();

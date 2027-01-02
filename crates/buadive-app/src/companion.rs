@@ -300,6 +300,7 @@ pub struct CompanionState {
     model_picker: SelectState,
     microphone_picker: SelectState,
     legacy_speech_picker: SelectState,
+    language_picker: SelectState,
     update_status: String,
     checking: bool,
     connecting: Option<ProviderKind>,
@@ -391,6 +392,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
+            language_picker: SelectState::new(),
             update_status: if cfg.automatic_updates {
                 "Automatic updates enabled".into()
             } else {
@@ -555,6 +557,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
+            language_picker: SelectState::new(),
             update_status: if cfg.automatic_updates {
                 "Automatic updates enabled".into()
             } else {

@@ -1,7 +1,24 @@
 use super::super::*;
 
-pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
+pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<El>) -> El {
     let lang = s.lang();
+    // English stays the default and the current value shown on the trigger; the other
+    // languages live inside the dropdown instead of a row of buttons.
+    let language = Select::options(
+        "language-picker",
+        UiLanguage::ALL.iter().map(|l| SelectOption::new(l.code(), l.native_name())),
+    )
+    .label(tr(lang, "Language"))
+    .current(Some(lang.code()))
+    .appearance(SelectAppearance::Field)
+    .control_size(ControlSize::Large)
+    .open_state(&s.language_picker, |s: &mut CompanionState| &mut s.language_picker)
+    .on_choose(|s: &mut CompanionState, code, _| {
+        if let Some(next) = UiLanguage::from_code(code) {
+            s.set_ui_language(next);
+        }
+    })
+    .build(k, overlays);
     let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
     let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
     let notch_mode_idx = match s.cfg_snapshot.notch_mode {
@@ -30,7 +47,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                                     .wrap(),
                             ),
                     )
-                    .child(super::super::welcome::language_toggle(s, k, "seg-ui-language")),
+                    .child(language),
             )
             .child(
                 line()
