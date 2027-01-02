@@ -412,7 +412,7 @@ fn run_with_config(
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
     let mut vad: Option<VadEngine> = Some(VadEngine::load_or_fallback(
         Path::new(&cfg.vad_model_path),
-        cfg.vad_silence_ms.clamp(380, 1100),
+        cfg.vad_silence_ms.clamp(380, 2200),
         32,
     ));
 
@@ -453,7 +453,7 @@ fn run_with_config(
                         engine = Some(eng);
                         vad = Some(VadEngine::load_or_fallback(
                             Path::new(&cfg.vad_model_path),
-                            cfg.vad_silence_ms.clamp(380, 1100),
+                            cfg.vad_silence_ms.clamp(380, 2200),
                             32,
                         ));
                         unloaded_for_idle = false;
@@ -484,7 +484,7 @@ fn run_with_config(
             let vad_ref = vad.get_or_insert_with(|| {
                 VadEngine::load_or_fallback(
                     Path::new(&cfg.vad_model_path),
-                    cfg.vad_silence_ms.clamp(380, 1100),
+                    cfg.vad_silence_ms.clamp(380, 2200),
                     32,
                 )
             });
