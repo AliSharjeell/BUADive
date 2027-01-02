@@ -267,7 +267,18 @@ fn scan_for_plan(text: &str) -> Option<AgentDecision> {
             continue;
         };
         rest = &rest[objects.byte_offset()..];
-        let is_done = value.get("done").is_some() || value.get("tool").and_then(Value::as_str) == Some("done");
+        let is_done = value.get("done").is_some()
+            || value
+                .get("tool")
+                .or_else(|| value.get("op"))
+                .or_else(|| {
+                    value
+                        .get("action")
+                        .or_else(|| value.get("name"))
+                        .filter(|_| value.get("args").is_some() || value.get("arguments").is_some())
+                })
+                .and_then(Value::as_str)
+                .is_some_and(|t| is_terminal_tool(t.trim()));
         let is_batch = value.get("steps").or_else(|| value.get("actions")).is_some_and(Value::is_array);
         match parse_decision_value(&value) {
             Some(AgentDecision::Steps { thought, steps }) if is_batch && !steps.is_empty() => {
@@ -373,6 +384,34 @@ fn is_quiet(value: &Value) -> bool {
     value.get("quiet").and_then(|v| v.as_bool()) == Some(true)
 }
 
+fn is_terminal_tool(name: &str) -> bool {
+    matches!(name, "done" | "finish")
+}
+
+fn non_empty_done_text(value: &Value) -> Option<&str> {
+    done_text(value).filter(|text| !text.is_empty())
+}
+
+fn terminal_summary_and_quiet(
+    obj: &serde_json::Map<String, Value>,
+    val: &Value,
+    outer_quiet: bool,
+    fallback: &str,
+) -> (String, bool) {
+    let args = obj.get("args");
+    let arguments = obj.get("arguments");
+    let summary = args
+        .or(arguments)
+        .and_then(non_empty_done_text)
+        .or_else(|| non_empty_done_text(val))
+        .unwrap_or(fallback)
+        .trim()
+        .to_string();
+    let quiet =
+        outer_quiet || is_quiet(val) || args.is_some_and(is_quiet) || arguments.is_some_and(is_quiet);
+    (summary, quiet)
+}
+
 /// The words of a `done`, under whichever name the model gave them.
 fn done_text(value: &Value) -> Option<&str> {
     match value {
@@ -411,7 +450,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
                 if let Some((tool_key, tool)) = named {
                     let mut args = step_args(sobj, tool_key);
                     // The flag may sit beside the steps or the args instead of inside the args.
-                    if tool.trim() == "done" && (quiet || is_quiet(item)) {
+                    if is_terminal_tool(tool.trim()) && (quiet || is_quiet(item)) {
                         if let Some(args) = args.as_object_mut() {
                             args.insert("quiet".into(), Value::Bool(true));
                         }
@@ -424,9 +463,17 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
             }
         }
         if !steps.is_empty() {
-            if steps.len() == 1 && steps[0].tool == "done" {
-                let summary = done_text(&steps[0].args).unwrap_or("Done").to_string();
-                return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(&steps[0].args) });
+            if arr.len() == 1 && steps.len() == 1 && is_terminal_tool(&steps[0].tool) {
+                let item = &arr[0];
+                let (summary, item_quiet) = item
+                    .as_object()
+                    .map(|sobj| terminal_summary_and_quiet(sobj, item, quiet, "Done"))
+                    .unwrap_or_else(|| ("Done".to_string(), quiet));
+                return Some(AgentDecision::Done {
+                    thought,
+                    summary,
+                    quiet: item_quiet,
+                });
             }
             return Some(AgentDecision::Steps { thought, steps });
         }
@@ -442,15 +489,14 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
         .and_then(|v| v.as_str())
     {
         let tool = tool.trim();
-        if tool == "done" || tool == "finish" {
-            let summary = obj
-                .get("args")
-                .or_else(|| obj.get("arguments"))
-                .and_then(done_text)
-                .or_else(|| done_text(val))
-                .unwrap_or("Task completed.")
-                .to_string();
-            return Some(AgentDecision::Done { thought, summary, quiet });
+        if is_terminal_tool(tool) {
+            let (summary, quiet) =
+                terminal_summary_and_quiet(obj, val, quiet, "Task completed.");
+            return Some(AgentDecision::Done {
+                thought,
+                summary,
+                quiet,
+            });
         }
         let args = step_args(obj, "tool");
         return Some(AgentDecision::Steps {
@@ -532,7 +578,15 @@ fn parse_jsonl_decision(raw: &str) -> Option<AgentDecision> {
         {
             let tool = op.trim().to_string();
             let args = step_args(obj, "tool");
-            steps.push(PlannedStep { tool, args });
+            if is_terminal_tool(&tool) {
+                let (summary, quiet) = terminal_summary_and_quiet(obj, &val, false, "Done");
+                steps.push(PlannedStep {
+                    tool: "done".into(),
+                    args: serde_json::json!({ "summary": summary, "quiet": quiet }),
+                });
+            } else {
+                steps.push(PlannedStep { tool, args });
+            }
         } else if let Some(done) = obj.get("done").and_then(done_text) {
             steps.push(PlannedStep {
                 tool: "done".into(),
@@ -678,6 +732,56 @@ mod tests {
         match d3 {
             AgentDecision::Done { summary, .. } => assert_eq!(summary, "Computed 42"),
             _ => panic!("expected done"),
+        }
+
+        for (raw, expected_summary, expected_quiet) in [
+            (r#"{"steps":[{"tool":"finish","args":{"summary":"It is 42"}}]}"#, "It is 42", false),
+            (r#"{"steps":[{"tool":"finish","quiet":true,"args":"It is 42"}]}"#, "It is 42", true),
+            (r#"{"quiet":true,"steps":[{"tool":"done","args":"It is 42"}]}"#, "It is 42", true),
+            (r#"{"steps":[{"tool":"finish","args":null,"answer":"flat","quiet":true}]}"#, "flat", true),
+            (r#"{"steps":[{"tool":"finish","args":{},"answer":"flat","quiet":true}]}"#, "flat", true),
+            (r#"{"steps":[{"tool":"finish","args":"","answer":"flat","quiet":true}]}"#, "flat", true),
+            ("{\"thought\":\"checked\"}\n{\"tool\":\"finish\",\"args\":{\"summary\":\"It is 42\"}}", "It is 42", false),
+            ("{\"thought\":\"checked\"}\n{\"tool\":\"done\",\"args\":\"It is 42\"}", "It is 42", false),
+            ("{\"thought\":\"checked\"}\n{\"op\":\"done\",\"answer\":\"It is 42\"}", "It is 42", false),
+            ("{\"thought\":\"checked\"}\n{\"tool\":\"done\",\"quiet\":true,\"args\":{\"summary\":\"Opened\"}}", "Opened", true),
+            ("{\"thought\":\"checked\"}\n{\"op\":\"finish\",\"arguments\":{\"result\":\"Done deal\"}}", "Done deal", false),
+        ] {
+            match extract_decision(raw).unwrap() {
+                AgentDecision::Done { summary, quiet, .. } => {
+                    assert_eq!(summary, expected_summary, "{raw}");
+                    assert_eq!(quiet, expected_quiet, "{raw}");
+                }
+                other => panic!("expected Done for {raw}, got {other:?}"),
+            }
+        }
+
+        // A plan followed by a finish line preserves the plan instead of concluding early.
+        let plan_then_finish = "{\"steps\":[{\"tool\":\"click\",\"args\":{\"x\":1}}]}\n{\"tool\":\"finish\",\"args\":\"ok\",\"quiet\":true}";
+        match extract_decision(plan_then_finish).unwrap() {
+            AgentDecision::Steps { steps, .. } => {
+                assert_eq!(steps.iter().map(|s| s.tool.as_str()).collect::<Vec<_>>(), ["click"]);
+            }
+            other => panic!("expected Steps for plan+finish, got {other:?}"),
+        }
+
+        // Multi-item batch with an unrecognized entry must not collapse into Done.
+        let mixed_batch = r#"{"steps":[{"op":"click","args":{}},{"tool":"finish","args":"ok","quiet":true}]}"#;
+        assert!(!matches!(extract_decision(mixed_batch).unwrap(), AgentDecision::Done { .. }));
+
+        // Two recognized steps keep both in order for batch and JSONL.
+        for (raw, expected) in [
+            (r#"{"steps":[{"tool":"click","args":{"x":1}},{"tool":"finish","args":"ok"}]}"#, ["click", "finish"]),
+            (r#"{"steps":[{"tool":"finish","args":"ok"},{"tool":"click","args":{"x":1}}]}"#, ["finish", "click"]),
+            ("{\"tool\":\"click\",\"args\":{\"x\":1}}\n{\"tool\":\"finish\",\"args\":\"ok\"}", ["click", "done"]),
+            ("{\"tool\":\"finish\",\"args\":\"ok\"}\n{\"tool\":\"click\",\"args\":{\"x\":1}}", ["done", "click"]),
+        ] {
+            match extract_decision(raw).unwrap() {
+                AgentDecision::Steps { steps, .. } => {
+                    assert_eq!(steps.iter().map(|s| s.tool.as_str()).collect::<Vec<_>>(), expected, "{raw}");
+                }
+                other => panic!("expected Steps for {raw}, got {other:?}"),
+            }
         }
 
         // Recovers full batch even when a model appends stray trailing `]}`!
