@@ -123,6 +123,12 @@ Keys are stored in Windows Credential Manager, macOS Keychain or a Linux Secret 
 | “Wait until Uploading disappears” | [Semantic waits](crates/buadive-agent/src/executor.rs) check a specific element, value or phrase locally. The model can move on as soon as the condition is observed, without spending turns asking if the screen changed. |
 | “Draw a house with a red roof” | The [agent loop](crates/buadive-agent/src/harness.rs) batches drawing commands, skips redundant checks between strokes, then sends a 360p verification frame so the model can spot and repair mistakes. |
 
+### Ask a background question
+
+In the companion, type `/think Compare SQLite and PostgreSQL for a single-user offline app` and keep working. Use `/think-status` to check progress, read the answer or reopen it after a foreground follow-up. Use `/think-stop` to cancel or clear it without stopping your desktop task.
+
+Include all relevant details in the question. The worker receives no screen, tools or chat history. It uses the selected OpenAI-compatible API endpoint and requires your own key and a supported reasoning model. Each question requests high reasoning effort and may incur API charges. One question can run at a time, with a two-minute timeout. Stop, New session and changing accounts clear the analysis. Canceling locally may not stop provider billing.
+
 ### Three words at a time
 
 The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn.

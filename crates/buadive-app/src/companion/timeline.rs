@@ -1,5 +1,23 @@
 use super::*;
 
+pub(super) fn analysis_result(s: &CompanionState, k: &Kit, answer: &str) -> El {
+    let lang = s.lang();
+    col().w_full().grow(1.).shrink().min_h(0.).px(28.).py(16.).gap(10.)
+        .child(
+            row().w_full().items_center().justify_between()
+                .child(text(tr(lang, "Background analysis")).font(ui_style(lang, 15., 560.)))
+                .child(Button::new(tr(lang, "Dismiss")).variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut CompanionState| s.analysis.dismiss_answer())
+                    .build(k)),
+        )
+        .child(
+            col().w_full().grow(1.).shrink().min_h(0.)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(text(answer.to_owned()).w_full().wrap()
+                    .font(ui_style(lang, 14., 440.).lh(21.)).color(text_primary())),
+        )
+}
+
 pub(super) fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let lang = s.lang();
     let mic_skin = if s.voice_ui.listening {

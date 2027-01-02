@@ -537,6 +537,38 @@ impl ProviderEngine {
         Ok(None)
     }
 
+    pub fn supports_text_analysis(kind: &ProviderKind, model: &str) -> bool {
+        matches!(kind, ProviderKind::OpenAiByok)
+            && crate::byok::client::is_openai_reasoning_model(model)
+    }
+
+    /// Send only the supplied question to the selected model on a stateless connection.
+    pub async fn analyze_text(
+        &self,
+        kind: &ProviderKind,
+        byok: &ByokConfig,
+        model: &str,
+        question: &str,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            Self::supports_text_analysis(kind, model),
+            "Background analysis requires an OpenAI API reasoning model."
+        );
+        let answer = self
+            .warm_byok
+            .run_sidecar_prompt(
+                kind,
+                byok,
+                model,
+                ReasoningEffort::High,
+                "Analyze the supplied question using only the information in it and your existing knowledge. Return a concise plain-text answer and flag uncertainty. You have no tools.",
+                question,
+            )
+            .await?;
+        anyhow::ensure!(!answer.is_empty(), "The analysis returned no answer.");
+        Ok(answer)
+    }
+
     /// Why another Gemini model took the last turn, if one did.
     pub fn take_handover(&self) -> Option<String> {
         self.warm_byok.take_handover()

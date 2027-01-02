@@ -10,7 +10,8 @@ fn supports_accounts(kind: &ProviderKind) -> bool {
 }
 
 impl CompanionState {
-    pub(super) fn reset_session(&self) {
+    pub(super) fn reset_session(&mut self) {
+        self.analysis = Analysis::default();
         if let Some(deps) = &self.deps {
             deps.new_session_signal.store(true, Ordering::SeqCst);
             // A restart before the next command must not restore the old session.
@@ -21,7 +22,8 @@ impl CompanionState {
 
     /// Moves the session to a new provider conversation on the next command, with its
     /// context handed over. Only "New session" and "Clear memory" drop the session.
-    pub(super) fn reconfigure_session(&self) {
+    pub(super) fn reconfigure_session(&mut self) {
+        self.analysis = Analysis::default();
         if let Some(deps) = &self.deps {
             deps.reconfigured_signal.store(true, Ordering::SeqCst);
             crate::notch::clear_reply_history();
@@ -53,6 +55,9 @@ impl CompanionState {
             return;
         }
         let changed = self.cfg_snapshot.account_id(&kind) != id;
+        if self.cfg_snapshot.provider != kind {
+            self.analysis = Analysis::default();
+        }
         let fallback = fallback_models(&kind)
             .first()
             .map(|m| m.id.clone())

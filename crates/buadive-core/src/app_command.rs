@@ -205,6 +205,13 @@ fn scan(raw: &str) -> Scan {
     }
 }
 
+/// The case-insensitive prefix reserved for the companion's typed analysis commands.
+pub fn is_analysis_command(raw: &str) -> bool {
+    raw.trim_start()
+        .get(.."/think".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/think"))
+}
+
 /// The app commands in a complete utterance, in order, or `None` if it asks for anything else.
 pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
     if let Some(cmds) = crate::chinese::app_commands(raw) {

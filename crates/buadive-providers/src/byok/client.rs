@@ -1332,6 +1332,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pending_analysis_does_not_block_the_foreground_provider() {
+        let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (analysis_cfg, _) = openai_turn(format!("http://{}", slow.local_addr().unwrap()));
+        let reply = r#"{"choices":[{"message":{"content":"foreground"}}]}"#;
+        let (base, wire) = spawn_mock_http(vec![("application/json", reply.into())]).await;
+        let (cfg, req) = openai_turn(base);
+        let kind = ProviderKind::OpenAiByok;
+        let engine = crate::ProviderEngine::new();
+        let pending = engine.analyze_text(&kind, &analysis_cfg, &req.model, "analyze this");
+        tokio::pin!(pending);
+        let foreground = async {
+            let (_held, _) = slow.accept().await.unwrap();
+            let result = engine.send_turn(&kind, &cfg, &req, None).await.unwrap();
+            assert_eq!(result.raw_text, "foreground");
+            assert!(!wire.await.unwrap()[0].contains("analyze this"));
+        };
+        tokio::select! {
+            _ = &mut pending => panic!("analysis finished before the server replied"),
+            done = tokio::time::timeout(Duration::from_secs(5), foreground) => done.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn background_analysis_uses_high_effort_without_foreground_history() {
+        let reply = r#"{"choices":[{"message":{"content":"answer"}}]}"#;
+        let (base, wire) = spawn_mock_http(vec![("application/json", reply.into()); 3]).await;
+        let (cfg, mut foreground) = openai_turn(base);
+        let engine = crate::ProviderEngine::new();
+        let kind = ProviderKind::OpenAiByok;
+        foreground.prompt = "desktop context".into();
+        foreground.effort = ReasoningEffort::Low;
+        engine.send_turn(&kind, &cfg, &foreground, None).await.unwrap();
+
+        let answer = engine.analyze_text(&kind, &cfg, &foreground.model, "analyze this").await.unwrap();
+        assert_eq!(answer, "answer");
+        foreground.prompt = "follow up".into();
+        foreground.new_session = false;
+        engine.send_turn(&kind, &cfg, &foreground, None).await.unwrap();
+        let requests = wire.await.unwrap();
+        let analysis: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(analysis["reasoning_effort"], "high");
+        assert_eq!(analysis["model"], foreground.model);
+        assert_eq!(analysis["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(analysis["messages"][1]["content"], "analyze this");
+        assert!(analysis.get("tools").is_none());
+        assert!(requests[2].contains("desktop context"));
+        assert!(requests[2].contains("\"reasoning_effort\":\"low\""));
+        assert!(!requests[2].contains("analyze this"));
+        assert!(!crate::ProviderEngine::supports_text_analysis(&ProviderKind::Codex, &foreground.model));
+        assert!(!crate::ProviderEngine::supports_text_analysis(&kind, "gpt-4o"));
+    }
+
+    #[tokio::test]
     async fn a_stream_longer_than_the_idle_timeout_still_completes() {
         // Six events 200 ms apart take about 1.2 s, longer than the 500 ms limit, but the
         // connection is never idle for 500 ms, so the reply must arrive whole.

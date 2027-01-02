@@ -1,4 +1,5 @@
 mod app_control;
+mod analysis_worker;
 mod dependencies;
 mod i18n;
 mod locales;
@@ -893,6 +894,11 @@ async fn run_cli_task(
     trace_out: Option<String>,
     fresh: bool,
 ) -> Result<()> {
+    anyhow::ensure!(
+        analysis_worker::command(&goal).is_none()
+            && steer_after.as_deref().and_then(analysis_worker::command).is_none(),
+        "Use the companion's typed command prompt for /think."
+    );
     let mut cfg = AppConfig::load();
     if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
         cfg.provider = p;

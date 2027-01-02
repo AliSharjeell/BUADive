@@ -8,6 +8,7 @@ pub(crate) use settings::permissions::reset_after_update;
 mod shell;
 mod timeline;
 mod welcome;
+use crate::analysis_worker::{self, Analysis, Command as AnalysisCommand, Status as AnalysisStatus};
 use crate::i18n::{self, tr};
 use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
@@ -337,6 +338,8 @@ pub struct CompanionState {
 
     text_steerer: IncrementalWordSteerer,
     text_session: u64,
+    analysis: Analysis,
+    analysis_draft: bool,
     selected_run_id: Option<String>,
     pending_clear_recent: Vec<CompletedRun>,
     fresh_session: bool,
@@ -454,6 +457,8 @@ impl CompanionState {
             custom_speech_error: None,
             custom_language_picker: SelectState::new(),
             text_session: buadive_voice::next_session(),
+            analysis: Analysis::default(),
+            analysis_draft: false,
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
             open_trace: None,
@@ -636,6 +641,8 @@ impl CompanionState {
             custom_speech_error: None,
             custom_language_picker: SelectState::new(),
             text_session: buadive_voice::next_session(),
+            analysis: Analysis::default(),
+            analysis_draft: false,
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
             open_trace: None,
@@ -894,11 +901,14 @@ impl CompanionState {
 
     fn handle_goal_changed(&mut self) {
         if self.goal_edit.text.trim().is_empty() {
+            self.analysis_draft = false;
             self.text_steerer.reset();
             self.text_session = buadive_voice::next_session();
             return;
         }
-        if !self.cfg_snapshot.live_word_steer { return; }
+        // Editing away the command prefix must not execute an unfinished question.
+        self.analysis_draft |= analysis_worker::command(&self.goal_edit.text).is_some();
+        if self.analysis_draft || !self.cfg_snapshot.live_word_steer { return; }
         if let SteerDecision::EmitPartial { full, delta, word_count, .. } =
             self.text_steerer.on_partial(&self.goal_edit.text, true)
         {
@@ -911,6 +921,17 @@ impl CompanionState {
     fn submit_goal(&mut self) {
         let raw = self.goal_edit.text.trim();
         if raw.is_empty() { return; }
+        if analysis_worker::command(raw).is_some() {
+            self.text_steerer.reset();
+            self.text_session = buadive_voice::next_session();
+            self.analysis_draft = !self.submit_analysis();
+            if !self.analysis_draft {
+                self.goal_edit = TextEdit::new("");
+            }
+            return;
+        }
+        self.analysis_draft = false;
+        self.analysis.dismiss_answer();
         if let Some(commands) = buadive_core::app_command::parse(raw).filter(|_| !self.text_steerer.has_started()) {
             if let Some(deps) = &self.deps {
                 deps.hub.send_app_commands(&commands);
@@ -926,6 +947,58 @@ impl CompanionState {
         self.tab = ActiveTab::Timeline;
         self.text_session = buadive_voice::next_session();
         self.goal_edit = TextEdit::new("");
+    }
+
+    /// Only clear the composer when the command was accepted.
+    fn submit_analysis(&mut self) -> bool {
+        let (message, accepted) = match analysis_worker::command(&self.goal_edit.text).unwrap() {
+            AnalysisCommand::Invalid => ("Use /think followed by a question, /think-status, or /think-stop.", false),
+            AnalysisCommand::Start("") => ("Enter /think followed by a question.", false),
+            AnalysisCommand::Start(question) => {
+                let Some(deps) = &self.deps else { return false };
+                let cfg = deps.config.read();
+                if !buadive_providers::ProviderEngine::supports_text_analysis(&cfg.provider, &cfg.model)
+                    || cfg.api().openai_api_key.trim().is_empty()
+                {
+                    self.toast = Some(tr(self.lang(), "Background analysis requires a configured OpenAI API reasoning model.").into());
+                    return false;
+                }
+                let providers = deps.harness.providers.clone();
+                let (kind, model) = (cfg.provider.clone(), cfg.model.clone());
+                let api = buadive_core::ByokConfig {
+                    openai_api_key: cfg.api().openai_api_key.clone(),
+                    openai_base_url: cfg.api().openai_base_url.clone(),
+                    ..Default::default()
+                };
+                let question = question.to_owned();
+                if self.analysis.start(&deps.runtime, &deps.hub, async move {
+                    providers.analyze_text(&kind, &api, &model, &question).await
+                }) {
+                    ("Background analysis started. Use /think-status to check or /think-stop to cancel.", true)
+                } else {
+                    ("Use /think-status to check the current analysis or /think-stop to cancel it.", false)
+                }
+            }
+            AnalysisCommand::Status => {
+                let Some(deps) = &self.deps else { return false };
+                let status = match self.analysis.check(deps.hub.cancel_epoch()) {
+                    AnalysisStatus::Empty => "No background analysis.",
+                    AnalysisStatus::Pending => "Background analysis is still running.",
+                    AnalysisStatus::Ready => {
+                        self.toast = None;
+                        return true;
+                    }
+                    AnalysisStatus::Failed => "Background analysis failed. Check your provider settings and try again.",
+                };
+                (status, true)
+            }
+            AnalysisCommand::Stop => {
+                self.analysis = Analysis::default();
+                ("Background analysis cleared.", true)
+            }
+        };
+        self.toast = Some(tr(self.lang(), message).into());
+        accepted
     }
 
     fn finish_setup(&mut self, settings: bool) {
@@ -1552,6 +1625,7 @@ impl CompanionState {
     }
 
     fn stop_active(&mut self) {
+        self.analysis = Analysis::default();
         if let Some(ref deps) = self.deps {
             let lang = self.lang();
             let _ = buadive_cursor::emergency_release_all_inputs();
@@ -1601,10 +1675,9 @@ impl CompanionState {
         let store = buadive_core::MemoryStore::new_default();
         match store.clear_all() {
             Ok(_) => {
+                self.reset_session();
                 if let Some(ref deps) = self.deps {
                     let result = deps.harness.traces.clear();
-                    // The saved session was cleared separately from recent activity.
-                    self.reset_session();
                     if let Err(e) = result {
                         self.toast = Some(i18n::could_not_clear_recent_activity(lang, e));
                         return;
@@ -1741,6 +1814,7 @@ impl CompanionState {
             let mut cfg = deps.config.write();
             self.cfg_snapshot.notch_anchor = cfg.notch_anchor;
             self.cfg_snapshot.notch_locked = cfg.notch_locked;
+            self.analysis.config_changed(&cfg, &self.cfg_snapshot);
             *cfg = self.cfg_snapshot.clone();
             if save_to_disk {
                 self.toast = cfg.save().err().map(|e| i18n::save_error(self.lang(), e));
@@ -2019,7 +2093,12 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     content = content.child(match s.tab {
         ActiveTab::Timeline => {
             let input = timeline::composer(s, &k, layout.stack);
-            if s.runs.is_empty() || (s.fresh_session && !s.live_status.running) {
+            let answer = s.deps.as_ref().and_then(|deps| s.analysis.answer(deps.hub.cancel_epoch()));
+            if let Some(answer) = answer {
+                col().w_full().grow(1.).shrink().min_h(0.)
+                    .child(timeline::analysis_result(s, &k, answer))
+                    .child(input)
+            } else if s.runs.is_empty() || (s.fresh_session && !s.live_status.running) {
                 layout.home(s, &k, !cx.is_reduced_motion() && cx.window_focused(), input)
             } else {
                 col().w_full().grow(1.).shrink().min_h(0.)
@@ -3300,6 +3379,80 @@ mod tests {
         state.cfg_snapshot.live_word_steer = true;
         state.handle_goal_changed();
         assert!(state.text_steerer.has_started());
+    }
+
+    #[test]
+    fn analysis_command_never_enters_live_word_steering() {
+        let mut state = CompanionState::preview_demo();
+        state.cfg_snapshot.live_word_steer = true;
+        for input in ["/think open the document ", "/Think open the document ", "/think: open the document ", "/think-status open the document ", "/think-stop open the document "] {
+            state.goal_edit = TextEdit::new(input);
+            state.handle_goal_changed();
+            assert!(!state.text_steerer.has_started(), "{input}");
+            state.submit_goal();
+            assert!(!state.text_steerer.has_started(), "{input}");
+            assert_eq!(state.goal_edit.text, input);
+        }
+        assert!(state.toast.as_deref().is_some_and(|message| message.contains("Use /think")));
+    }
+
+    #[test]
+    fn removing_the_analysis_prefix_does_not_steer_before_enter() {
+        let mut state = CompanionState::preview_demo();
+        state.cfg_snapshot.live_word_steer = true;
+        for input in ["/think open the document ", "open the document "] {
+            state.goal_edit = TextEdit::new(input);
+            state.handle_goal_changed();
+            assert!(!state.text_steerer.has_started());
+        }
+        state.goal_edit = TextEdit::new("");
+        state.handle_goal_changed();
+        state.goal_edit = TextEdit::new("open the document ");
+        state.handle_goal_changed();
+        assert!(state.text_steerer.has_started());
+        state.goal_edit = TextEdit::new("/think-stop");
+        state.handle_goal_changed();
+        state.submit_goal();
+        assert!(state.goal_edit.text.is_empty());
+        assert!(!state.text_steerer.has_started());
+    }
+
+    #[tokio::test]
+    async fn provider_account_and_session_changes_cancel_delayed_analysis() {
+        let mut state = CompanionState::preview_demo();
+        let hub = SteeringHub::new();
+        let kind = ProviderKind::OpenAiByok;
+        state.cfg_snapshot.add_account(kind.clone(), "Test", "gpt-5.4-mini").unwrap();
+        state.cfg_snapshot.select_account(kind.clone(), None, "gpt-5.4-mini");
+        let account = state.cfg_snapshot.accounts.iter().find(|a| a.kind == kind).unwrap().id;
+        let resets: [fn(&mut CompanionState); 2] = [
+            |state| state.choose_account(ProviderKind::Codex, None),
+            CompanionState::reset_session,
+        ];
+
+        let start = |state: &mut CompanionState| {
+            let (finish, pending) = tokio::sync::oneshot::channel::<String>();
+            assert!(state.analysis.start(&tokio::runtime::Handle::current(), &hub, async move {
+                Ok(pending.await?)
+            }));
+            finish
+        };
+        let verify = |state: &mut CompanionState| {
+            assert!(matches!(state.analysis.check(hub.cancel_epoch()), AnalysisStatus::Empty));
+            assert_eq!(state.analysis.answer(hub.cancel_epoch()), None);
+            assert!(!hub.is_cancelled());
+        };
+
+        let mut finish = start(&mut state);
+        state.choose_account(kind, Some(account));
+        tokio::time::timeout(Duration::from_secs(1), finish.closed()).await.unwrap();
+        verify(&mut state);
+        for reset in resets {
+            let mut finish = start(&mut state);
+            reset(&mut state);
+            tokio::time::timeout(Duration::from_secs(1), finish.closed()).await.unwrap();
+            verify(&mut state);
+        }
     }
 
     #[test]

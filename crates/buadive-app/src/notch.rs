@@ -1004,6 +1004,11 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
         '\r' | '\n' => {
             let text = st.draft.text().trim().to_string();
             st.replies.selected = None;
+            let analysis_notice = buadive_core::app_command::is_analysis_command(&text).then(|| {
+                let cfg = st.shared.config.read();
+                let notice = tr(cfg.ui_language, "Use the companion command prompt for /think.");
+                (notice, cfg.overlay_scale)
+            });
             st.draft.clear();
             st.typing_active = false;
             let hub = st.shared.hub.clone();
@@ -1012,7 +1017,9 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             start_animation(hwnd, st);
             drop(guard);
             platform::deactivate_focus(hwnd);
-            if !text.is_empty() {
+            if let Some((notice, scale)) = analysis_notice {
+                buadive_cursor::bubbles::show(notice, scale);
+            } else if !text.is_empty() {
                 if let Some(commands) = buadive_core::app_command::parse(&text) {
                     hub.send_app_commands(&commands);
                 } else {

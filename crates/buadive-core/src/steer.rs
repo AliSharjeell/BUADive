@@ -609,12 +609,16 @@ impl SteeringHub {
     /// A repeated final may close a question without replaying an already dispatched command.
     pub fn try_question(&self, event: &SteerEvent) -> bool {
         event.is_user_intent()
+            && !crate::app_command::is_analysis_command(&event.text)
             && matches!(event.signal, SteerSignal::Speech | SteerSignal::UtteranceEnd)
             && !self.is_cancelled()
             && self.question_handler.read().as_ref().is_some_and(|ask| ask(event))
     }
 
     pub fn send(&self, mut event: SteerEvent) {
+        if event.is_user_intent() && crate::app_command::is_analysis_command(&event.text) {
+            return;
+        }
         if self.try_question(&event) {
             return;
         }
@@ -683,6 +687,19 @@ impl SteeringHub {
 
     pub fn cancel_epoch(&self) -> u64 {
         self.cancel_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Wait for Stop even if another foreground run has since reset the cancel flag.
+    pub async fn cancelled_since(&self, epoch: u64) {
+        loop {
+            let notified = self.cancel_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.cancel_epoch() != epoch {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Monotonic intent generation that advances whenever existing planned work becomes
@@ -807,6 +824,26 @@ fn app_commands_do_not_reach_the_agent_or_cancel_a_task() {
     assert_eq!(app.try_recv().unwrap(), AppCommand::StopListening);
     assert_eq!(app.try_recv().unwrap(), AppCommand::HideNotch);
     assert!(agent.try_recv().is_err());
+    assert!(!hub.is_cancelled());
+}
+
+#[test]
+fn analysis_commands_never_reach_foreground_steering() {
+    let hub = SteeringHub::new();
+    let mut foreground = hub.subscribe();
+    hub.set_question_handler(Some(Arc::new(|event| {
+        assert!(!crate::app_command::is_analysis_command(&event.text));
+        false
+    })));
+    for text in ["/think open the document", "/Think open the document", "/think: open the document", "/think-stop now"] {
+        assert!(!hub.try_question(&SteerEvent::text_final(text, 4)));
+        hub.send(SteerEvent::text_partial(text, text, 4));
+        hub.send(SteerEvent::text_final(text, 4));
+        hub.send(SteerEvent::voice_final(text, 4));
+        assert!(foreground.try_recv().is_err(), "{text}");
+    }
+    hub.send(SteerEvent::text_final("open the document", 3));
+    assert_eq!(foreground.try_recv().unwrap().text, "open the document");
     assert!(!hub.is_cancelled());
 }
 
