@@ -4983,7 +4983,14 @@ fn text_matches_needle(haystack: &str, needle: &str) -> bool {
         }
         return false;
     }
-    h.contains(&n)
+    if h.contains(&n) {
+        return true;
+    }
+    // A phrase's punctuation doesn't decide it: "RVT3672 landed, runway 1L" was watched for
+    // while the page said "RVT3672 landed runway 1L".
+    let words = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let wanted = words(&n);
+    wanted.len() > 1 && words(&h).windows(wanted.len()).any(|found| found == wanted)
 }
 
 /// A plain wait this long is waiting for something to happen, not for an
@@ -6015,6 +6022,11 @@ mod tests {
         )
         .unwrap();
         assert!(eval_dom_watch_predicate(&spec_multi, &sf_snap, Some(&s1)).is_some());
+
+        // 7. A phrase matches whatever its punctuation, by whole words
+        assert!(text_matches_needle("RVT3672 landed runway 1L", "RVT3672 landed, runway 1L"));
+        assert!(!text_matches_needle("RVT3672 landed runway 1R", "RVT3672 landed, runway 1L"));
+        assert!(!text_matches_needle("Loading complete", "Loading..."));
     }
 
     #[test]
