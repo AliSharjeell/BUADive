@@ -75,7 +75,9 @@ last frame; after three still spots clicks go straight through. The look after a
 short swipe waits until one of the clicked spots changes (a spot that never changes, such as an icon, must not hold the
 game up) and learns the delay as it goes; otherwise a script hits the same target again. Clicks and drags on points that
 another window or the taskbar covers are not sent. There are no per-game solvers: the
-script is the model's.
+script is the model's. The guide asks for a script only when the model can state the rule for
+every move before the game starts; otherwise (Pingus, tower defence, strategy) it plays move by
+move, since each move needs a look that a script cannot give.
 
 Where colour cannot separate things from a busy background, a script calls `objects()`.
 `detect.rs` runs a network of 224,000 weights (`crates/buadive-agent/models/play_detector.onnx`,

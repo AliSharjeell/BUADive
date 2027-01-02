@@ -5724,7 +5724,7 @@ impl AgentHarness {
                             && last_snap.as_ref().is_some_and(|s| plays_live_game_by_hand(&planned.tool, &planned.args, s, &input.text))
                         {
                             game_hinted = true;
-                            batch_reports.push(format!("- {} not sent: this looks like a live game, where one click or key per reply arrives too late. You have a play tool for this (see the REAL-TIME GAMES guide): take a 480p screenshot if you have none, then call play and start the game from inside the script. If nothing in it moves or times out, send it again.", planned.tool));
+                            batch_reports.push(format!("- {} not sent: this looks like a live game, where one click or key per reply arrives too late. You have a play tool for this (see the REAL-TIME GAMES guide): take a 480p screenshot if you have none, then call play and start the game from inside the script. If your next move depends on seeing what this one does, send it again.", planned.tool));
                             break;
                         }
                         // Catch empty `click {}` hallucinations cleanly before executor dispatch.

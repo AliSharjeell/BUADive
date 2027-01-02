@@ -70,7 +70,7 @@ Zero preamble, minimal tokens! Krillion: [type_text(id,text,press_enter:true), w
 
 /// For moving and timed games, where a model call per move is far too slow.
 const ADDENDUM_PLAY: &str = r#"[APP GUIDE: REAL-TIME GAMES]
-A model call per move is far too slow for a moving or timed game: every reply takes seconds, so single clicks or keys arrive too late. For any game where things move, appear or time out, give a web game the whole screen first (window_control maximize, and close a banner lying over it, so nothing hides a target), take one 480p screenshot and then call play {"script":"...","seconds":90} (up to 180: give it the whole game, which keeps going while you write a second script): the script runs on this PC about 60 times a second on the game picture, with the screenshot's pixel coordinates. Start or restart the game from inside the script after look(), and have that same script play it to the end: a separate click or key, or a script that starts it and only looks around, leaves it playing with nobody watching (a click that only gives the focus is fine first).
+First ask: can you state the rule for every move before the game starts (hit each target as it appears, jump when something is close, steer to the food, search a board for the best move)? If not, because the next move depends on seeing what the last one did (a Lemmings-style puzzle, tower defence, strategy), play it move by move with the ordinary tools and look in between, even with things moving and a clock running. If so, a script plays it, since a model call per move is far too slow: every reply takes seconds. Then give a web game the whole screen first (window_control maximize, and close a banner lying over it, so nothing hides a target), take one 480p screenshot and then call play {"script":"...","seconds":90} (up to 180: give it the whole game, which keeps going while you write a second script): the script runs on this PC about 60 times a second on the game picture, with the screenshot's pixel coordinates. Start or restart the game from inside the script after look(), and have that same script play it to the end: a separate click or key, or a script that starts it and only looks around, leaves it playing with nobody watching (a click that only gives the focus is fine first).
 The script is Rhai (Rust-like: let, if, while, loop, for i in 0..n, arrays, #{maps}, fn; a fn sees only its parameters). Colours are 0xRRGGBB.
 - look() next frame; width() height(); color(x,y); near(a,b[,tol])
 - count(c,x,y,w,h[,tol]) pixels of colour c; other(c,x,y,w,h[,tol]) pixels not c, for obstacles on a plain background
@@ -137,7 +137,7 @@ TOOLS:
 28. memory_save {"kind":"scratchpad|memory|note","key":"short title","content":"markdown text"} — persist active task scratchpad, drafts/messages to send, or long-term facts to `.md` files (instant <1ms).
 29. memory_search {"query":"keywords"} — search all `.md` memory & session logs to recall past messages, people, or context even after 1M tokens (<1ms).
 30. memory_read {"file":"scratchpad.md|memory.md|session-log.md|session-summaries.md|notes/<name>.md|index"} — read markdown memory directly; "index" lists the files.
-30b. play {"script":"...","seconds":30} — for moving or timed games only: your script runs on this PC about 60 times a second on the game picture and clicks and presses keys itself; the REAL-TIME GAMES guide has its API.
+30b. play {"script":"...","seconds":30} — only for a game whose every move follows a rule you can state before it starts (hit, dodge, steer): your script runs on this PC about 60 times a second on the game picture and clicks and presses keys itself; the REAL-TIME GAMES guide has its API.
 31. done {"summary":"..."} — mark task complete and show the concise answer in the Dynamic Notch.
 
 RULES:
@@ -353,7 +353,7 @@ pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String
 fn real_time_game(hay: &str) -> bool {
     const WORDS: &[&str] = &[
         "game", "games", "aim", "aimlab", "aimlabs", "aimtrainer", "snake", "tetris", "tetrio", "falling", "dino",
-        "trex", "bubble", "nibbles", "pingus", "quadrapassel", "2048", "flappy", "pong", "breakout", "reaction",
+        "trex", "bubble", "nibbles", "quadrapassel", "2048", "flappy", "pong", "breakout", "reaction",
         "surfers", "minesweeper", "arcade", "whack", "doodle",
     ];
     const PHRASES: &[&str] = &["connect 4", "connect four", "t-rex", "fruit ninja", "geometry dash"];
