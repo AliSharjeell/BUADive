@@ -323,7 +323,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
 fn custom_stt_api_card(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let lang = s.lang();
     let custom_api = s.cfg_snapshot.voice.stt_backend == SttBackend::CustomApi;
-    let picker = SegmentedControl::new(&["Local", "Custom API"], Some(usize::from(custom_api)))
+    let picker = SegmentedControl::new(&[tr(lang, "Local"), tr(lang, "Custom API")], Some(usize::from(custom_api)))
         .key("seg-stt-backend")
         .fit()
         .on_pick(|s: &mut CompanionState, idx: usize, _| {
@@ -346,12 +346,12 @@ fn custom_stt_api_card(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 (if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) })
                     .gap(2.)
                     .child(
-                        text("Speech recognition backend")
+                        text(tr(lang, "Speech recognition backend"))
                             .font(ui_style(lang, 13., 500.).lh(16.))
                             .color(text_primary()),
                     )
                     .child(
-                        text("Use local on-device models or an OpenAI-compatible /audio/transcriptions API.")
+                        text(tr(lang, "Use local on-device models or an OpenAI-compatible /audio/transcriptions API."))
                             .font(ui_style(lang, 11.5, 400.).lh(15.))
                             .color(text_dim())
                             .wrap(),
@@ -368,7 +368,7 @@ fn custom_stt_api_card(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     .placeholder("https://api.openai.com/v1/audio/transcriptions")
                     .on_edit(|s: &mut CompanionState| &mut s.custom_stt_endpoint_edit)
                     .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
-                    .label("Endpoint URL")
+                    .label(tr(lang, "Endpoint URL"))
                     .build(k)
                     .key("custom-stt-endpoint"),
             )
@@ -378,17 +378,17 @@ fn custom_stt_api_card(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     .placeholder("whisper-1")
                     .on_edit(|s: &mut CompanionState| &mut s.custom_stt_model_edit)
                     .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
-                    .label("Model")
+                    .label(tr(lang, "Model"))
                     .build(k)
                     .key("custom-stt-model"),
             )
             .child(
                 TextInput::new(&s.custom_stt_language_edit)
                     .width(None)
-                    .placeholder("Auto (optional, e.g. en, es, ja)")
+                    .placeholder(tr(lang, "Auto (optional, e.g. en, es, ja)"))
                     .on_edit(|s: &mut CompanionState| &mut s.custom_stt_language_edit)
                     .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
-                    .label("Language (optional)")
+                    .label(tr(lang, "Language (optional)"))
                     .build(k)
                     .key("custom-stt-language"),
             )
@@ -398,20 +398,21 @@ fn custom_stt_api_card(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     .placeholder("BUADIVE_STT_API_KEY")
                     .on_edit(|s: &mut CompanionState| &mut s.custom_stt_key_env_edit)
                     .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
-                    .label("API key environment variable")
+                    .label(tr(lang, "API key environment variable"))
                     .build(k)
                     .key("custom-stt-key-env"),
             )
-            .child(field_label(
+            .child(field_label(tr(
+                lang,
                 "The API key is read from this environment variable at request time and is never saved to config.json.",
-            ))
+            )))
             .child(
                 row()
                     .w_full()
                     .items_center()
                     .gap(12.)
                     .child(
-                        Button::new("Test connection")
+                        Button::new(tr(lang, "Test connection"))
                             .variant(ButtonVariant::Neutral)
                             .control_size(ControlSize::Regular)
                             .on_press(|s: &mut CompanionState| s.test_custom_stt_connection())
@@ -430,7 +431,7 @@ fn custom_stt_api_card(s: &CompanionState, k: &Kit, stack: bool) -> El {
             );
     }
 
-    section_card("Custom STT API", body)
+    section_card(tr(lang, "Custom STT API"), body)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
