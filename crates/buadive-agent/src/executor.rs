@@ -1855,7 +1855,7 @@ impl ToolExecutor {
             "play" => {
                 let script = args.get("script").and_then(Value::as_str).unwrap_or("").trim();
                 anyhow::ensure!(!script.is_empty(), "play requires a non-empty 'script'");
-                let seconds = args.get("seconds").and_then(Value::as_u64).unwrap_or(20).clamp(1, 90);
+                let seconds = args.get("seconds").and_then(Value::as_u64).unwrap_or(20).clamp(1, 180);
                 let area = *self.last_shot.lock();
                 let report = crate::play::on_desktop(
                     script.to_string(),
