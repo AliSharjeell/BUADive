@@ -129,7 +129,27 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     s.cfg_snapshot.voice.cohere_vietnamese,
                     "sw-cohere-vietnamese",
                     |s: &mut CompanionState| {
-                        s.cfg_snapshot.voice.cohere_vietnamese = !s.cfg_snapshot.voice.cohere_vietnamese;
+                        let voice = &mut s.cfg_snapshot.voice;
+                        voice.cohere_vietnamese = !voice.cohere_vietnamese;
+                        voice.cohere_korean &= !voice.cohere_vietnamese;
+                        s.commit_config(true);
+                        if let Some(ref deps) = s.deps {
+                            deps.voice.reload(s.cfg_snapshot.voice.clone());
+                        }
+                    },
+                    k,
+                )
+            }))
+            .children((s.active_custom_speech.is_none() && matches!(s.speech_model, SpeechModel::Cohere2Nano | SpeechModel::Cohere2Q6 | SpeechModel::Cohere2Q8)).then(|| {
+                toggle_row(
+                    tr(lang, "Korean speech (한국어)"),
+                    tr(lang, "Use Korean for speech recognition. Turn off to detect the language automatically."),
+                    s.cfg_snapshot.voice.cohere_korean,
+                    "sw-cohere-korean",
+                    |s: &mut CompanionState| {
+                        let voice = &mut s.cfg_snapshot.voice;
+                        voice.cohere_korean = !voice.cohere_korean;
+                        voice.cohere_vietnamese &= !voice.cohere_korean;
                         s.commit_config(true);
                         if let Some(ref deps) = s.deps {
                             deps.voice.reload(s.cfg_snapshot.voice.clone());
