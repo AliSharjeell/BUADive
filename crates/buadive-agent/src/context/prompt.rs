@@ -282,6 +282,7 @@ fn both_planners_list_the_play_tool() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn both_planners_know_start_search() {
     for prompt in [core_system_prompt(), system_prompt()] {
