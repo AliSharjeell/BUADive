@@ -135,7 +135,13 @@ impl MemoryStore {
             "scratchpad" | "scratch" | "task" => {
                 let path = self.root.join("scratchpad.md");
                 let existing = fs::read_to_string(&path).unwrap_or_default();
-                let updated = upsert_markdown_section(&existing, key, &format!("_Updated {}_\n{}", stamp, content));
+                // A heading at the start of a line would end this section, so the next save would
+                // leave it behind as a stray copy. Indented by a space it is still a heading.
+                let body: Vec<String> = content
+                    .lines()
+                    .map(|line| if line.starts_with('#') { format!(" {line}") } else { line.to_string() })
+                    .collect();
+                let updated = upsert_markdown_section(&existing, key, &format!("_Updated {}_\n{}", stamp, body.join("\n")));
                 fs::write(&path, updated)?;
                 Ok(format!("Saved '{}' to scratchpad.md", key))
             }
@@ -1245,5 +1251,23 @@ mod tests {
         assert_eq!(detect_known_site_brand("https://www.youtube.com/"), Some("youtube"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scratchpad_entries_with_headings_stay_one_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_path_buf());
+        store.save("scratchpad", "Trip", "## Flights\nLHR 09:40\n### Hotel\nOld Inn").unwrap();
+        store.save("scratchpad", "Trip", "## Flights\nLHR 11:15\n### Hotel\nNew Inn").unwrap();
+
+        let pad = store.read("scratchpad", 4096).unwrap();
+        assert_eq!(pad.matches("## Flights").count(), 1, "{pad}");
+        assert!(!pad.contains("09:40") && !pad.contains("Old Inn"), "{pad}");
+
+        // Everything saved is carried into the next conversation.
+        let carried = store.scratchpad_since(Local::now().timestamp() - 120, 4096);
+        for part in ["## Trip", "Flights", "LHR 11:15", "Hotel", "New Inn"] {
+            assert!(carried.contains(part), "{part} missing from {carried}");
+        }
     }
 }
