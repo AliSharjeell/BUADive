@@ -33,6 +33,10 @@ const MAX_INPUTS: u64 = 5_000;
 const LOG_LINES: usize = 30;
 /// A drag no longer than this hits something, as a slicing swipe does.
 const SWIPE_PIXELS: i32 = 48;
+/// A frame of a 60 Hz game and a little over: time for it to see where the pointer went.
+const SETTLE_MS: i64 = 25;
+/// Clicks in a row on spots the pointer did not change, after which clicks stop waiting.
+const STILL_SPOTS: u8 = 3;
 
 /// What the script can touch. Points are pixels of the play area's frame.
 pub trait PlayIo {
@@ -146,6 +150,10 @@ struct Session {
     clicked_at: Instant,
     /// How long a click takes to show here, by what has been seen so far.
     latency: Duration,
+    /// Spots in a row that stayed as they were when the pointer got there.
+    still_spots: u8,
+    /// Whether the game reacts to where the pointer is, so every click waits for it to see.
+    pointer_matters: bool,
     report: PlayReport,
 }
 
@@ -387,6 +395,35 @@ impl Session {
         Ok(())
     }
 
+    /// Moves the pointer to a target and lets the game see it there before the press. Some games
+    /// act on what the pointer was over at their last frame, so a press that arrives with the
+    /// move hits nothing. Where the spot neither moves nor reacts to the pointer, clicks go
+    /// straight through, which is faster.
+    fn settle(&mut self, x: i32, y: i32) -> Result<(), Fail> {
+        if !self.pointer_matters && self.still_spots >= STILL_SPOTS {
+            return Ok(());
+        }
+        self.io.hover(x, y).map_err(|e| fail(e.to_string()))?;
+        self.sleep(SETTLE_MS)?;
+        if self.pointer_matters || self.frame.is_empty() {
+            return Ok(());
+        }
+        let now = self.io.frame().map_err(|e| end(format!("capture failed: {e}")))?;
+        let (x0, y0, x1, y1) = self.clip(x as i64 - 12, y as i64 - 12, 25, 25);
+        let differing = (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                now.len() == self.frame.len() && !near(pixel(&now, self.width, x, y), pixel(&self.frame, self.width, x, y), 30)
+            })
+            .count();
+        if differing >= 6 {
+            self.pointer_matters = true;
+        } else {
+            self.still_spots = self.still_spots.saturating_add(1);
+        }
+        Ok(())
+    }
+
     fn sleep(&mut self, ms: i64) -> Result<(), Fail> {
         let until = Instant::now() + Duration::from_millis(ms.clamp(0, 2_000) as u64);
         loop {
@@ -535,6 +572,7 @@ fn register(engine: &mut Engine, session: &Rc<RefCell<Session>>) {
             s.report.covered += 1;
             return Ok(());
         }
+        s.settle(x, y)?;
         s.io.click(x, y).map_err(|e| fail(e.to_string()))?;
         s.clicked.push((x as i64, y as i64));
         s.clicked_at = Instant::now();
@@ -605,6 +643,8 @@ pub fn run(script: &str, io: Box<dyn PlayIo>, (width, height): (i32, i32), limit
         clicked: Vec::new(),
         clicked_at: now,
         latency: CLICK_SHOWS,
+        still_spots: 0,
+        pointer_matters: false,
         report: PlayReport::default(),
     }));
     let mut engine = Engine::new();
@@ -903,8 +943,30 @@ mod tests {
             short(),
         );
         assert_eq!(report.ended, "the script ended", "{report}");
-        assert_eq!(events, ["click 65 25", "click 65 25"]);
+        assert_eq!(events, ["hover 65 25", "click 65 25", "hover 65 25", "click 65 25"]);
         assert_eq!(report.clicks, 2);
+    }
+
+    #[test]
+    fn a_still_game_is_clicked_straight_away() {
+        let (report, events) = play(
+            r#"look(); click(10, 10); click(30, 10); click(50, 10); click(70, 10); click(90, 10);"#,
+            |_| vec![(60, 20, 11, 11, 0x00ff00)],
+            short(),
+        );
+        assert_eq!(report.clicks, 5, "{report}");
+        assert_eq!(events.iter().filter(|e| e.starts_with("hover")).count(), 3, "{events:?}");
+    }
+
+    #[test]
+    fn a_moving_target_is_pointed_at_before_every_press() {
+        let (report, events) = play(
+            r#"look(); click(100, 65); click(10, 10); click(30, 10); click(50, 10); click(70, 10);"#,
+            runner,
+            short(),
+        );
+        assert_eq!(report.clicks, 5, "{report}");
+        assert_eq!(events.iter().filter(|e| e.starts_with("hover")).count(), 5, "{events:?}");
     }
 
     #[test]
@@ -918,7 +980,8 @@ mod tests {
         assert_eq!(report.ended, "the script ended", "{report}");
         assert_eq!(report.log, [BACK.to_string(), "on".to_string()], "{report}");
         // Both clicks left together. A spot that never changes is waited for only so long.
-        assert_eq!(events, ["click 65 25", "click 5 5", "click 5 5"]);
+        let clicked: Vec<&String> = events.iter().filter(|e| e.starts_with("click")).collect();
+        assert_eq!(clicked, ["click 65 25", "click 5 5", "click 5 5"]);
         assert!(report.elapsed < Duration::from_secs(1), "{report}");
         // A moving target changes its spot at once, before the click can have shown.
         let (report, _) = play(
@@ -965,7 +1028,7 @@ mod tests {
     #[test]
     fn clicks_on_what_covers_the_game_are_not_sent() {
         let (report, events) = play(r#"click(117, 10); drag(10, 10, 119, 10, 20); hover(116, 1); click(10, 10);"#, runner, short());
-        assert_eq!(events, ["click 10 10"]);
+        assert_eq!(events, ["hover 10 10", "click 10 10"]);
         assert_eq!(report.covered, 3, "{report}");
         assert!(report.to_string().contains("covers the game"), "{report}");
     }

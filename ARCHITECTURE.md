@@ -69,8 +69,10 @@ on a laptop GPU they slowed the script from 70 frames a second to 11. On Windows
 Duplication (`buadive-cursor/src/screenshot/duplication.rs`): the GPU copies the game's part of
 the screen and only the pixels of the smaller picture are read, about 1 ms for a whole 4K screen
 where GDI takes about 50. GDI remains the fallback. A click takes about 50 ms to show on a
-desktop (350 ms on an Android emulator), so the look after a click or a short swipe waits until
-one of the clicked spots changes (a spot that never changes, such as an icon, must not hold the
+desktop (350 ms on an Android emulator). A click first moves the pointer and waits a frame
+when the spot moves or reacts to it, since some games act on what the pointer was over on their
+last frame; after three still spots clicks go straight through. The look after a click or a
+short swipe waits until one of the clicked spots changes (a spot that never changes, such as an icon, must not hold the
 game up) and learns the delay as it goes; otherwise a script hits the same target again. Clicks and drags on points that
 another window or the taskbar covers are not sent. There are no per-game solvers: the
 script is the model's.
