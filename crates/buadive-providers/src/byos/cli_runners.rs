@@ -89,7 +89,10 @@ pub async fn run_cli_turn_with_opts(
                 "read-only".into(),
                 "--ephemeral".into(),
                 "-c".into(),
-                format!("model_reasoning_effort=\"{}\"", req.effort.as_str()),
+                format!(
+                    "model_reasoning_effort=\"{}\"",
+                    crate::byok::client::openai_reasoning_effort(&req.model, req.effort)
+                ),
             ]);
             append_codex_fast_args(&mut args, req.codex_fast);
             for p in &image_paths {
@@ -442,8 +445,8 @@ pub async fn run_byok_turn(
                 .to_string()
         }
         ProviderKind::GeminiByok => {
-            let key = crate::byok::client::clean_api_key(&byok.gemini_api_key);
-            if key.is_empty() {
+            let keys = byok.gemini_keys();
+            if keys.is_empty() {
                 return Err(anyhow!("Gemini API key is empty — set it in Settings"));
             }
             let base = crate::byok::client::normalize_gemini_base(&byok.gemini_base_url);
@@ -467,14 +470,22 @@ pub async fn run_byok_turn(
                 base,
                 model
             );
-            let resp = http
-                .post(url)
-                // reqwest errors include the URL, so the key must not be part of it.
-                .header("x-goog-api-key", key)
-                .json(&body)
-                .send()
-                .await?;
-            let resp: Value = crate::byok::client::ensure_success(resp, key).await?.json().await?;
+            let mut keys = keys.into_iter().peekable();
+            let resp = loop {
+                let key = keys.next().expect("the last key returns its answer");
+                let resp = http
+                    .post(&url)
+                    // reqwest errors include the URL, so the key must not be part of it.
+                    .header("x-goog-api-key", key)
+                    .json(&body)
+                    .send()
+                    .await?;
+                match crate::byok::client::ensure_success(resp, key).await {
+                    Err(e) if keys.peek().is_some() && crate::byok::client::another_gemini_key_helps(&format!("{e:#}")) => {}
+                    answer => break answer?,
+                }
+            };
+            let resp: Value = resp.json().await?;
             crate::byok::client::extract_gemini_non_stream_text(&resp)
         }
         _ => return Err(anyhow!("not a BYOK provider")),
@@ -498,7 +509,35 @@ fn redact_secret(text: &str, secret: &str) -> String {
 }
 
 /// Validates a BYOK API key & optional custom Base URL live, returning latency and model info.
+/// With several Gemini keys, each one is checked and named by its position.
 pub async fn test_byok_connection(
+    kind: &ProviderKind,
+    byok: &ByokConfig,
+    model: &str,
+) -> Result<String> {
+    let keys = byok.gemini_keys();
+    if *kind != ProviderKind::GeminiByok || keys.len() < 2 {
+        return test_one_connection(kind, byok, model).await;
+    }
+    let mut checks = tokio::task::JoinSet::new();
+    for (i, key) in keys.iter().enumerate() {
+        let (kind, model) = (kind.clone(), model.to_string());
+        let one = ByokConfig { gemini_api_key: key.to_string(), ..byok.clone() };
+        checks.spawn(async move { (i + 1, test_one_connection(&kind, &one, &model).await) });
+    }
+    let mut results = checks.join_all().await;
+    results.sort_by_key(|(number, _)| *number);
+    let failed: Vec<String> = results
+        .into_iter()
+        .filter_map(|(number, result)| Some(format!("Key {number}: {:#}", result.err()?)))
+        .collect();
+    if failed.is_empty() {
+        return Ok(format!("All {} keys work", keys.len()));
+    }
+    Err(anyhow!("{} of {} keys work. {}", keys.len() - failed.len(), keys.len(), failed.join(" | ")))
+}
+
+async fn test_one_connection(
     kind: &ProviderKind,
     byok: &ByokConfig,
     model: &str,
@@ -604,10 +643,9 @@ pub async fn test_byok_connection(
             Ok(format!("Connected · {}ms", started.elapsed().as_millis()))
         }
         ProviderKind::GeminiByok => {
-            let key = crate::byok::client::clean_api_key(&byok.gemini_api_key);
-            if key.is_empty() {
+            let Some(&key) = byok.gemini_keys().first() else {
                 return Err(anyhow!("Enter a Gemini API key first"));
-            }
+            };
             let base = crate::byok::client::normalize_gemini_base(&byok.gemini_base_url);
             let url = format!("{}/v1beta/models", base);
             let resp = http

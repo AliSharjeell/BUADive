@@ -65,6 +65,11 @@ Switch with switch_tab(target:"whatsapp",fallback_url:"https://web.whatsapp.com/
 const ADDENDUM_GAMES: &str = r#"[APP GUIDE: TIMED GAMES]
 Zero preamble, minimal tokens! Krillion: [type_text(id,text,press_enter:true), wait(wait_for_button:"DESCEND ▼|SURFACE ▲",ms:7500), click(one_of:"DESCEND ▼|SURFACE ▲"), wait(wait_for:"Your answer|Come back tomorrow|Share results",ms:6500)]. Chess: [click(from), click(to), wait(until_change:true,ms:3500)]; verify checkmate before reporting winner."#;
 
+const ADDENDUM_DIAGRAM: &str = r#"[APP GUIDE: DIAGRAM ON SCREEN]
+Draw it over the screen with annotate_screen, not inside an app. Use "duration_ms":120000 and "items" in screen coordinates inside WIN:
+{"type":"box","x":0,"y":0,"width":200,"height":60,"label":"Browser"} | {"type":"circle","cx":0,"cy":0,"rx":60} | {"type":"arrow","from_x":0,"from_y":0,"to_x":0,"to_y":0} | {"type":"line","points":[[0,0],[0,0]]} | {"type":"label","x":0,"y":0,"text":"DNS lookup"}
+One box per idea with a label of a few words (one line), at least 40px apart, arrows from edge to edge for the flow. Add to a diagram with "append":true; clear_annotations removes it. Then answer with done, explaining the diagram in a few sentences, and never mark it quiet."#;
+
 /// Ultra-compact, high-signal system prompt tuned so even lightweight fast models
 /// (`Gemini Helium Low`) execute real Windows desktop tasks accurately in minimal turns.
 const SYSTEM_PROMPT: &str = r#"You are BUADive-Computer, an ultra-fast native Windows desktop automation agent.
@@ -284,7 +289,17 @@ pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String
     if hay.contains("krillion") || hay.contains("chess") || hay.contains("tetris") || hay.contains("falling") {
         parts.push(ADDENDUM_GAMES);
     }
+    // Only the goal counts: a diagram already on screen, or a page about one, is not a request.
+    if crate::harness::screen_diagram_request(goal) {
+        parts.push(ADDENDUM_DIAGRAM);
+    }
     parts.join("\n")
+}
+
+#[test]
+fn a_diagram_request_gets_the_on_screen_guide() {
+    assert!(lazy_app_addendum("chrome.exe", "DNS - Wikipedia", "Explain this with a diagram").contains("DIAGRAM ON SCREEN"));
+    assert!(!lazy_app_addendum("chrome.exe", "Explain with a diagram", "Scroll down").contains("DIAGRAM ON SCREEN"));
 }
 
 pub fn controls_prompt() -> &'static str {

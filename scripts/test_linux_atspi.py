@@ -87,6 +87,22 @@ class Atspi(unittest.TestCase):
         wins, nodes = self.dispatch("snapshot", None, 90, False)
         return next(w for w in wins if w["is_foreground"]), nodes
 
+    def test_pid_filter_skips_background_children_and_keeps_window_identity(self):
+        os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE")
+        desktop = self.worker["A"].get_desktop.return_value
+        active = desktop.get_child_at_index(0)
+        other = accessible("Background", "application")
+        other.get_process_id.return_value = 77
+        desktop.get_child_count.return_value = 2
+        desktop.get_child_at_index.side_effect = [other, active].__getitem__
+        self.frames.append(accessible("Second tab", "frame"))
+
+        selected = self.dispatch("windows", 42)
+        other.get_child_count.assert_not_called()
+        self.assertEqual(len(selected), 2)
+        self.assertEqual(selected, self.dispatch("windows"))
+        other.get_child_count.assert_called_once()
+
     def test_unique_frame_with_title_suffix(self):
         win, nodes = self.snapshot()
         self.assertEqual(self.calls, ["activewindow", "clients"])
@@ -125,6 +141,17 @@ class Atspi(unittest.TestCase):
         }.__contains__
         self.assertEqual(self.dispatch("watch")[1]["name"], "Open")
         self.assertFalse(self.worker["cache"])
+
+    def test_tiny_untitled_helper_windows_are_never_listed(self):
+        # xfwm4 keeps a 5x5 untitled window off-screen and can report it as active.
+        helper = accessible("", "frame")
+        helper.get_extents.return_value = SimpleNamespace(x=-1000, y=-1000, width=5, height=5)
+        helper.get_state_set.return_value.contains.side_effect = {"ACTIVE", "SHOWING"}.__contains__
+        self.frames.insert(0, helper)
+        with patch.dict(os.environ):
+            del os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
+            wins = self.worker["windows"]()
+        self.assertEqual([w["title"] for w in wins], ["BUA Dive docs"])
 
     def test_optional_reads_fail_without_losing_controls_or_siblings(self):
         bad = accessible("bad", "dialog")

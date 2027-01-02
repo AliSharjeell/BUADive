@@ -53,21 +53,32 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         tracing::warn!("Compositor controls unavailable: {e}");
     }
     let (open_companion, quit) = (Arc::clone(&shared.open_companion), Arc::clone(&shared.quit));
+    let tray_config = Arc::clone(&shared.config);
     let lang = shared.config.read().ui_language;
     let logo = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec();
     let spec = TraySpec::new("buadive", "BUA Dive", TrayIcon::rgba(256, 256, logo))
         .tooltip(tr(lang, "BUA Dive · Click to toggle the mic · Right-click to open or quit"))
         .menu(vec![
             TrayItem::action(TrayCommand::Open.id().to_string(), tr(lang, "Open BUA Dive")),
+            TrayItem::action("place-desktop-text", tr(lang, "Place desktop text")),
+            TrayItem::action("clear-desktop-text", tr(lang, "Clear desktop text")),
             TrayItem::action(TrayCommand::Quit.id().to_string(), tr(lang, "Quit BUA Dive")),
         ]);
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => send(Input::Toggle),
-        TrayEvent::Menu(id) => {
-            if let Some(command) = id.parse().ok().and_then(TrayCommand::from_id) {
-                command.signal(&open_companion, &quit);
+        TrayEvent::Menu(id) => match id.as_str() {
+            "place-desktop-text" => {
+                buadive_cursor::desktop_notes::start_place_text(tray_config.read().overlay_scale);
             }
-        }
+            "clear-desktop-text" => {
+                buadive_cursor::desktop_notes::clear_all();
+            }
+            _ => {
+                if let Some(command) = id.parse().ok().and_then(TrayCommand::from_id) {
+                    command.signal(&open_companion, &quit);
+                }
+            }
+        },
         _ => {}
     });
     if let Err(e) = &tray {
@@ -130,7 +141,7 @@ fn handle(input: Input) {
     match input {
         Input::Scale(scale) => {
             if let Some(st) = state_slot().lock().as_mut() {
-                st.scale = scale as f32;
+                st.backing_scale = scale as f32;
                 ensure_timer(Window, st, true);
             }
         }
@@ -176,7 +187,7 @@ fn handle(input: Input) {
 
 /// Mouse events arrive in points. The shared hit test expects painted pixels.
 fn pixels(x: f64, y: f64) -> (i32, i32) {
-    let scale = state_slot().lock().as_ref().map_or(1.0, |st| st.scale) as f64;
+    let scale = state_slot().lock().as_ref().map_or(1.0, |st| st.backing_scale) as f64;
     ((x * scale) as i32, (y * scale) as i32)
 }
 

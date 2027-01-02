@@ -12,11 +12,15 @@ use buadive_agent::ToolExecutor;
 use buadive_core::{AppConfig, SteeringHub};
 use buadive_cursor::{emergency_release_all_inputs, AppCatalog, DiveLensStore};
 use buadive_uia::UiaEngine;
+use parking_lot::Mutex;
 use serde_json::{json, Value};
+use std::future::Future;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -129,17 +133,59 @@ pub fn handle_protocol_message(msg: &Value) -> Result<Option<Value>, (Value, Str
     }
 }
 
+/// The tool calls in flight, which `desktop_stop` and `notifications/cancelled` can end.
+#[derive(Clone, Default)]
+struct Calls(Arc<Mutex<Vec<Call>>>);
+
+struct Call {
+    key: u64,
+    id: Value,
+    stop: SteeringHub,
+    /// The client cancelled this request, so it expects no reply.
+    silent: bool,
+}
+
+impl Calls {
+    /// Registers a request and returns its key and its own cancel signal.
+    fn begin(&self, id: Value) -> (u64, SteeringHub) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let key = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stop = SteeringHub::new();
+        self.0.lock().push(Call { key, id, stop: stop.clone(), silent: false });
+        (key, stop)
+    }
+
+    /// Forgets a finished request and says whether it should still be answered.
+    fn finish(&self, key: u64) -> bool {
+        let mut calls = self.0.lock();
+        let Some(at) = calls.iter().position(|c| c.key == key) else { return false };
+        !calls.remove(at).silent
+    }
+
+    fn stop_all(&self) {
+        self.0.lock().iter().for_each(|c| c.stop.request_cancel());
+    }
+
+    fn cancel(&self, id: &Value) {
+        for call in self.0.lock().iter_mut().filter(|c| c.id == *id) {
+            call.silent = true;
+            call.stop.request_cancel();
+        }
+    }
+}
+
 async fn dispatch_tool_call(
     executor: &ToolExecutor,
-    hub: &SteeringHub,
+    calls: &Calls,
     lens: &DiveLensStore,
     cfg: &AppConfig,
     name: &str,
     args: &Value,
+    stop: SteeringHub,
 ) -> Value {
     match name {
         "desktop_stop" => {
-            hub.request_cancel();
+            calls.stop_all();
             let (keys, buttons) = emergency_release_all_inputs();
             tool_text_result(
                 format!(
@@ -229,8 +275,9 @@ async fn dispatch_tool_call(
                         .unwrap_or_else(|| "Active window".into()),
                     detail: tool_args.to_string(),
                 };
+                let hub = stop.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
-                    crate::confirm::request_human_confirmation(&req)
+                    crate::confirm::request_human_confirmation_live(&req, None, Some(hub))
                 })
                 .await
                 .unwrap_or(crate::confirm::ConfirmOutcome::Denied);
@@ -241,8 +288,12 @@ async fn dispatch_tool_call(
                     );
                 }
             }
+            // The macOS dialog cannot be closed from here, so check again before acting.
+            if stop.is_cancelled() {
+                return tool_text_result("Stopped before the action ran.", true);
+            }
             match executor
-                .execute(tool, &tool_args, snap.as_ref(), cfg)
+                .execute_observed(tool, &tool_args, snap.as_ref(), cfg, true, Some(stop))
                 .await
             {
                 Ok(exec) => tool_text_result(
@@ -258,16 +309,72 @@ async fn dispatch_tool_call(
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub async fn run_stdio_server() -> Result<()> {
-    let cfg = AppConfig::load();
-    let hub = SteeringHub::new();
-    let lens = DiveLensStore::new();
+    let cfg = Arc::new(AppConfig::load());
+    let lens = Arc::new(DiveLensStore::new());
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
-    let executor = ToolExecutor::new(uia, None, apps);
+    let executor = Arc::new(ToolExecutor::new(uia, None, apps));
+    let calls = Calls::default();
 
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
+    let (line_tx, lines) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // A client that stops reading its replies must not stall the requests.
+    let (replies, outgoing) = std::sync::mpsc::channel::<Value>();
+    let writer = std::thread::spawn(move || -> Result<()> {
+        let mut stdout = std::io::stdout();
+        for reply in outgoing {
+            writeln!(stdout, "{}", serde_json::to_string(&reply)?)?;
+            stdout.flush()?;
+        }
+        Ok(())
+    });
+
+    let shared = calls.clone();
+    let run = move |name: String, args: Value, stop: SteeringHub| {
+        let (executor, calls, lens, cfg) = (executor.clone(), shared.clone(), lens.clone(), cfg.clone());
+        async move { dispatch_tool_call(&executor, &calls, &lens, &cfg, &name, &args, stop).await }
+    };
+    serve_stdio(lines, replies, calls, run).await?;
+    writer.join().map_err(|_| anyhow::anyhow!("MCP writer stopped"))?
+}
+
+/// Reads requests while a tool call runs, so `desktop_stop` and `notifications/cancelled` can
+/// reach it. Tool calls still run one at a time, in the order they arrive.
+async fn serve_stdio<F, Fut>(
+    mut lines: mpsc::UnboundedReceiver<std::io::Result<String>>,
+    replies: std::sync::mpsc::Sender<Value>,
+    calls: Calls,
+    run: F,
+) -> Result<()>
+where
+    F: Fn(String, Value, SteeringHub) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Value> + Send,
+{
+    let run = Arc::new(run);
+    let (queue, mut queued) = mpsc::unbounded_channel::<(u64, Value, String, Value, SteeringHub)>();
+    let worker = tokio::spawn({
+        let (run, calls, replies) = (run.clone(), calls.clone(), replies.clone());
+        async move {
+            while let Some((key, id, name, args, stop)) = queued.recv().await {
+                let result = if stop.is_cancelled() {
+                    tool_text_result("Stopped before it ran.", true)
+                } else {
+                    run(name, args, stop).await
+                };
+                if calls.finish(key) {
+                    let _ = replies.send(jsonrpc_ok(id, result));
+                }
+            }
+        }
+    });
+
+    while let Some(line) = lines.recv().await {
         let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -276,25 +383,31 @@ pub async fn run_stdio_server() -> Result<()> {
         let msg: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let err = jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}"));
-                writeln!(stdout, "{}", serde_json::to_string(&err)?)?;
-                stdout.flush()?;
+                let _ = replies.send(jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}")));
                 continue;
             }
         };
-        let reply = match handle_protocol_message(&msg) {
-            Ok(Some(v)) => Some(v),
-            Ok(None) => None,
-            Err((id, name, args)) => {
-                let result = dispatch_tool_call(&executor, &hub, &lens, &cfg, &name, &args).await;
-                Some(jsonrpc_ok(id, result))
+        if msg["method"] == "notifications/cancelled" {
+            calls.cancel(&msg["params"]["requestId"]);
+            continue;
+        }
+        match handle_protocol_message(&msg) {
+            Ok(Some(reply)) => {
+                let _ = replies.send(reply);
             }
-        };
-        if let Some(resp) = reply {
-            writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
-            stdout.flush()?;
+            Ok(None) => {}
+            Err((id, name, args)) if name == "desktop_stop" => {
+                let result = run(name, args, SteeringHub::new()).await;
+                let _ = replies.send(jsonrpc_ok(id, result));
+            }
+            Err((id, name, args)) => {
+                let (key, stop) = calls.begin(id.clone());
+                let _ = queue.send((key, id, name, args, stop));
+            }
         }
     }
+    drop(queue);
+    worker.await?;
     Ok(())
 }
 
@@ -485,7 +598,7 @@ pub async fn run_http_server(bind_addr: &str) -> Result<()> {
     }));
 
     let cfg = Arc::new(AppConfig::load());
-    let hub = Arc::new(SteeringHub::new());
+    let calls = Calls::default();
     let lens = Arc::new(DiveLensStore::new());
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
@@ -503,7 +616,7 @@ pub async fn run_http_server(bind_addr: &str) -> Result<()> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let executor = Arc::clone(&executor);
-        let hub = Arc::clone(&hub);
+        let calls = calls.clone();
         let lens = Arc::clone(&lens);
         let cfg = Arc::clone(&cfg);
         let token = Arc::clone(&token);
@@ -562,7 +675,9 @@ pub async fn run_http_server(bind_addr: &str) -> Result<()> {
                                     Ok(Some(v)) => Some(v),
                                     Ok(None) => None,
                                     Err((id, name, args)) => {
-                                        let res = dispatch_tool_call(&executor, &hub, &lens, &cfg, &name, &args).await;
+                                        let (key, stop) = calls.begin(id.clone());
+                                        let res = dispatch_tool_call(&executor, &calls, &lens, &cfg, &name, &args, stop).await;
+                                        calls.finish(key);
                                         Some(jsonrpc_ok(id, res))
                                     }
                                 };
@@ -640,6 +755,59 @@ mod tests {
         assert_eq!(path, "/mcp");
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["method"], "ping");
+    }
+
+    /// Stands in for a desktop action: `wait` runs until it is stopped.
+    async fn fake_call(calls: Calls, name: String, args: Value, stop: SteeringHub) -> Value {
+        if name == "desktop_stop" {
+            calls.stop_all();
+            return tool_text_result("Stopped.", false);
+        }
+        if args["tool"] == "wait" {
+            tokio::select! {
+                _ = stop.cancelled() => return tool_text_result("Action failed: Cancelled by user", true),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            }
+        }
+        tool_text_result("Done.", false)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_and_cancel_reach_the_call_in_progress() {
+        let (line_tx, lines) = mpsc::unbounded_channel();
+        let (replies, received) = std::sync::mpsc::channel::<Value>();
+        let calls = Calls::default();
+        let shared = calls.clone();
+        let server = tokio::spawn(serve_stdio(lines, replies, calls, move |name, args, stop| {
+            fake_call(shared.clone(), name, args, stop)
+        }));
+        let send = |line: Value| line_tx.send(Ok(line.to_string())).unwrap();
+        let act = |id: u64, tool: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"desktop_act","arguments":{"tool":tool}}});
+        let next = || received.recv_timeout(std::time::Duration::from_secs(5)).expect("reply in time");
+        let settle = || std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // A stop ends the running call and the one queued behind it.
+        send(act(10, "wait"));
+        send(act(11, "click"));
+        settle();
+        send(json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"desktop_stop","arguments":{}}}));
+        let mut got = [next(), next(), next()];
+        got.sort_by_key(|reply| reply["id"].as_u64());
+        assert!(got[0]["result"]["isError"].as_bool().unwrap(), "{got:?}");
+        assert_eq!(got[1]["result"]["content"][0]["text"], "Stopped before it ran.");
+        assert_eq!(got[2]["result"]["content"][0]["text"], "Stopped.");
+
+        // A cancelled request gets no reply; the next call runs normally.
+        send(act(13, "wait"));
+        settle();
+        send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":13}}));
+        send(act(14, "click"));
+        let reply = next();
+        assert_eq!((reply["id"].as_u64(), reply["result"]["content"][0]["text"].as_str()), (Some(14), Some("Done.")));
+
+        drop(line_tx);
+        server.await.unwrap().unwrap();
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

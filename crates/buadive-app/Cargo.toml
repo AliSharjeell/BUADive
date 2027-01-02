@@ -43,6 +43,7 @@ zip = { version = "6", default-features = false, features = ["deflate"] }
 windows.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rune-shell = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false }
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["AVSpeechSynthesis", "std"] }

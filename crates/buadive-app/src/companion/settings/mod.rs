@@ -1,4 +1,5 @@
 pub(super) mod controls;
+pub(super) mod custom_speech;
 pub(super) mod model;
 pub(super) mod storage;
 #[cfg(target_os = "macos")]

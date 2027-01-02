@@ -1,6 +1,6 @@
 // not Bend: upstream fontdue adapter for Linux font collections.
 //! Inter is shipped with the app so native overlays and the Rune UI share metrics.
-//! When text contains scripts missing from Inter (such as Arabic), we fall back to a system font
+//! When text contains scripts missing from Inter (such as Arabic and Hebrew), we fall back to a system font
 //! and apply contextual shaping + visual BiDi ordering for `fontdue`'s glyph-by-glyph rasterizer.
 use fontdue::{Font, FontSettings};
 use std::sync::OnceLock;
@@ -253,8 +253,17 @@ fn is_arabic_presentation(c: char) -> bool {
     matches!(c, '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
 }
 
+fn is_hebrew(c: char) -> bool {
+    matches!(c, '\u{0590}'..='\u{05FF}' | '\u{FB1D}'..='\u{FB4F}')
+}
+
+/// Invisible marks that only tell a text engine which way to go. Drawn directly they are boxes.
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 fn is_rtl_char(c: char) -> bool {
-    is_arabic_base(c) || is_arabic_presentation(c)
+    is_arabic_base(c) || is_arabic_presentation(c) || is_hebrew(c)
 }
 
 /// Measure and paint the same positioned glyphs. A Sindhi letter can have several
@@ -267,7 +276,7 @@ fn layout(
 ) -> f32 {
     let mut pen = 0.0;
     let plain = |run: &str, pen: &mut f32, emit: &mut dyn FnMut(&Font, u16, f32, f32)| {
-        for ch in run.chars() {
+        for ch in run.chars().filter(|&c| !is_direction_mark(c)) {
             let (face, fallback) = face_for(primary, ch);
             let glyph = face.lookup_glyph_index(ch);
             emit(face, glyph, *pen, 0.0);
@@ -275,7 +284,7 @@ fn layout(
             *pen += if fallback { width.max(0.) } else { advance(width, px) };
         }
     };
-    if !text.chars().any(is_arabic_base) {
+    if !text.chars().any(|c| is_arabic_base(c) || is_hebrew(c)) {
         plain(text, &mut pen, &mut emit);
         return pen;
     }
@@ -299,7 +308,8 @@ fn layout(
             // Keep missing symbols addressable even next to combining marks.
             buffer.set_cluster_level(rustybuzz::BufferClusterLevel::MonotoneCharacters);
             buffer.set_direction(rustybuzz::Direction::RightToLeft);
-            buffer.set_script(rustybuzz::script::ARABIC);
+            let hebrew = run.chars().any(is_hebrew) && !run.chars().any(is_arabic_base);
+            buffer.set_script(if hebrew { rustybuzz::script::HEBREW } else { rustybuzz::script::ARABIC });
             let shaped = rustybuzz::shape(face, &[], buffer);
             let scale = px / face.units_per_em() as f32;
             for (glyph, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
@@ -325,6 +335,16 @@ fn layout(
     pen
 }
 
+fn is_hangul(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}' | '\u{302E}'..='\u{302F}' |
+        '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' |
+        '\u{AC00}'..='\u{D7A3}' | '\u{D7B0}'..='\u{D7FF}' |
+        '\u{FFA0}'..='\u{FFDC}'
+    )
+}
+
 fn face_for<'a>(primary: &'a Font, ch: char) -> (&'a Font, bool) {
     if primary.lookup_glyph_index(ch) != 0 {
         return (primary, false);
@@ -342,10 +362,13 @@ fn face_for<'a>(primary: &'a Font, ch: char) -> (&'a Font, bool) {
             }
         }
     } else {
-        if let Some(fb) = chinese_fallback(semibold) {
-            if fb.lookup_glyph_index(ch) != 0 {
-                return (fb, true);
-            }
+        // fontdue also reads Hiragino Sans GB's legacy cmap, where U+B2E4 (다)
+        // collides with the GB2312 code for 蹭. Never use that mapping for Hangul.
+        if !(cfg!(target_os = "macos") && is_hangul(ch))
+            && let Some(fb) = chinese_fallback(semibold)
+            && fb.lookup_glyph_index(ch) != 0
+        {
+            return (fb, true);
         }
         if let Some(fb) = cjk_fallback(semibold) {
             if fb.lookup_glyph_index(ch) != 0 {
@@ -505,6 +528,89 @@ mod tests {
         assert_eq!(glyphs[2].1, arabic.lookup_glyph_index('ب'));
         assert!((glyphs[2].2 - glyphs[1].2 - char_advance(primary, ch, 22.)).abs() < 0.01);
         assert_eq!(width, measure_text(&format!("ب{ch}ت"), 22., Some(primary)));
+    }
+
+    /// The characters of `text` from left to right, as they are painted.
+    fn painted(text: &str) -> Vec<(u16, f32)> {
+        let mut glyphs = Vec::new();
+        layout(inter(false).unwrap(), text, 22., |_, id, x, _| glyphs.push((id, x)));
+        assert!(glyphs.windows(2).all(|pair| pair[0].1 <= pair[1].1), "{text}");
+        glyphs
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn orders_hebrew_right_to_left_and_keeps_english_and_numbers_intact() {
+        for (text, visual) in [
+            ("שלום", "םולש"),
+            ("תפתח YouTube עכשיו", "וישכע YouTube חתפת"),
+            ("(שלום)", "(םולש)"),
+            ("Open מחשבון now", "Open ןובשחמ now"),
+            ("3 הודעות", "תועדוה 3"),
+            ("הנחה 50%", "50% החנה"),
+        ] {
+            let want: Vec<u16> = visual
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .map(|c| face_for(inter(false).unwrap(), c).0.lookup_glyph_index(c))
+                .collect();
+            let painted = painted(text);
+            let spaces: Vec<u16> = [inter(false).unwrap(), &arabic_font().unwrap().0]
+                .iter()
+                .map(|f| f.lookup_glyph_index(' '))
+                .collect();
+            let bracket = visual.starts_with('(');
+            let got: Vec<u16> = painted.iter().map(|g| g.0).filter(|id| !spaces.contains(id)).collect();
+            if bracket {
+                // The brackets come from the Hebrew font inside a Hebrew run, mirrored by the shaper.
+                let face = &arabic_font().unwrap().0;
+                assert_eq!(got.first(), Some(&face.lookup_glyph_index('(')));
+                assert_eq!(got.last(), Some(&face.lookup_glyph_index(')')));
+                assert_eq!(got[1..got.len() - 1], want[1..want.len() - 1], "{text}");
+            } else {
+                assert_eq!(got, want, "{text}");
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn hebrew_points_and_direction_marks_take_no_room() {
+        let font = inter(false);
+        let plain = measure_text("שלום", 22., font);
+        assert!((measure_text("שָׁלוֹם", 22., font) - plain).abs() < 1.0);
+        assert!((measure_text("\u{200F}שלום\u{200E}", 22., font) - plain).abs() < 0.01);
+        assert_eq!(measure_text("\u{200E}Open", 22., font), measure_text("Open", 22., font));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn renders_hebrew_via_system_fallback() {
+        for bold in [false, true] {
+            for ch in 'א'..='ת' {
+                let (face, used_fb) = face_for(inter(bold).unwrap(), ch);
+                assert!(used_fb && face.lookup_glyph_index(ch) != 0, "{ch}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hangul_uses_the_korean_face_even_when_a_legacy_chinese_cmap_matches() {
+        for bold in [false, true] {
+            let primary = inter(bold).unwrap();
+            let korean = cjk_fallback(bold).unwrap();
+            let chinese = chinese_fallback(bold).unwrap();
+            for ch in "ㄷㅏ".chars().chain('가'..='힣') {
+                let (face, fallback) = face_for(primary, ch);
+                assert!(fallback && std::ptr::eq(face, korean), "{ch}, bold={bold}");
+                assert_ne!(face.lookup_glyph_index(ch), 0, "{ch}, bold={bold}");
+            }
+            // The actual Han characters that collided with 다 and 쪽 still use the Chinese face.
+            for ch in ['蹭', '式'] {
+                assert!(std::ptr::eq(face_for(primary, ch).0, chinese), "{ch}, bold={bold}");
+            }
+        }
     }
 
     #[cfg(any(target_os = "macos", windows))]

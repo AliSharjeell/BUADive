@@ -45,6 +45,10 @@ A drawing request is not finished while nothing has marked the canvas: the harne
 refuses that `done` twice at most. Excalidraw goes back to the selection tool after
 each shape, so `shapes.rs` chooses the shape tool again before every drag.
 
+"Explain it with a diagram" or "draw it on my screen" (`screen_diagram_request`) is
+drawn over the screen with `annotate_screen` instead of in an app: the prompt gets a
+short diagram guide, and that tool counts as drawing.
+
 Games, video and canvas pages have no controls to read. The harness finds the picture
 (`media_region`), sends frames of just that region, and caps waits at 3 seconds,
 because a game does not wait for the model.
@@ -57,7 +61,7 @@ because a game does not wait for the model.
 - Claude: `claude -p` with stream-json in and out (`byos/claude_stream.rs`). Effort is
   passed in a settings file, because a `CLAUDE_CODE_EFFORT_LEVEL` in the user's Claude
   settings would override `--effort`
-- Antigravity, Cursor, Kiro, OpenCode: ACP (`byos/acp.rs`)
+- Antigravity, Cursor, Grok (`grok agent --no-leader stdio`), Kiro, OpenCode: ACP (`byos/acp.rs`). Grok and OpenCode fall back to their CLI runners if ACP cannot start
 - API keys (OpenAI, Anthropic, Gemini, Freebuff, OpenAI-compatible): direct HTTP
   (`byok/client.rs`); keys are stored in the OS keyring
 
@@ -85,6 +89,14 @@ is its local eyes:
 - Local reflex and stream reflex (the latter in shadow mode only, via
   `BUADIVE_STREAM_SHADOW`).
 
+### Speech models
+
+The built-in models are pinned downloads (`install.rs`), and how each is decoded follows
+from its file name (`SttModelFamily` in `buadive-voice/src/ffi.rs`). A model added from a
+Hugging Face link (`install/custom.rs`) has no known name: it is decoded in windows, and
+its languages and limits come from what the speech runtime reports about it. It is kept in
+config, and is only saved once the runtime has loaded it.
+
 ## Memory and the session
 
 Two layers, both in `%APPDATA%\BUADive-Computer\memory\`.
@@ -103,7 +115,7 @@ Two layers, both in `%APPDATA%\BUADive-Computer\memory\`.
 and in Rust, so there is no index to maintain and no embedding model in RAM. A new
 request also gets up to three related older sections automatically (`recall_for`).
 
-**The session chain** (`buadive-agent/src/session_chain.rs`), saved as `session.json`:
+**The session chain** (`buadive-agent/src/tasks/session_chain.rs`), saved as `session.json`:
 one transcript of requests, actions with clipped results, replies and handoff notes,
 plus recent turns, carried actions and the last notes. The app and `buadive run` load it
 at start, so a relaunch continues where it left off; "New session", `run --fresh` or

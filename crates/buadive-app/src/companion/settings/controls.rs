@@ -1,4 +1,36 @@
 use super::super::*;
+use buadive_core::config::OverlayScale;
+
+fn overlay_slider(k: &Kit, lang: UiLanguage, key: &'static str, label: &'static str, value: f32, max: u16,
+                  set: fn(&mut OverlayScale, u16)) -> El {
+    let label = tr(lang, label);
+    let percent = (value * 100.).round();
+    col().w_full().gap(4.)
+        .child(row().w_full().justify_between()
+            .child(text(label).font(ui_style(lang, 13., 500.)).color(text_primary()))
+            .child(text(format!("{percent:.0}%")).font(ui_style(lang, 13., 500.)).color(text_primary())))
+        .child(rune_kit::Slider::new(key, percent)
+            .range(100.0..=max as f32)
+            .step(5.)
+            .fill()
+            .label(label)
+            .hide_label()
+            .value_text(format!("{percent:.0}%"))
+            .on_change(move |s: &mut CompanionState, value, done| {
+                set(&mut s.cfg_snapshot.overlay_scale, value.round() as u16);
+                if let Some(deps) = &s.deps {
+                    let scale = s.cfg_snapshot.overlay_scale;
+                    deps.config.write().overlay_scale = scale;
+                    buadive_cursor::bubbles::resize(scale);
+                    buadive_cursor::desktop_notes::resize(scale);
+                    crate::notch::wake();
+                    if done {
+                        s.toast = deps.config.read().save().err().map(|e| i18n::save_error(s.lang(), e));
+                    }
+                }
+            })
+            .build(k))
+}
 
 pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let lang = s.lang();
@@ -65,15 +97,20 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                             .build(k),
                     ),
             )
+            .child(overlay_slider(k, lang, "notch-size", "Notch and bubble size",
+                s.cfg_snapshot.overlay_scale.size(), OverlayScale::MAX_SIZE, |v, n| v.size_percent = n))
+            .child(overlay_slider(k, lang, "notch-text", "Notch and bubble text scale",
+                s.cfg_snapshot.overlay_scale.text(), OverlayScale::MAX_TEXT, |v, n| v.text_percent = n))
             .child(toggle_row(
                 tr(lang, "Show notch at bottom"),
                 tr(lang, "Keep browser tabs clear. The panel floats above the bottom edge and expands upward."),
                 s.cfg_snapshot.bottom_notch,
                 "sw-bottom-notch",
                 |s: &mut CompanionState| {
-                    s.cfg_snapshot.bottom_notch = !s.cfg_snapshot.bottom_notch;
-                    s.commit_config(true);
-                    crate::notch::wake();
+                    s.change_notch_placement(|cfg| {
+                        cfg.bottom_notch = !cfg.bottom_notch;
+                        cfg.notch_anchor = None;
+                    });
                 },
                 k,
             ))
@@ -83,12 +120,38 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 s.cfg_snapshot.floating_notch,
                 "sw-floating-notch",
                 |s: &mut CompanionState| {
-                    s.cfg_snapshot.floating_notch = !s.cfg_snapshot.floating_notch;
-                    s.commit_config(true);
-                    crate::notch::wake();
+                    s.change_notch_placement(|cfg| {
+                        cfg.floating_notch = !cfg.floating_notch;
+                        cfg.notch_anchor = None;
+                    });
                 },
                 k,
             )))
+            .children(cfg!(any(windows, target_os = "macos")).then(|| toggle_row(
+                tr(lang, "Lock notch position"),
+                tr(lang, "Turn off to drag the notch anywhere on screen. It stays where you leave it."),
+                s.cfg_snapshot.notch_locked,
+                "sw-lock-notch",
+                |s: &mut CompanionState| {
+                    s.change_notch_placement(|cfg| cfg.notch_locked = !cfg.notch_locked);
+                },
+                k,
+            )))
+            .children((cfg!(any(windows, target_os = "macos")) && s.cfg_snapshot.notch_anchor.is_some()).then(|| line()
+                .child(label_column().gap(2.0)
+                    .child(text(tr(lang, "Moved notch")).font(ui_style(lang, 13.0, 500.0).lh(16.0)).color(text_primary()))
+                    .child(text(tr(lang, "Put the notch back on the screen edge chosen above."))
+                        .font(ui_style(lang, 11.5, 400.0).lh(15.0))
+                        .color(text_dim())
+                        .wrap()))
+                .child(Button::new(tr(lang, "Reset position"))
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut CompanionState| {
+                        s.change_notch_placement(|cfg| cfg.notch_anchor = None);
+                    })
+                    .build(k)
+                    .key("btn-reset-notch"))))
             .child(toggle_row(
                 tr(lang, "Hide notch"),
                 &i18n::hide_notch_subtitle(lang),
@@ -125,6 +188,50 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     crate::notch::wake();
                 }, k,
             ))
+            .child(
+                line()
+                    .child(
+                        label_column()
+                            .gap(2.0)
+                            .child(
+                                text(tr(lang, "Place desktop text"))
+                                    .font(ui_style(lang, 13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text(tr(lang, "Click anywhere on your desktop to pin draggable text with color and size controls."))
+                                    .font(ui_style(lang, 11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .items_center()
+                            .child(
+                                Button::new(tr(lang, "Place text"))
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut CompanionState| {
+                                        let scale = s.cfg_snapshot.overlay_scale;
+                                        buadive_cursor::desktop_notes::start_place_text(scale);
+                                    })
+                                    .build(k)
+                                    .key("btn-place-desktop-text"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "Clear"))
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|_: &mut CompanionState| {
+                                        buadive_cursor::desktop_notes::clear_all();
+                                    })
+                                    .build(k)
+                                    .key("btn-clear-desktop-text"),
+                            ),
+                    ),
+            )
             .children(cfg!(unix).then(|| toggle_row(
                 tr(lang, "Answers on screen"),
                 tr(lang, "Show replies on the display with your pointer instead of in the notch. Replies follow the pointer between displays. Skip confirmations of visible actions. Esc hides the reply."),
@@ -214,6 +321,21 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             ))
+            .children(cfg!(target_os = "macos").then(|| toggle_row(
+                tr(lang, "Human takeover"),
+                tr(lang, "Pause when you click, scroll, or type. Say Continue to resume."),
+                s.cfg_snapshot.human_takeover_enabled,
+                "sw-human-takeover",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.human_takeover_enabled = !s.cfg_snapshot.human_takeover_enabled;
+                    s.commit_config(true);
+                    #[cfg(target_os = "macos")]
+                    if s.cfg_snapshot.human_takeover_enabled {
+                        buadive_cursor::input::request_takeover_access();
+                    }
+                },
+                k,
+            )))
             .child(toggle_row(
                 tr(lang, "Stream actions incrementally"),
                 tr(lang, "Dispatch validated actions as tokens arrive instead of waiting for full replies."),

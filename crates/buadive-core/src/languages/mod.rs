@@ -10,7 +10,9 @@
 //! | [`bengali`] | Bengali | `command`, `lead`, `interpret`, `normalize`, fillers, `answer` |
 //! | [`chinese`] | CJK | `command`, `lead`, `interpret`, `normalize`, labels, `answer` |
 //! | [`french`] | Latin | `command`, `lead`, `interpret`, `fold`, `answer`, labels |
+//! | [`hebrew`] | Hebrew | `command`, `lead`, `interpret`, `normalize`, fillers, `is_negated`, `hey_dive`, `answer` |
 //! | [`indonesian`] | Latin | `command`, `answer` |
+//! | [`korean`] | Hangul | `command`, `lead`, `interpret`, `normalize`, `answer` |
 //! | [`romanian`] | Latin | `command`, `lead`, `interpret`, `fold`, `spelled`, `answer` |
 //! | [`russian`] | Cyrillic | `command`, `lead`, `interpret`, fillers |
 //! | [`turkish`] | Latin | `command` |
@@ -23,7 +25,9 @@ pub mod arabic;
 pub mod bengali;
 pub mod chinese;
 pub mod french;
+pub mod hebrew;
 pub mod indonesian;
+pub mod korean;
 pub mod romanian;
 pub mod russian;
 pub mod turkish;

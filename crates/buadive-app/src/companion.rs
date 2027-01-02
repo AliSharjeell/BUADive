@@ -1,4 +1,5 @@
 mod accounts;
+mod custom_speech;
 mod layout;
 mod providers;
 mod settings;
@@ -12,9 +13,10 @@ use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
 };
+use buadive_core::trace::CompletedRun;
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
-    SteerEvent, SteeringHub, TraceEventKind, UiLanguage,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SpeechOutput,
+    SteerEvent, SteeringHub, SttBackend, TraceEventKind, UiLanguage, Uuid,
 };
 use buadive_providers::{
     discovery::fallback_models, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
@@ -224,22 +226,35 @@ impl AppDeps {
 /// shell in `QXcbClipboard::waitForClipboardEvent()` (KDE bug 446581). A single
 /// long-lived owner answers clipboard-manager requests immediately and keeps the
 /// copied text available after the click.
-fn write_clipboard(text: &str) -> Result<(), arboard::Error> {
-    static CLIPBOARD: parking_lot::Mutex<Option<arboard::Clipboard>> = parking_lot::Mutex::new(None);
+static CLIPBOARD: parking_lot::Mutex<Option<arboard::Clipboard>> = parking_lot::Mutex::new(None);
+
+fn with_clipboard<T>(
+    f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+) -> Result<T, arboard::Error> {
     let mut guard = CLIPBOARD.lock();
     if guard.is_none() {
         *guard = Some(arboard::Clipboard::new()?);
     }
     let clipboard = guard.as_mut().expect("clipboard was just initialized");
+    f(clipboard)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_clipboard() -> Result<String, arboard::Error> {
+    with_clipboard(arboard::Clipboard::get_text)
+}
+
+pub(crate) fn write_clipboard(text: &str) -> Result<(), arboard::Error> {
+    with_clipboard(|clipboard| {
     #[cfg(target_os = "linux")]
-    let result = {
-        use arboard::SetExtLinux;
-        // Keep large run data out of Klipper's history (KDE's password-manager hint).
-        clipboard.set().exclude_from_history().text(text.to_owned())
-    };
+        {
+            use arboard::SetExtLinux;
+            // Keep large run data out of Klipper's history (KDE's password-manager hint).
+            clipboard.set().exclude_from_history().text(text.to_owned())
+        }
     #[cfg(not(target_os = "linux"))]
-    let result = clipboard.set_text(text.to_owned());
-    result
+        clipboard.set_text(text.to_owned())
+    })
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -248,6 +263,30 @@ enum SpeechPack {
     Installing(u8),
     Ready,
     Failed(String),
+}
+
+/// How many fallback Gemini keys have a field. The credential store limits how much one entry holds.
+const GEMINI_FALLBACKS: usize = 9;
+
+/// Windows keeps at most 1280 characters in one credential.
+const GEMINI_KEYS_MAX_CHARS: usize = 1200;
+
+/// Finds Gemini keys in pasted text: one per line, in a list, or as `NAME=key`.
+fn gemini_keys_in(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+        .filter(|word| word.len() >= 30 && word.contains(|c: char| c.is_ascii_digit()))
+        .collect()
+}
+
+/// The field for one saved Gemini key. Keys beyond the last field stay together in it.
+fn gemini_key_field(api: &buadive_core::config::ByokConfig, index: usize) -> TextEdit {
+    let keys = api.gemini_keys();
+    let text = if index == GEMINI_FALLBACKS {
+        keys.get(index..).unwrap_or_default().join(",")
+    } else {
+        keys.get(index).copied().unwrap_or_default().to_string()
+    };
+    TextEdit::new(&text)
 }
 
 pub struct CompanionState {
@@ -266,14 +305,22 @@ pub struct CompanionState {
     anthropic_key_edit: TextEdit,
     anthropic_url_edit: TextEdit,
     gemini_key_edit: TextEdit,
+    gemini_fallback_edits: [TextEdit; GEMINI_FALLBACKS],
     freebuff_key_edit: TextEdit,
+    elevenlabs_key_edit: TextEdit,
+    elevenlabs_voice_edit: TextEdit,
     gemini_url_edit: TextEdit,
+    custom_stt_endpoint_edit: TextEdit,
+    custom_stt_model_edit: TextEdit,
+    custom_stt_language_edit: TextEdit,
+    custom_stt_key_env_edit: TextEdit,
+    custom_stt_test_status: Option<(bool, String)>,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
 
     recording_hotkey: bool,
     hotkey_error: Option<String>,
-    byok_testing: bool,
+    byok_test_id: Option<Uuid>,
     byok_test_status: Option<(bool, String)>,
     trace_engine: providers::trace_engine::TraceEngineState,
     network_checking: bool,
@@ -283,10 +330,21 @@ pub struct CompanionState {
     /// Speech model picked in Settings. It becomes active once its file is installed.
     speech_model: SpeechModel,
     speech_installed: bool,
+    /// Custom speech model currently active (by id), when `stt_model_path` points at one.
+    active_custom_speech: Option<String>,
+    custom_speech_edit: TextEdit,
+    custom_speech_checking: bool,
+    custom_speech_listing: Option<crate::install::custom::HfModelListing>,
+    custom_speech_selected: Option<String>,
+    custom_speech_installing: Option<u8>,
+    custom_speech_error: Option<String>,
+    custom_language_picker: SelectState,
 
     text_steerer: IncrementalWordSteerer,
     text_session: u64,
     selected_run_id: Option<String>,
+    pending_clear_recent: Vec<CompletedRun>,
+    recent_search_edit: TextEdit,
     fresh_session: bool,
     details: bool,
     open_trace: Option<String>,
@@ -300,6 +358,10 @@ pub struct CompanionState {
     model_picker: SelectState,
     microphone_picker: SelectState,
     legacy_speech_picker: SelectState,
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+    speech_voice_picker: SelectState,
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+    speech_voices: Vec<(String, String)>,
     update_status: String,
     checking: bool,
     connecting: Option<ProviderKind>,
@@ -318,6 +380,9 @@ pub struct CompanionState {
     confirm_delete: Option<crate::install::storage::Downloaded>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     speech_pack: SpeechPack,
+    /// Windows can read Hebrew replies aloud
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    hebrew_voice: bool,
     onejev_installing: Option<u8>,
     onejev_error: Option<String>,
     reflex_installing: Option<u8>,
@@ -348,6 +413,12 @@ impl CompanionState {
         let stride = cfg.voice.steer_word_stride;
         let runs = deps.harness.traces.runs();
         let fresh_session = !runs.is_empty();
+        let active_custom = cfg.voice.active_custom_speech_model().cloned();
+        let speech_model = SpeechModel::from_path(&cfg.voice.stt_model_path);
+        let speech_installed = match &active_custom {
+            Some(model) => model.is_installed(),
+            None => speech_model.installed_path().is_some(),
+        };
         Self {
             tab: ActiveTab::Timeline,
             menu_open: false,
@@ -361,22 +432,38 @@ impl CompanionState {
             openai_url_edit: TextEdit::new(&cfg.api().openai_base_url),
             anthropic_key_edit: TextEdit::new(&cfg.api().anthropic_api_key),
             anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
-            gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
+            gemini_key_edit: gemini_key_field(cfg.api(), 0),
+            gemini_fallback_edits: std::array::from_fn(|i| gemini_key_field(cfg.api(), i + 1)),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
+            elevenlabs_key_edit: TextEdit::new(&cfg.voice.elevenlabs_api_key),
+            elevenlabs_voice_edit: TextEdit::new(&cfg.voice.elevenlabs_voice_id),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
+            custom_stt_endpoint_edit: TextEdit::new(&cfg.voice.custom_stt_api.endpoint),
+            custom_stt_model_edit: TextEdit::new(&cfg.voice.custom_stt_api.model),
+            custom_stt_language_edit: TextEdit::new(cfg.voice.custom_stt_api.language.as_deref().unwrap_or("")),
+            custom_stt_key_env_edit: TextEdit::new(&cfg.voice.custom_stt_api.api_key_env),
+            custom_stt_test_status: None,
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
             hotkey_error: None,
-            byok_testing: false,
+            byok_test_id: None,
             byok_test_status: None,
             trace_engine: Default::default(),
             network_checking: false,
             network_summary: None,
             preview_startup: None,
             active_lens_label: None,
-            speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
-            speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
+            speech_model,
+            speech_installed,
+            active_custom_speech: active_custom.map(|model| model.id),
+            custom_speech_edit: TextEdit::new(""),
+            custom_speech_checking: false,
+            custom_speech_listing: None,
+            custom_speech_selected: None,
+            custom_speech_installing: None,
+            custom_speech_error: None,
+            custom_language_picker: SelectState::new(),
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
@@ -391,7 +478,15 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+            speech_voice_picker: SelectState::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+            speech_voices: settings::voice::list_speech_voices(),
+            update_status: if cfg.automatic_updates {
+                "Automatic updates enabled".into()
+            } else {
+                "Automatic updates disabled".into()
+            },
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -403,8 +498,10 @@ impl CompanionState {
             connection_note: None,
             installing: None,
             setup_error: None,
-            downloads: crate::install::storage::downloaded(),
+            downloads: crate::install::storage::downloaded(&cfg.voice),
             confirm_delete: None,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            hebrew_voice: settings::voice::has_hebrew_voice(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             speech_pack: if crate::install::piper::directory().is_ok_and(|p| crate::install::piper::ready(&p)) {
                 SpeechPack::Ready
@@ -420,6 +517,8 @@ impl CompanionState {
             setup_page: (!welcome_marker().is_file()).then_some(0),
             intro_seconds: 0.,
             selected_run_id: None,
+            pending_clear_recent: Vec::new(),
+            recent_search_edit: TextEdit::new(""),
             toast: None,
             live_status: deps.harness.status(),
             voice_ui: deps.companion_voice(),
@@ -522,13 +621,21 @@ impl CompanionState {
             anthropic_key_edit: TextEdit::new(""),
             anthropic_url_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
+            gemini_fallback_edits: std::array::from_fn(|_| TextEdit::new("")),
             freebuff_key_edit: TextEdit::new(""),
+            elevenlabs_key_edit: TextEdit::new(""),
+            elevenlabs_voice_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
+            custom_stt_endpoint_edit: TextEdit::new(&cfg.voice.custom_stt_api.endpoint),
+            custom_stt_model_edit: TextEdit::new(&cfg.voice.custom_stt_api.model),
+            custom_stt_language_edit: TextEdit::new(cfg.voice.custom_stt_api.language.as_deref().unwrap_or("")),
+            custom_stt_key_env_edit: TextEdit::new(&cfg.voice.custom_stt_api.api_key_env),
+            custom_stt_test_status: None,
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
             hotkey_error: None,
-            byok_testing: false,
+            byok_test_id: None,
             byok_test_status: None,
             trace_engine: Default::default(),
             network_checking: false,
@@ -537,6 +644,14 @@ impl CompanionState {
             active_lens_label: None,
             speech_model: SpeechModel::Cohere2Nano,
             speech_installed: true,
+            active_custom_speech: None,
+            custom_speech_edit: TextEdit::new(""),
+            custom_speech_checking: false,
+            custom_speech_listing: None,
+            custom_speech_selected: None,
+            custom_speech_installing: None,
+            custom_speech_error: None,
+            custom_language_picker: SelectState::new(),
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
@@ -551,7 +666,15 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+            speech_voice_picker: SelectState::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+            speech_voices: Vec::new(),
+            update_status: if cfg.automatic_updates {
+                "Automatic updates enabled".into()
+            } else {
+                "Automatic updates disabled".into()
+            },
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -566,6 +689,8 @@ impl CompanionState {
             downloads: Vec::new(),
             confirm_delete: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
+            hebrew_voice: false,
+            #[cfg(all(windows, target_arch = "x86_64"))]
             speech_pack: SpeechPack::Missing,
             onejev_installing: None,
             onejev_error: None,
@@ -578,6 +703,8 @@ impl CompanionState {
             setup_page: None,
             intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
+            pending_clear_recent: Vec::new(),
+            recent_search_edit: TextEdit::new(""),
             toast: None,
             live_status: LiveStatus {
                 running: false,
@@ -747,10 +874,8 @@ impl CompanionState {
     fn sync_from_live(&mut self) {
         let Some(ref deps) = self.deps else { return };
         let lang = self.lang();
-        let prior = self.runs.last().map(|r| r.run_id.clone());
         self.live_status = deps.harness.status();
         self.voice_ui = deps.companion_voice();
-        self.runs = deps.harness.traces.runs();
         self.active_lens_label = deps.harness.lens.current().map(|sel| {
             let win = if sel.window_title.is_empty() {
                 tr(lang, "selected region").to_string()
@@ -759,14 +884,22 @@ impl CompanionState {
             };
             format!("Dive Lens ({:?}) · {}", sel.mode, win)
         });
-        if self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
+        self.sync_runs(deps.harness.traces.runs());
+    }
+
+    fn sync_runs(&mut self, runs: Vec<RunTrace>) {
+        let previous = self.runs.last();
+        let latest = runs.last();
+        let new_run = previous.map(|r| &r.run_id) != latest.map(|r| &r.run_id);
+        if new_run {
             self.fresh_session = false;
         }
-        if self.selected_run_id.is_none() || self.live_status.running || self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
-            if let Some(last) = self.runs.last() {
-                self.selected_run_id = Some(last.run_id.clone());
-            }
+        // A follow-up reuses the run ID. Batched updates can skip the idle state between commands.
+        let follow_up = previous.zip(latest).is_some_and(|(old, new)| new.command_count > old.command_count);
+        if new_run || follow_up || self.selected_run_id.is_none() {
+            self.selected_run_id = latest.map(|r| r.run_id.clone());
         }
+        self.runs = runs;
     }
 
     fn copy_text(&mut self, payload: &str, label: &str) {
@@ -803,10 +936,10 @@ impl CompanionState {
             self.goal_edit = TextEdit::new("");
             return;
         }
-        if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
-            if let Some(deps) = &self.deps {
-                deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
-            }
+        if let Some(fin) = self.text_steerer.finalize_utterance(raw)
+            && let Some(deps) = &self.deps
+        {
+            submit_typed_final(&deps.hub, fin, self.text_session);
         }
         self.tab = ActiveTab::Timeline;
         self.text_session = buadive_voice::next_session();
@@ -877,9 +1010,13 @@ impl CompanionState {
         });
     }
 
-    fn check_updates(&mut self) {
+    fn check_updates(&mut self, force: bool) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.checking { return; }
+        if !force && !self.cfg_snapshot.automatic_updates {
+            self.update_status = "Automatic updates disabled".into();
+            return;
+        }
         self.checking = true;
         deps.runtime.spawn(async move {
             let result = crate::updates::check().await;
@@ -905,8 +1042,10 @@ impl CompanionState {
 
     /// Switch the recognition language. A model that is not on disk yet only offers its download.
     fn choose_speech_model(&mut self, model: SpeechModel) {
-        if self.installing.is_some() || model == self.speech_model { return; }
+        if self.installing.is_some() || self.custom_speech_installing.is_some() { return; }
+        if model == self.speech_model && self.active_custom_speech.is_none() { return; }
         self.speech_model = model;
+        self.active_custom_speech = None;
         self.setup_error = None;
         let path = model.installed_path();
         self.speech_installed = path.is_some();
@@ -916,9 +1055,48 @@ impl CompanionState {
         }
     }
 
+    fn commit_custom_stt_settings(&mut self) {
+        let api = &mut self.cfg_snapshot.voice.custom_stt_api;
+        api.endpoint = self.custom_stt_endpoint_edit.text.trim().to_string();
+        api.model = self.custom_stt_model_edit.text.trim().to_string();
+        let lang = self.custom_stt_language_edit.text.trim();
+        api.language = (!lang.is_empty()).then(|| lang.to_string());
+        api.api_key_env = self.custom_stt_key_env_edit.text.trim().to_string();
+        if api.api_key_env.is_empty() {
+            api.api_key_env = "BUADIVE_STT_API_KEY".to_string();
+            self.custom_stt_key_env_edit = TextEdit::new(&api.api_key_env);
+        }
+        self.custom_stt_test_status = None;
+        self.commit_config(true);
+        if let Some(deps) = &self.deps {
+            deps.voice.reload(self.cfg_snapshot.voice.clone());
+        }
+    }
+
+    fn test_custom_stt_connection(&mut self) {
+        self.commit_custom_stt_settings();
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else {
+            self.custom_stt_test_status =
+                Some((false, "Connection test is unavailable in preview mode.".into()));
+            return;
+        };
+        let config = self.cfg_snapshot.voice.custom_stt_api.clone();
+        self.custom_stt_test_status = Some((false, "Testing endpoint and API key…".into()));
+        deps.runtime.spawn(async move {
+            let result = buadive_voice::custom_stt::test_connection(&config).await;
+            handle.update(move |state, _| {
+                state.custom_stt_test_status = Some(match result {
+                    Ok(()) => (true, "Connection successful".into()),
+                    Err(error) => (false, format!("Connection failed: {error:#}")),
+                });
+            });
+        });
+    }
+
     fn activate_speech_model(&mut self, installed_now: bool) {
         let lang = self.lang();
         let label = self.speech_model.label();
+        self.active_custom_speech = None;
         self.cfg_snapshot.voice.enabled = true;
         self.speech_installed = true;
         self.commit_config(true);
@@ -932,7 +1110,7 @@ impl CompanionState {
 
     fn refresh_downloads(&mut self) {
         if self.deps.is_some() {
-            self.downloads = crate::install::storage::downloaded();
+            self.downloads = crate::install::storage::downloaded(&self.cfg_snapshot.voice);
         }
     }
 
@@ -940,10 +1118,15 @@ impl CompanionState {
     fn delete_download(&mut self, item: crate::install::storage::Downloaded) {
         use crate::install::storage::Downloaded;
         self.confirm_delete = None;
+        if let Downloaded::CustomSpeech(id) = &item {
+            let id = id.clone();
+            self.detach_custom_speech_model(&id);
+            self.refresh_downloads();
+        }
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
-        match item {
+        match &item {
             // The voice engine holds the model in use open: unload it first.
-            Downloaded::Speech(model) if model == self.speech_model => {
+            Downloaded::Speech(model) if *model == self.speech_model => {
                 let mut off = self.cfg_snapshot.voice.clone();
                 off.enabled = false;
                 deps.voice.reload(off);
@@ -958,7 +1141,7 @@ impl CompanionState {
                 buadive_providers::shared_onejev().shutdown().await;
                 deps.harness.local_reflex.shutdown().await;
             }
-            let result = delete_when_released(item).await;
+            let result = delete_when_released(item.clone()).await;
             handle.update(move |s, _| s.finish_delete(item, result));
         });
     }
@@ -993,6 +1176,7 @@ impl CompanionState {
                 }
                 self.commit_config(true);
             }
+            Downloaded::CustomSpeech(_) => {}
             _ => {}
         }
         self.refresh_downloads();
@@ -1002,13 +1186,10 @@ impl CompanionState {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.installing.is_some() { return; }
         let model = self.speech_model;
-        let dll_path = std::path::Path::new(&self.cfg_snapshot.voice.transcribe_dll_path);
-        let vad_path = std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path);
-        let dll_supports_cohere2 = self.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
+        let current_runtime = self.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
             || self.voice_ui.backend_label.contains("0.6.");
-        let runtime_ready = dll_path.is_file()
-            && vad_path.is_file()
-            && (model != SpeechModel::Cohere2Nano || dll_supports_cohere2);
+        let runtime_ready = crate::install::runtime_ready(&self.cfg_snapshot.voice)
+            && (current_runtime || !matches!(model, SpeechModel::Cohere2Nano | SpeechModel::GigaAmMultilingual));
         self.installing = Some(0);
         self.setup_error = None;
         deps.runtime.spawn(async move {
@@ -1143,23 +1324,43 @@ impl CompanionState {
         });
     }
 
-    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
     fn read_replies(&mut self, enabled: bool) {
+        #[cfg(target_os = "linux")]
+        if enabled && !crate::tts::installed() {
+            self.toast = Some(tr(self.lang(), "Install the Kokoro voice pack to enable spoken replies.").into());
+            return;
+        }
         use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
-        let mode = if enabled { Conversational } else { Silent };
-        self.cfg_snapshot.voice.feedback_mode = mode;
-        if let Some(deps) = &self.deps {
-            deps.voice.speech_guard().set_mode(mode);
-            #[cfg(target_os = "macos")]
-            if enabled {
-                crate::tts::warm_action_voice(
-                    &deps.runtime,
-                    &deps.voice,
-                    self.cfg_snapshot.voice.always_listening,
-                );
+        #[cfg(target_os = "macos")]
+        {
+            let voice = &mut self.cfg_snapshot.voice;
+            if voice.narrate_task_execution.is_none() {
+                voice.narrate_task_execution = Some(voice.narrates_task_execution());
             }
         }
+        let mode = if enabled { Conversational } else { Silent };
+        self.cfg_snapshot.voice.feedback_mode = mode;
+        #[cfg(target_os = "linux")]
+        if !enabled {
+            self.cfg_snapshot.voice.codex_task_replies = false;
+        }
+        if let Some(deps) = &self.deps {
+            deps.voice.speech_guard().set_mode(self.cfg_snapshot.voice.speech_guard_mode());
+        }
         self.commit_config(true);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn narrate_task_execution(&mut self, enabled: bool) {
+        self.cfg_snapshot.voice.narrate_task_execution = Some(enabled);
+        self.commit_config(true);
+        if let Some(deps) = &self.deps {
+            deps.voice.speech_guard().set_mode(self.cfg_snapshot.voice.speech_guard_mode());
+            if enabled {
+                crate::tts::warm_action_voice(&deps.runtime, &deps.voice, &deps.config);
+            }
+        }
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1216,32 +1417,83 @@ impl CompanionState {
         });
     }
 
+    /// Adds every Gemini key found in `text` after the saved ones. The status only says how many.
+    fn add_gemini_keys(&mut self, text: &str) {
+        self.commit_config(false);
+        let lang = self.lang();
+        let mut keys: Vec<String> = self.cfg_snapshot.api().gemini_keys().into_iter().map(Into::into).collect();
+        let (mut added, mut skipped) = (0, 0);
+        for key in gemini_keys_in(text) {
+            if keys.iter().any(|k| k == key) {
+                continue;
+            }
+            if keys.iter().map(|k| k.len() + 1).sum::<usize>() + key.len() > GEMINI_KEYS_MAX_CHARS {
+                skipped += 1;
+                continue;
+            }
+            keys.push(key.to_string());
+            added += 1;
+        }
+        if added > 0 {
+            self.gemini_key_edit = TextEdit::new(&keys.join(","));
+            self.gemini_fallback_edits = std::array::from_fn(|_| TextEdit::new(""));
+            self.commit_config(true);
+            self.reset_byok_test();
+        }
+        self.byok_test_status = Some(if skipped > 0 {
+            (false, format!("{} {added}. {} {skipped}.", tr(lang, "Keys added:"), tr(lang, "No room for:")))
+        } else if added > 0 {
+            (true, format!("{} {added}.", tr(lang, "Keys added:")))
+        } else {
+            (false, tr(lang, "No new Gemini keys in the clipboard.").into())
+        });
+    }
+
+    fn paste_gemini_keys(&mut self) {
+        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+        self.add_gemini_keys(&text);
+    }
+
+    fn reset_byok_test(&mut self) {
+        self.byok_test_id = None;
+        if let Some((_, message)) = self.byok_test_status.take()
+            && self.toast.as_ref() == Some(&message)
+        {
+            self.toast = None;
+        }
+    }
+
+    fn begin_byok_test(&mut self) -> Uuid {
+        let id = Uuid::new_v4();
+        self.byok_test_id = Some(id);
+        self.byok_test_status = None;
+        id
+    }
+
     fn test_current_byok(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
-        if self.byok_testing { return; }
+        if self.byok_test_id.is_some() { return; }
         self.commit_config(true);
+        let id = self.begin_byok_test();
         let kind = self.cfg_snapshot.provider.clone();
         let byok = self.cfg_snapshot.api().clone();
         let model = self.cfg_snapshot.model.clone();
-        self.byok_testing = true;
-        self.byok_test_status = None;
         deps.runtime.spawn(async move {
             let res = test_byok_connection(&kind, &byok, &model).await;
-            handle.update(move |s, _| {
-                s.byok_testing = false;
-                match res {
-                    Ok(msg) => {
-                        s.byok_test_status = Some((true, msg.clone()));
-                        s.toast = Some(msg);
-                    }
-                    Err(e) => {
-                        let emsg = format!("{e:#}");
-                        s.byok_test_status = Some((false, emsg.clone()));
-                        s.toast = Some(emsg);
-                    }
-                }
-            });
+            handle.update(move |s, _| s.finish_byok_test(id, res));
         });
+    }
+
+    fn finish_byok_test(&mut self, id: Uuid, result: anyhow::Result<String>) {
+        // An edit can invalidate this request and let the user start another one.
+        if self.byok_test_id != Some(id) { return; }
+        self.byok_test_id = None;
+        let (ok, message) = match result {
+            Ok(msg) => (true, msg),
+            Err(e) => (false, format!("{e:#}")),
+        };
+        self.byok_test_status = Some((ok, message.clone()));
+        self.toast = Some(message);
     }
 
     fn start_recording_hotkey(&mut self) {
@@ -1373,18 +1625,48 @@ impl CompanionState {
         }
     }
 
+    fn close_sidebar(&mut self) {
+        self.menu_open = false;
+        self.pending_clear_recent.clear();
+    }
+
+    fn remove_recent(&mut self, entries: &[CompletedRun]) {
+        self.pending_clear_recent.clear();
+        self.toast = None;
+        if let Some(deps) = &self.deps {
+            if let Err(err) = deps.harness.traces.remove_completed(entries) {
+                self.toast = Some(i18n::could_not_delete(self.lang(), &err.to_string()));
+                return;
+            }
+            self.runs = deps.harness.traces.runs();
+        } else {
+            self.runs.retain(|r| !entries.iter().any(|entry| entry.matches(r)));
+        }
+        if self.selected_run_id.as_ref().is_some_and(|id| !self.runs.iter().any(|r| r.run_id == *id)) {
+            self.selected_run_id = self.runs.last().map(|r| r.run_id.clone());
+            self.open_trace = None;
+            self.details = false;
+        }
+    }
+
     fn clear_memory(&mut self) {
         let lang = self.lang();
         let store = buadive_core::MemoryStore::new_default();
         match store.clear_all() {
             Ok(_) => {
                 if let Some(ref deps) = self.deps {
-                    deps.harness.traces.clear();
-                    deps.new_session_signal.store(true, Ordering::SeqCst);
+                    let result = deps.harness.traces.clear();
+                    // The saved session was cleared separately from recent activity.
+                    self.reset_session();
+                    if let Err(e) = result {
+                        self.toast = Some(i18n::could_not_clear_recent_activity(lang, e));
+                        return;
+                    }
                 }
                 self.runs.clear();
                 self.selected_run_id = None;
                 self.fresh_session = true;
+                self.pending_clear_recent.clear();
                 self.toast = Some(
                     tr(
                         lang,
@@ -1454,7 +1736,27 @@ impl CompanionState {
         true
     }
 
+    // The notch thread can move or lock the panel between companion updates.
+    // Only explicit placement controls should replace those live preferences.
+    fn change_notch_placement(&mut self, change: impl FnOnce(&mut AppConfig)) {
+        if let Some(deps) = &self.deps {
+            let mut cfg = deps.config.write();
+            change(&mut cfg);
+            self.cfg_snapshot.notch_anchor = cfg.notch_anchor;
+            self.cfg_snapshot.notch_locked = cfg.notch_locked;
+            self.cfg_snapshot.bottom_notch = cfg.bottom_notch;
+            self.cfg_snapshot.floating_notch = cfg.floating_notch;
+            self.toast = cfg.save().err().map(|e| i18n::save_error(self.lang(), e));
+            drop(cfg);
+            crate::notch::wake();
+        } else {
+            change(&mut self.cfg_snapshot);
+        }
+    }
+
     fn commit_config(&mut self, save_to_disk: bool) {
+        self.cfg_snapshot.voice.elevenlabs_api_key = self.elevenlabs_key_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.elevenlabs_voice_id = self.elevenlabs_voice_edit.text.trim().to_string();
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         self.cfg_snapshot.normalize_model_variant();
         self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
@@ -1466,7 +1768,20 @@ impl CompanionState {
         api.openai_base_url = self.openai_url_edit.text.trim().to_string();
         api.anthropic_api_key = self.anthropic_key_edit.text.trim().to_string();
         api.anthropic_base_url = self.anthropic_url_edit.text.trim().to_string();
-        api.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
+        api.gemini_api_key = std::iter::once(&self.gemini_key_edit)
+            .chain(&self.gemini_fallback_edits)
+            .map(|edit| edit.text.trim())
+            .filter(|key| !key.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        // Several keys in one field spread over the free ones.
+        let fields = std::iter::once(&mut self.gemini_key_edit).chain(&mut self.gemini_fallback_edits);
+        for (i, edit) in fields.enumerate() {
+            let saved = gemini_key_field(api, i);
+            if edit.text != saved.text {
+                *edit = saved;
+            }
+        }
         api.freebuff_api_key = self.freebuff_key_edit.text.trim().to_string();
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
@@ -1476,15 +1791,15 @@ impl CompanionState {
                 .providers
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
-            *deps.config.write() = self.cfg_snapshot.clone();
-            crate::notch::wake();
-        }
-        // Headless previews exercise real switches without a live profile.
-        if save_to_disk && self.deps.is_some() {
-            match self.cfg_snapshot.save() {
-                Ok(_) => self.toast = None,
-                Err(e) => self.toast = Some(i18n::save_error(self.lang(), e)),
+            let mut cfg = deps.config.write();
+            self.cfg_snapshot.notch_anchor = cfg.notch_anchor;
+            self.cfg_snapshot.notch_locked = cfg.notch_locked;
+            *cfg = self.cfg_snapshot.clone();
+            if save_to_disk {
+                self.toast = cfg.save().err().map(|e| i18n::save_error(self.lang(), e));
             }
+            drop(cfg);
+            crate::notch::wake();
         }
     }
 
@@ -1517,9 +1832,47 @@ impl CompanionState {
     fn set_providers(&mut self, list: Vec<ProviderStatus>) -> bool {
         let held = self.selected_outdated();
         self.providers = list;
+        let model_updated = self.reconcile_live_cli_model();
         let resumed = held && !self.selected_outdated();
-        if resumed { self.prewarm_selected_provider(); }
+        if resumed || model_updated {
+            self.prewarm_selected_provider();
+        }
         resumed
+    }
+
+    /// When live CLI discovery returns the account's actual model list and the selected preset
+    /// default (e.g. `gpt-6.3-astra` on a plan without access) is absent, switch to the account's
+    /// first discovered model while never overwriting a user-entered custom model ID.
+    fn reconcile_live_cli_model(&mut self) -> bool {
+        if self.live_status.running || self.cfg_snapshot.provider.is_byok() {
+            return false;
+        }
+        let current = self.cfg_snapshot.model.trim();
+        let Some(p) = self.providers.iter().find(|p| p.kind == self.cfg_snapshot.provider) else {
+            return false;
+        };
+        if p.source != "CLI" || p.models.is_empty() {
+            return false;
+        }
+        if !current.is_empty() && p.models.iter().any(|m| m.id == current) {
+            return false;
+        }
+        let is_preset = current.is_empty()
+            || buadive_providers::discovery::fallback_models(&p.kind)
+                .iter()
+                .any(|m| m.id == current);
+        if !is_preset {
+            return false;
+        }
+        let replacement = p.models[0].id.clone();
+        self.cfg_snapshot.model = replacement.clone();
+        self.model_edit = TextEdit::new(&replacement);
+        self.cfg_snapshot.save_model();
+        if self.deps.is_some() {
+            self.commit_config(true);
+            self.reconfigure_session();
+        }
+        true
     }
 
     fn apply_recheck(&mut self, fresh: ProviderStatus) -> bool {
@@ -1657,10 +2010,91 @@ fn load_system_bengali_font() -> Option<Vec<u8>> {
     None
 }
 
+fn load_system_korean_font() -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            for rel in [
+                "Library/Fonts/PretendardVariable.ttf",
+                "Library/Fonts/Pretendard-Regular.otf",
+                "Library/Fonts/Pretendard-Regular.ttf",
+            ] {
+                let path = std::path::Path::new(&home).join(rel);
+                if let Ok(bytes) = std::fs::read(path) {
+                    if !bytes.is_empty() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            for rel in [
+                r"Microsoft\Windows\Fonts\PretendardVariable.ttf",
+                r"Microsoft\Windows\Fonts\Pretendard-Regular.otf",
+                r"Microsoft\Windows\Fonts\Pretendard-Regular.ttf",
+                r"Microsoft\Windows\Fonts\Pretendard-Medium.otf",
+                r"Microsoft\Windows\Fonts\Pretendard-Medium.ttf",
+            ] {
+                let path = std::path::Path::new(&local_app_data).join(rel);
+                if let Ok(bytes) = std::fs::read(path) {
+                    if !bytes.is_empty() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/Library/Fonts/PretendardVariable.ttf",
+        "/Library/Fonts/Pretendard-Regular.otf",
+        "/Library/Fonts/Pretendard-Regular.ttf",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/Library/Fonts/NanumGothic.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ];
+    #[cfg(windows)]
+    let candidates: &[&str] = &[
+        r"C:\Windows\Fonts\PretendardVariable.ttf",
+        r"C:\Windows\Fonts\Pretendard-Regular.otf",
+        r"C:\Windows\Fonts\Pretendard-Regular.ttf",
+        r"C:\Windows\Fonts\Pretendard-Medium.otf",
+        r"C:\Windows\Fonts\Pretendard-Medium.ttf",
+        r"C:\Windows\Fonts\malgun.ttf",
+        r"C:\Windows\Fonts\malgunbd.ttf",
+        r"C:\Windows\Fonts\gulim.ttc",
+    ];
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let candidates: &[&str] = &[
+        "/usr/share/fonts/opentype/pretendard/PretendardVariable.ttf",
+        "/usr/share/fonts/truetype/pretendard/PretendardVariable.ttf",
+        "/usr/share/fonts/opentype/pretendard/Pretendard-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansKR-Regular.otf",
+        "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
 fn companion_fonts() -> &'static [&'static [u8]] {
     static LOADED: std::sync::OnceLock<&'static [&'static [u8]]> = std::sync::OnceLock::new();
     LOADED.get_or_init(|| {
         let mut list: Vec<&'static [u8]> = vec![rune_theme_opencode::FONTS[0]];
+        if let Some(bytes) = load_system_korean_font() {
+            list.push(Box::leak(bytes.into_boxed_slice()));
+        }
         if let Some(bytes) = load_system_cjk_font() {
             list.push(Box::leak(bytes.into_boxed_slice()));
         }
@@ -1742,7 +2176,8 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     if layout.compact {
         content = content.child(layout::navigation(s));
         if s.menu_open {
-            return content.child(shell::build_sidebar(s, &k, false, false).w_full().grow(1.).shrink().min_h(0.));
+            return content.child(shell::build_sidebar(s, &k, false, false).w_full().grow(1.).shrink().min_h(0.))
+                .children(toast_banner(s, true));
         }
     }
     if let Some(banner) = welcome::speech_model_banner(s, &k) {
@@ -1792,7 +2227,8 @@ fn style_for_text(label: &str, size: f32, weight: f32) -> TextStyle {
 async fn delete_when_released(item: crate::install::storage::Downloaded) -> anyhow::Result<()> {
     let mut attempt = 0;
     loop {
-        let result = tokio::task::spawn_blocking(move || crate::install::storage::delete(item)).await?;
+        let item = item.clone();
+        let result = tokio::task::spawn_blocking(move || crate::install::storage::delete(&item)).await?;
         attempt += 1;
         if result.is_ok() || attempt == 20 {
             return result;
@@ -2026,6 +2462,19 @@ fn apply_window_icon_from_exe() {
     }
 }
 
+#[cfg(windows)]
+fn windows_supports_acrylic_gpu() -> bool {
+    let cpu_only = std::env::var("RUNE_CPU_FIRST")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("only"));
+    if cpu_only {
+        return false;
+    }
+    let instance = rune::gpu::Instance::new(
+        rune::gpu::InstanceDescriptor::new_without_display_handle(),
+    );
+    rune::gpu::pick::pick_quiet_with_requirement(&instance, None, true, true).is_ok()
+}
+
 /// Launches the pure-Rust GPU-rendered Rune Companion App window.
 pub fn run_rune_companion(deps: Arc<AppDeps>) {
     // Rune's default fast exit ends the process via TerminateProcess/_exit without returning
@@ -2050,8 +2499,18 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         .on_key_capture(handle_key_capture)
         .on_close_request(handle_close_request);
     // Keep the workspace opaque. Only the sidebar reveals the system surface.
+    // On Windows systems without a qualifying hardware DX12 GPU (such as older pre-DX12 GPUs,
+    // Basic Display Adapter, or headless VMs), skip transparent Acrylic so Rune stays on its
+    // opaque CPU renderer instead of hitting repeated DX12/WARP surface loss (#217).
     #[cfg(windows)]
-    let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Acrylic);
+    let app = if windows_supports_acrylic_gpu() {
+        app.transparent(true).window_backdrop(rune::WindowBackdrop::Acrylic)
+    } else {
+        tracing::info!(
+            "No qualifying hardware DX12 GPU detected (or RUNE_CPU_FIRST=only); using opaque window"
+        );
+        app
+    };
     #[cfg(target_os = "linux")]
     let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Blur);
     #[cfg(target_os = "macos")]
@@ -2094,7 +2553,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let updates = ready_handle.clone();
             ready_deps.runtime.spawn(async move {
                 loop {
-                    updates.update(|s, _| s.check_updates());
+                    updates.update(|s, _| s.check_updates(false));
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
                 }
             });
@@ -2181,7 +2640,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut last_meter = (0u8, String::new(), false, false);
                 let notch_visibility = || {
                     let cfg = pulse_deps.config.read();
-                    (cfg.hide_notch, cfg.speech_only_notch)
+                    (cfg.hide_notch, cfg.speech_only_notch, cfg.notch_locked, cfg.notch_anchor)
                 };
                 let mut notch_hidden = notch_visibility();
                 loop {
@@ -2207,12 +2666,15 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     if voice_changed { crate::notch::wake(); }
                     voice_state = Some(next);
-                    // Voice can change this setting. Without this, the next save here would undo it.
+                    // Voice, dragging the notch and its tray menu change these settings.
+                    // Without this, the next save here would undo them.
                     let hidden = notch_visibility();
                     if std::mem::replace(&mut notch_hidden, hidden) != hidden {
                         pulse_handle.update(move |s, _| {
                             s.cfg_snapshot.hide_notch = hidden.0;
                             s.cfg_snapshot.speech_only_notch = hidden.1;
+                            s.cfg_snapshot.notch_locked = hidden.2;
+                            s.cfg_snapshot.notch_anchor = hidden.3;
                         });
                     }
                     #[cfg(target_os = "linux")]
@@ -2384,6 +2846,14 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
             state.permissions = settings::permissions::Permissions::preview(screen == "permissions");
         }
         "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
+        "byok-gemini" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 0;
+            state.cfg_snapshot.provider = ProviderKind::GeminiByok;
+            state.cfg_snapshot.model = "gemini-helium".into();
+            state.model_edit = TextEdit::new("gemini-helium");
+            state.add_gemini_keys("demo-only-key-number-one-0000001 demo-only-key-number-two-0000002 demo-only-key-number-three-0003");
+        }
         "byok" | "trace-engine" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 0;
@@ -2395,10 +2865,16 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
                 providers::trace_engine::preview_waiting(&mut state);
             }
         }
-        "voice" | "voice-ready" => {
+        "voice" | "voice-ready" | "voice-elevenlabs" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 1;
             state.live_status.running = false;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if screen == "voice-elevenlabs" {
+                state.cfg_snapshot.voice.speech_output = SpeechOutput::ElevenLabs;
+                state.cfg_snapshot.voice.feedback_mode = buadive_core::VoiceFeedbackMode::Conversational;
+                state.elevenlabs_voice_edit = TextEdit::new("demo123456789");
+            }
             if screen == "voice-ready" {
                 state.cfg_snapshot.voice.wake_on_hey_dive = true;
                 state.voice_ui.monitoring = true;
@@ -2479,6 +2955,15 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
     Ok(())
 }
 
+fn submit_typed_final(hub: &SteeringHub, fin: buadive_voice::steerer::FinalizedSpeech, session: u64) {
+    let event = SteerEvent::text_final(fin.full, fin.word_count).in_session(session);
+    if fin.text_changed {
+        hub.send(event);
+    } else {
+        hub.try_question(&event);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2539,12 +3024,102 @@ mod tests {
         assert_eq!(step("codex-cli 0.180.0"), (false, false, "--version\nlogin status\n".into()));
     }
 
+    fn byok_card() -> rune::Runtime<CompanionState> {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 0;
+        state.choose_account(ProviderKind::OpenAiByok, None);
+        state.openai_url_edit = TextEdit::new("https://a.example/v1");
+        state.commit_config(false);
+        let mut rt = preview_runtime(state, (1140., 1000.), 1.);
+        rt.frame(0.);
+        rt
+    }
+
+    #[test]
+    fn byok_test_result_clears_on_edit_before_the_endpoint_is_saved() {
+        let mut rt = byok_card();
+        rt.update(|s, _| {
+            s.byok_test_status = Some((true, "Connected".into()));
+            s.toast = Some("Connected".into());
+        });
+        rt.frame(0.1);
+        rt.click_by_role("textbox", "Custom endpoint");
+        rt.key(Key::Command('a').into());
+        assert!(rt.state.byok_test_status.is_some());
+        rt.paste("https://b.example/v1");
+        rt.frame(0.2);
+        assert_eq!(rt.state.openai_url_edit.text, "https://b.example/v1");
+        assert_eq!(rt.state.cfg_snapshot.api().openai_base_url, "https://a.example/v1");
+        assert!(rt.state.byok_test_status.is_none());
+        assert!(rt.state.toast.is_none());
+        rt.click_by_role("textbox", "Model ID");
+        assert_eq!(rt.state.cfg_snapshot.api().openai_base_url, "https://b.example/v1");
+    }
+
+    #[test]
+    fn byok_test_key_and_model_edits_clear_only_the_test_error() {
+        let mut rt = byok_card();
+        let failed = |s: &mut CompanionState, _: &mut Tx| {
+            s.byok_test_status = Some((false, "Offline".into()));
+            s.toast = Some("Saved settings".into());
+        };
+        rt.update(failed);
+        rt.frame(0.1);
+        rt.click("byok-access-key");
+        rt.paste("replacement");
+        rt.frame(0.2);
+        assert_eq!(rt.state.openai_key_edit.text, "replacement");
+        assert!(rt.state.byok_test_status.is_none());
+        assert_eq!(rt.state.toast.as_deref(), Some("Saved settings"));
+
+        rt.update(failed);
+        rt.frame(0.3);
+        rt.click_by_role("textbox", "Model ID");
+        rt.key(Key::Text("x".into()).into());
+        rt.frame(0.4);
+        assert!(rt.state.byok_test_status.is_none());
+    }
+
+    #[test]
+    fn byok_test_ignores_late_answers_after_a_preset_or_account_change() {
+        let mut rt = byok_card();
+        let old = rt.state.begin_byok_test();
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.find_by_role("button", "Testing…").unwrap().disabled);
+        rt.click("byok-preset-OpenRouter");
+        rt.frame(0.2);
+        assert!(!rt.find_by_role("button", "Test connection").unwrap().disabled);
+        let s = &mut rt.state;
+        let current = s.begin_byok_test();
+        s.toast = Some("Unrelated notice".into());
+        s.finish_byok_test(old, Ok("Connected".into()));
+        assert_eq!(s.byok_test_id, Some(current));
+        assert!(s.byok_test_status.is_none());
+        assert_eq!(s.toast.as_deref(), Some("Unrelated notice"));
+        s.finish_byok_test(current, Err(anyhow::anyhow!("Offline")));
+        assert!(s.byok_test_id.is_none());
+        assert_eq!(s.byok_test_status, Some((false, "Offline".into())));
+        assert_eq!(s.toast.as_deref(), Some("Offline"));
+
+        let pending = s.begin_byok_test();
+        s.use_byok_account(ProviderKind::OpenAiByok, "Work", "other-model", |_| {}).unwrap();
+        assert!(s.byok_test_id.is_none());
+        let latest = s.begin_byok_test();
+        s.finish_byok_test(latest, Ok("Connected".into()));
+        s.finish_byok_test(pending, Err(anyhow::anyhow!("Late failure")));
+        assert_eq!(s.byok_test_status, Some((true, "Connected".into())));
+        assert_eq!(s.toast.as_deref(), Some("Connected"));
+    }
+
     #[test]
     fn deepinfra_and_opencode_go_are_openai_compatible_presets() {
         for (label, host, path) in [
             ("1Endpoint", "1endpoint.dev", "/api/v1"),
             ("DeepInfra", "api.deepinfra.com", "/v1/openai"),
             ("OpenCode Go", "opencode.ai", "/inference/go/openai/v1"),
+            ("QuickSilver Pro", "api.quicksilverpro.io", "/v1"),
         ] {
             let url = providers::openai::PRESETS.iter().find(|(l, _)| *l == label).unwrap().1;
             let parsed = reqwest::Url::parse(url).unwrap();
@@ -2582,6 +3157,56 @@ mod tests {
         assert_eq!(cfg.byok.openai_api_key, "test-key");
         assert_eq!(cfg.model, "openai/gpt-4.1-mini");
         assert_eq!(cfg.provider, ProviderKind::OpenAiByok);
+    }
+
+    #[test]
+    fn gemini_fallback_keys_have_their_own_fields_and_survive_a_round_trip() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 0;
+        state.cfg_snapshot.provider = ProviderKind::GeminiByok;
+        state.model_edit = TextEdit::new("gemini-helium");
+        state.gemini_key_edit = TextEdit::new("key-one");
+        state.gemini_fallback_edits[0] = TextEdit::new("key-two, key-three");
+        state.gemini_fallback_edits[2] = TextEdit::new(" key-four ");
+        let mut rt = preview_runtime(state, (1140., 1200.), 1.);
+        rt.frame(0.);
+        rt.click("sw-gemini-free-key");
+        rt.frame(0.1);
+        let api = rt.state.cfg_snapshot.byok.clone();
+        assert!(api.gemini_free_key);
+        assert_eq!(api.gemini_keys(), ["key-one", "key-two", "key-three", "key-four"]);
+        let shown: Vec<String> = (0..=GEMINI_FALLBACKS).map(|i| gemini_key_field(&api, i).text.to_string()).collect();
+        assert_eq!(&shown[..5], ["key-one", "key-two", "key-three", "key-four", ""]);
+
+        // More keys than fields are kept, not dropped.
+        let many: Vec<String> = (0..13).map(|i| format!("k{i}")).collect();
+        let api = buadive_core::config::ByokConfig { gemini_api_key: many.join(","), ..Default::default() };
+        assert_eq!(gemini_key_field(&api, GEMINI_FALLBACKS).text.to_string(), "k9,k10,k11,k12");
+    }
+
+    #[test]
+    fn pasted_gemini_keys_fill_the_fields_in_any_layout() {
+        let key = |c: &str| format!("AIzaTest0-_{}", c.repeat(28));
+        let (a, b, c, d) = (key("a"), key("b"), key("c"), key("d"));
+        let mut state = CompanionState::preview_demo();
+        state.cfg_snapshot.provider = ProviderKind::GeminiByok;
+        state.gemini_key_edit = TextEdit::new(&a);
+        state.add_gemini_keys(&format!("# my keys\r\nGEMINI_API_KEY_FOR_PROJECT_NUMBER=\"{b}\"\r\n{c}, {a}; {d}\n"));
+        assert_eq!(state.cfg_snapshot.byok.gemini_keys(), [&a, &b, &c, &d]);
+        assert_eq!(state.gemini_key_edit.text.to_string(), a);
+        assert_eq!(state.gemini_fallback_edits[2].text.to_string(), d);
+        let status = state.byok_test_status.clone().unwrap();
+        assert!(status.0 && status.1.contains('3') && !status.1.contains("AIza"), "{status:?}");
+
+        state.add_gemini_keys("nothing useful");
+        assert!(!state.byok_test_status.clone().unwrap().0);
+        assert_eq!(state.cfg_snapshot.byok.gemini_keys().len(), 4);
+
+        let many: Vec<String> = (10..60).map(|i| format!("AIzaMany{i}{}", "x".repeat(29))).collect();
+        state.add_gemini_keys(&many.join("\n"));
+        assert!(!state.byok_test_status.clone().unwrap().0);
+        assert!(state.cfg_snapshot.byok.gemini_api_key.len() <= GEMINI_KEYS_MAX_CHARS);
     }
 
     #[test]
@@ -2727,6 +3352,62 @@ mod tests {
         assert!(rt.find("voice-level").is_none());
         assert!(rt.find("titlebar-kill-switch").is_none());
         assert!(!capture_state(VoiceUiState::default(), true).listening);
+    }
+
+    #[test]
+    fn timeline_keeps_history_open_during_live_updates() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let history = state.runs[0].sanitized_for_history();
+            let mut live = RunTrace::new("Open Calculator", "codex", "gpt-6-luna", "low");
+            live.command_count = 1;
+            state.live_status.running = true;
+            state.live_status.last_run_id = Some(live.run_id.clone());
+            state.live_status.goal = live.goal.clone();
+            state.sync_runs(vec![history.clone(), live.clone()]);
+            assert_eq!(state.selected_run_id.as_ref(), Some(&live.run_id));
+
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if size.0 < 800. {
+                rt.click("mobile-recent");
+                rt.frame(0.1);
+            }
+            rt.click(&format!("run-{}", history.run_id));
+            rt.frame(0.1);
+            assert!(rt.find("restored-run-note").is_some());
+
+            let event = buadive_core::TraceEvent::new(1, TraceEventKind::ToolResult, "Calculator", "Opened");
+            let event_key = format!("event-{}", event.id);
+            live.events.push(event);
+            rt.update(|s, _| s.sync_runs(vec![history, live]));
+            rt.frame(0.1);
+            assert!(rt.find("restored-run-note").is_some());
+            assert!(rt.find(&event_key).is_none());
+
+            rt.click_by_role("button", "Back to running task");
+            rt.frame(0.1);
+            assert!(rt.find(&event_key).is_some());
+            assert!(rt.find_by_role("button", "Back to running task").is_err());
+        }
+    }
+
+    #[test]
+    fn timeline_follows_a_new_command_but_not_completion() {
+        let mut state = CompanionState::preview_demo();
+        let history = state.runs[0].run_id.clone();
+        let mut run = RunTrace::new("Open Calculator", "codex", "gpt-6-luna", "low");
+        run.command_count = 1;
+        state.runs.push(run);
+        let mut runs = state.runs.clone();
+        runs[1].success = Some(true);
+        state.sync_runs(runs.clone());
+        assert_eq!(state.selected_run_id.as_ref(), Some(&history));
+
+        // The next command can finish before the next refresh.
+        runs[1].command_count += 1;
+        state.sync_runs(runs);
+        assert_eq!(state.selected_run_id.as_ref(), Some(&state.runs[1].run_id));
     }
 
     #[test]
@@ -2883,6 +3564,50 @@ mod tests {
         }
     }
 
+    fn scroll_voice_control_into_view(rt: &mut rune::Runtime<CompanionState>, role: &str, name: &str) {
+        let [_, y, _, height] = rt.find_by_role(role, name).unwrap().rect;
+        let viewport = rt.elements().into_iter()
+            .find(|element| element.key.as_deref() == Some("settings-content-1"))
+            .expect("missing Voice settings scroll viewport");
+        let [left, top, width, viewport_height] = viewport.rect;
+        if y + height > top + viewport_height {
+            let center = top + viewport_height / 2.;
+            rt.wheel(left + width / 2., center, center - (y + height / 2.));
+            rt.frame(0.25);
+        }
+    }
+
+    #[test]
+    fn welcome_switches_to_an_already_signed_in_provider() {
+        let mut state = CompanionState::preview_demo();
+        state.setup_page = Some(2);
+        let cfg = &mut state.cfg_snapshot;
+        cfg.add_account(ProviderKind::Codex, "Work", "saved-codex-model").unwrap();
+        let work = cfg.account_id(&ProviderKind::Codex).unwrap();
+        cfg.select_account(ProviderKind::Antigravity, None, "gemini-helium");
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+
+        assert_eq!(rt.state.cfg_snapshot.provider, ProviderKind::Antigravity);
+        assert!(rt.find_by_role("button", "Signed in  ·  Antigravity").unwrap().disabled);
+        assert!(!rt.find_by_role("button", "Use provider  ·  Codex").unwrap().disabled);
+        rt.click("welcome-codex");
+        rt.frame(0.1);
+
+        let cfg = &rt.state.cfg_snapshot;
+        assert_eq!(cfg.provider, ProviderKind::Codex);
+        assert_eq!(cfg.account_id(&ProviderKind::Codex), Some(work));
+        assert_eq!(cfg.model, "saved-codex-model");
+        assert_eq!(rt.state.setup_page, Some(2));
+        assert!(rt.find_by_role("button", "Signed in  ·  Codex").unwrap().disabled);
+        assert!(!rt.find_by_role("button", "Use provider  ·  Antigravity").unwrap().disabled);
+
+        rt.state.discovering_providers = true;
+        rt.invalidate();
+        rt.frame(0.1);
+        assert!(rt.find_by_role("button", "Use provider  ·  Antigravity").unwrap().disabled);
+    }
+
     #[test]
     fn provider_model_and_microphone_menus_open_above_settings() {
         for (label, page) in [
@@ -2896,6 +3621,9 @@ mod tests {
             state.settings_page = page;
             let mut rt = preview_runtime(state, (1140., 720.), 1.);
             rt.frame(0.);
+            if page == 1 {
+                scroll_voice_control_into_view(&mut rt, "combobox", label);
+            }
             rt.click_by_role("combobox", label);
             rt.frame(0.25);
             assert!(rt.elements().iter().any(|e| e.role == "listbox"), "{label}");
@@ -2933,12 +3661,89 @@ mod tests {
     }
 
     #[test]
+    fn enter_after_live_typing_answers_once_and_does_not_repeat_commands() {
+        let hub = SteeringHub::new();
+        let mut rx = hub.subscribe();
+        let (tx, replies) = std::sync::mpsc::channel();
+        hub.set_question_handler(Some(std::sync::Arc::new(move |ev| {
+            if !buadive_core::steer::task_question(&ev.text) { return false; }
+            if ev.is_final { tx.send(ev.text.clone()).unwrap(); }
+            true
+        })));
+        let mut steerer = IncrementalWordSteerer::new(3);
+        for text in ["What changed here?", "Open the document."] {
+            let SteerDecision::EmitPartial { full, delta, word_count, .. } = steerer.on_partial(text, true)
+                else { panic!("expected a completed partial for {text}") };
+            hub.send(SteerEvent::text_partial(full, delta, word_count));
+            let fin = steerer.finalize_utterance(text).unwrap();
+            assert!(!fin.text_changed);
+            submit_typed_final(&hub, fin, 1);
+        }
+        assert_eq!(replies.try_recv().unwrap(), "What changed here?");
+        assert!(replies.try_recv().is_err());
+        assert_eq!(rx.try_recv().unwrap().text, "Open the document.");
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn notch_sliders_adjust_size_and_text_independently() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 2;
+        state.cfg_snapshot.overlay_scale.size_percent = 100;
+        state.cfg_snapshot.overlay_scale.text_percent = 100;
+        let mut rt = preview_runtime(state, (1140., 900.), 1.);
+        rt.frame(0.);
+        rt.click("notch-size");
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.text_percent, 100);
+        rt.frame(0.3);
+        rt.click("notch-text");
+        assert!(rt.state.cfg_snapshot.overlay_scale.text_percent > 100);
+        assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn notch_lock_and_reset_change_only_the_notch_position() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 2;
+        state.cfg_snapshot.notch_locked = false;
+        state.cfg_snapshot.notch_anchor = None;
+        let mut rt = preview_runtime(state, (1140., 1400.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("btn-reset-notch").is_none(), "nothing to reset before a drag");
+        rt.click("sw-lock-notch");
+        assert!(rt.state.cfg_snapshot.notch_locked);
+        rt.frame(0.3);
+        rt.click("sw-lock-notch");
+        assert!(!rt.state.cfg_snapshot.notch_locked);
+
+        rt.state.cfg_snapshot.notch_anchor = Some((400, 700));
+        rt.invalidate();
+        rt.frame(0.6);
+        rt.click("btn-reset-notch");
+        assert_eq!(rt.state.cfg_snapshot.notch_anchor, None);
+        assert!(!rt.state.cfg_snapshot.notch_locked);
+
+        // Choosing an edge also puts a dragged notch back on it.
+        rt.state.cfg_snapshot.notch_anchor = Some((400, 700));
+        let bottom = rt.state.cfg_snapshot.bottom_notch;
+        rt.invalidate();
+        rt.frame(0.9);
+        rt.click("sw-bottom-notch");
+        assert_eq!(rt.state.cfg_snapshot.bottom_notch, !bottom);
+        assert_eq!(rt.state.cfg_snapshot.notch_anchor, None);
+    }
+
+    #[test]
     fn wake_and_pointer_settings_are_independent_of_reading_aloud() {
         let mut state = CompanionState::preview_demo();
         state.tab = ActiveTab::Models;
         state.settings_page = 1;
         state.cfg_snapshot.voice.always_listening = true;
-        let mut rt = preview_runtime(state, (1140., 1000.), 1.);
+        let mut rt = preview_runtime(state, (1140., 1180.), 1.);
         rt.frame(0.);
         rt.click("sw-wake");
         assert!(rt.state.cfg_snapshot.voice.wake_on_hey_dive);
@@ -2954,6 +3759,14 @@ mod tests {
         {
             use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
             assert!(rt.find("install-piper").is_some());
+            assert!(rt.find("sw-read-hebrew").is_none());
+            rt.update(|s, _| s.hebrew_voice = true);
+            rt.frame(0.3);
+            rt.click("sw-read-hebrew");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+            rt.frame(0.3);
+            rt.click("sw-read-hebrew");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
             rt.update(|s, _| s.speech_pack = SpeechPack::Ready);
             rt.frame(0.3);
             rt.click("sw-read-replies");
@@ -2962,16 +3775,138 @@ mod tests {
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
             rt.frame(0.3);
             rt.click("sw-read-replies");
+            #[cfg(target_os = "linux")]
+            if !crate::tts::installed() {
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+                assert!(rt.state.toast.as_deref().unwrap().contains("Kokoro"));
+                // Simulate loading a saved speech setting without installing model files.
+                rt.state.cfg_snapshot.voice.feedback_mode = Conversational;
+            }
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
-            rt.frame(0.3);
-            rt.click("sw-read-replies");
-            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+            #[cfg(target_os = "macos")]
+            {
+                assert!(!rt.state.cfg_snapshot.voice.narrates_task_execution());
+                rt.frame(0.3);
+                rt.click("sw-narrate-tasks");
+                assert!(rt.state.cfg_snapshot.voice.narrates_task_execution());
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+                rt.frame(0.3);
+                rt.click("sw-read-replies");
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+                assert!(rt.state.cfg_snapshot.voice.narrates_task_execution());
+                assert_eq!(rt.state.cfg_snapshot.voice.speech_guard_mode(), Conversational);
+                rt.frame(0.3);
+                rt.click("sw-narrate-tasks");
+                assert_eq!(rt.state.cfg_snapshot.voice.speech_guard_mode(), Silent);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
+                rt.frame(0.3);
+                rt.click("sw-codex-task-replies");
+                assert!(rt.state.cfg_snapshot.voice.codex_task_replies);
+                rt.frame(0.3);
+                rt.click("sw-read-replies");
+                assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+                assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
+            }
         }
+    }
+
+    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+    #[test]
+    fn speaking_speed_and_volume_appear_once_replies_are_read() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 1;
+        let mut rt = preview_runtime(state, (1140., 1600.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("seg-speech-volume").is_none());
+        rt.update(|s, _| s.cfg_snapshot.voice.feedback_mode = buadive_core::VoiceFeedbackMode::Conversational);
+        rt.frame(0.3);
+        rt.try_click_by_role_in("seg-speech-speed", "radio", "1.5×").unwrap();
+        rt.frame(0.3);
+        rt.try_click_by_role_in("seg-speech-volume", "radio", "50%").unwrap();
+        assert_eq!((rt.state.cfg_snapshot.voice.speech_speed, rt.state.cfg_snapshot.voice.speech_volume), (150, 50));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+    #[test]
+    fn speech_voice_picker_appears_once_replies_are_read_and_persists_choice() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 1;
+        state.speech_voices = vec![
+            ("am_michael".into(), "Michael (en-US)".into()),
+            ("voice-two".into(), "Voice Two (en-GB)".into()),
+        ];
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            state.speech_pack = SpeechPack::Ready;
+        }
+        let mut rt = preview_runtime(state, (1140., 1800.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("speech-voice-picker").is_none());
+        rt.update(|s, _| s.cfg_snapshot.voice.feedback_mode = buadive_core::VoiceFeedbackMode::Conversational);
+        rt.frame(0.3);
+        rt.click_by_role("combobox", "Voice");
+        rt.frame(0.25);
+        rt.click_by_role("option", "Voice Two (en-GB)");
+        rt.frame(0.25);
+        assert_eq!(rt.state.cfg_snapshot.voice.selected_speech_voice(), Some("voice-two"));
+
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            // Without Piper installed, turning on a Windows voice selects the first installed voice.
+            let mut win_state = CompanionState::preview_demo();
+            win_state.tab = ActiveTab::Models;
+            win_state.settings_page = 1;
+            win_state.speech_voices = vec![("win-default".into(), "Microsoft David (en-US)".into())];
+            let mut win_rt = preview_runtime(win_state, (1140., 1600.), 1.);
+            win_rt.frame(0.);
+            win_rt.click("sw-read-windows");
+            win_rt.frame(0.25);
+            assert_eq!(
+                win_rt.state.cfg_snapshot.voice.feedback_mode,
+                buadive_core::VoiceFeedbackMode::Conversational
+            );
+            assert_eq!(
+                win_rt.state.cfg_snapshot.voice.selected_speech_voice(),
+                Some("win-default")
+            );
+        }
+    }
+
+    #[test]
+    fn custom_stt_api_backend_toggles_cleanly_in_voice_settings() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 1;
+        let mut rt = preview_runtime(state, (1140., 1600.), 1.);
+        rt.frame(0.);
+
+        assert_eq!(rt.state.cfg_snapshot.voice.stt_backend, SttBackend::Local);
+        assert!(rt.find("seg-speech-model").is_some());
+        assert!(rt.find("custom-stt-endpoint").is_none());
+
+        rt.try_click_by_role_in("seg-stt-backend", "radio", "Custom API").unwrap();
+        rt.frame(0.3);
+        assert_eq!(rt.state.cfg_snapshot.voice.stt_backend, SttBackend::CustomApi);
+        assert!(rt.find("seg-speech-model").is_none());
+        assert!(rt.find("custom-stt-endpoint").is_some());
+        assert!(rt.find("custom-stt-model").is_some());
+        assert!(rt.find("btn-test-custom-stt").is_some());
+
+        rt.try_click_by_role_in("seg-stt-backend", "radio", "Local").unwrap();
+        rt.frame(0.3);
+        assert_eq!(rt.state.cfg_snapshot.voice.stt_backend, SttBackend::Local);
+        assert!(rt.find("seg-speech-model").is_some());
+        assert!(rt.find("custom-stt-endpoint").is_none());
     }
 
     #[test]
@@ -2995,13 +3930,16 @@ mod tests {
             "Moonshine must be retired out of primary chips into Legacy models dropdown"
         );
         // Selecting Moonshine via the Legacy models dropdown still works cleanly.
+        scroll_voice_control_into_view(&mut rt, "combobox", "Legacy models");
         rt.click_by_role("combobox", "Legacy models");
         rt.frame(0.25);
         rt.click_by_role("option", "Moonshine Medium (English) · Retired");
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
-        // Clicking Cohere switches right back to main.
-        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
+        // Selecting a model changes the speech banner and can move the controls below the viewport.
+        let name = welcome::speech_label(UiLanguage::English, SpeechModel::Cohere2Nano);
+        scroll_voice_control_into_view(&mut rt, "button", name);
+        rt.click_by_role("button", name);
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
@@ -3032,9 +3970,100 @@ mod tests {
                 "Qwen3-ASR chip overflows window {size:?}: {:?}",
                 chip.rect
             );
-            rt.click_by_role("button", "Qwen3-ASR (Chinese, Indonesian + English)");
+            let name = "Qwen3-ASR (Chinese, Indonesian + English)";
+            scroll_voice_control_into_view(&mut rt, "button", name);
+            rt.click_by_role("button", name);
             assert_eq!(rt.state.speech_model, SpeechModel::Qwen3Asr);
         }
+    }
+
+    #[test]
+    fn custom_speech_models_can_be_picked_and_removed_from_voice_settings() {
+        let path = std::env::temp_dir().join(format!(
+            "buadive-custom-ui-{}.gguf",
+            buadive_core::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"GGUF").unwrap();
+        let make_state = || {
+            let mut state = CompanionState::preview_demo();
+            state.tab = ActiveTab::Models;
+            state.settings_page = 1;
+            let model = buadive_core::CustomSpeechModel {
+                id: "whisper-tiny-abc".into(),
+                display_name: "Whisper Tiny".into(),
+                repo: "handy-computer/whisper-tiny-gguf".into(),
+                revision: "abc1234567890".into(),
+                file: "whisper-tiny-Q8_0.gguf".into(),
+                path: path.to_string_lossy().into_owned(),
+                size: 46 * 1024 * 1024,
+                sha256: None,
+                arch: "whisper".into(),
+                variant: "tiny".into(),
+                languages: vec!["en".into(), "fr".into(), "fa".into()],
+                language: None,
+                supports_language_detect: true,
+                supports_streaming: false,
+                max_audio_ms: 0,
+                added_at: 1,
+            };
+            state.cfg_snapshot.voice.custom_speech_models.push(model.clone());
+            state.cfg_snapshot.voice.stt_model_path = model.path.clone();
+            state.active_custom_speech = Some(model.id.clone());
+            state.custom_speech_listing = Some(crate::install::custom::HfModelListing {
+                repo: model.repo.clone(),
+                revision: model.revision.clone(),
+                name: "handy-computer/whisper-tiny-gguf".into(),
+                gated: false,
+                files: vec![
+                    crate::install::custom::HfModelFile {
+                        path: "whisper-tiny-Q4_K_M.gguf".into(),
+                        size: 30 * 1024 * 1024,
+                        sha256: None,
+                        label: "Q4_K_M".into(),
+                        recommended: false,
+                    },
+                    crate::install::custom::HfModelFile {
+                        path: "whisper-tiny-Q8_0.gguf".into(),
+                        size: 46 * 1024 * 1024,
+                        sha256: None,
+                        label: "Q8_0".into(),
+                        recommended: true,
+                    },
+                ],
+            });
+            state.custom_speech_selected = Some("whisper-tiny-Q8_0.gguf".into());
+            state
+        };
+        for size in [(1140., 1800.), (390., 2800.)] {
+            let mut rt = preview_runtime(make_state(), size, 1.);
+            rt.frame(0.);
+            assert!(rt.find("custom-speech-link").is_some());
+            assert!(rt.find("btn-check-custom-speech").is_some());
+            assert!(rt.find("btn-download-custom-speech").is_some());
+            assert!(rt.find("custom-speech-file-0").is_some());
+            assert!(rt.find("custom-model-whisper-tiny-abc").is_some());
+            assert!(rt.find("custom-language-picker-trigger").is_some());
+
+            rt.click("custom-speech-file-0");
+            assert_eq!(
+                rt.state.custom_speech_selected.as_deref(),
+                Some("whisper-tiny-Q4_K_M.gguf")
+            );
+
+            rt.click_by_role("combobox", "Speech language");
+            rt.frame(0.25);
+            rt.click_by_role("option", "French (fr)");
+            rt.frame(0.1);
+            assert_eq!(
+                rt.state.cfg_snapshot.voice.custom_speech_models[0].language.as_deref(),
+                Some("fr")
+            );
+
+            rt.click("remove-custom-whisper-tiny-abc");
+            assert!(rt.state.cfg_snapshot.voice.custom_speech_models.is_empty());
+            assert!(rt.state.active_custom_speech.is_none());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -3198,6 +4227,14 @@ mod tests {
         assert!(rt.find_by_role("button", "Zaman çizelgesi").is_ok());
         assert!(rt.find_by_role("button", "Ayarlar").is_ok());
 
+        rt.try_click_by_role_in("seg-ui-language", "radio", "한국어")
+            .expect("Korean option in Controls language toggle");
+        rt.frame(0.1);
+        assert_eq!(rt.state.cfg_snapshot.ui_language, UiLanguage::Korean);
+        assert!(rt.find_by_role("button", "새 세션").is_ok());
+        assert!(rt.find_by_role("button", "타임라인").is_ok());
+        assert!(rt.find_by_role("button", "설정").is_ok());
+
         rt.try_click_by_role_in("seg-ui-language", "radio", "English")
             .expect("English option in Controls language toggle");
         rt.frame(0.1);
@@ -3205,6 +4242,109 @@ mod tests {
         assert!(rt.find_by_role("button", "New session").is_ok());
         assert!(rt.find_by_role("button", "Timeline").is_ok());
         assert!(rt.find_by_role("button", "Settings").is_ok());
+    }
+
+    #[test]
+    fn recent_activity_search_filters_titles_and_summaries_without_changing_selection() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let run = |id: &str, goal: &str, summary: Option<&str>| RunTrace {
+                run_id: id.into(),
+                success: Some(true),
+                summary: summary.map(str::to_owned),
+                ..RunTrace::new(goal, "codex", "test", "low")
+            };
+            state.runs = vec![
+                run("title", "Open YouTube", None),
+                run("summary", "Find a tutorial", Some("Found a video on YouTube.")),
+                run("selected", "Open Calculator", None),
+            ];
+            state.selected_run_id = Some("selected".into());
+            state.fresh_session = false;
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if layout::Layout::new(size).compact {
+                rt.click("mobile-recent");
+            }
+
+            rt.click_by_role("textbox", "Search recent activity");
+            rt.paste("  YOUTUBE  ");
+            rt.frame(0.1);
+            let (_, summary_y) = rt.find("run-summary").expect("summary match");
+            let (_, title_y) = rt.find("run-title").expect("title match");
+            assert!(summary_y < title_y);
+            assert!(rt.find("run-selected").is_none());
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("selected"));
+            assert_eq!(rt.state.runs.len(), 3);
+
+            rt.paste("missing");
+            rt.frame(0.1);
+            assert!(rt.find("run-summary").is_none());
+            assert!(rt.elements().iter().any(|element| {
+                element.text.as_deref() == Some("No matching runs")
+            }));
+
+            rt.click_by_role("button", "Clear search");
+            assert!(rt.state.recent_search_edit.text.is_empty());
+            assert!(rt.find("run-selected").is_some());
+
+            rt.click_by_role("textbox", "Search recent activity");
+            rt.paste("tutorial");
+            rt.frame(0.1);
+            rt.click("run-summary");
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("summary"));
+        }
+    }
+
+    #[test]
+    fn recent_activity_can_scroll_to_and_open_the_oldest_run() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            state.runs = (1..=50)
+                .map(|i| RunTrace {
+                    run_id: i.to_string(),
+                    success: Some(true),
+                    ..RunTrace::new(format!("Run {i}"), "codex", "test", "low")
+                })
+                .collect();
+            state.selected_run_id = None;
+            state.fresh_session = true;
+
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if layout::Layout::new(size).compact {
+                rt.click("mobile-recent");
+            }
+
+            let (x, y) = rt.find("run-50").expect("newest run");
+            rt.wheel(x, y, -10_000.);
+            rt.click("run-1");
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("1"));
+        }
+    }
+
+    #[test]
+    fn summary_messages_copy_selected_plain_text() {
+        let mut state = CompanionState::preview_demo();
+        let reply = "Files:\nα.txt\nβ.txt";
+        state.runs.last_mut().unwrap().events = vec![
+            buadive_core::TraceEvent::new(0, TraceEventKind::RunStarted, "Start", "Goal: Show files"),
+            buadive_core::TraceEvent::new(1, TraceEventKind::RunCompleted, "Done", reply),
+        ];
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.);
+        for (body, expected) in [("Show files", "Show files"), (reply, "α.txt\nβ.txt")] {
+            let message = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(body)).unwrap();
+            let start = body.len() - expected.len();
+            rt.update(|_, tx| tx.select_text(message.path, start..body.len()));
+            rt.frame(0.1);
+            rt.key(KeyEvent { key: Key::Command('c'), mods: rune::Mods { cmd: true, ..Default::default() } });
+            rt.frame(0.1);
+            assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(expected));
+        }
+        assert_eq!(rt.find_all_by_role("button", "Copy message").len(), 2);
     }
 
     #[test]
@@ -3266,6 +4406,10 @@ mod tests {
             assert!(!rt.state.fresh_session);
             assert_eq!(rt.state.selected_run_id.as_deref(), Some(id_with.as_str()));
             assert!(rt.find("restored-run-summary").is_some());
+            rt.update(|_, tx| tx.select_all_text("restored-run-summary"));
+            rt.frame(0.1);
+            assert_eq!(rt.selected_text(), with_summary.summary);
+            assert!(rt.find_by_role_in("restored-run-summary", "button", "Copy message").is_ok());
             assert!(rt.find("restored-run-note").is_some());
 
             // Switching to Details mode must also degrade cleanly with zero events.
@@ -3284,5 +4428,94 @@ mod tests {
             assert!(rt.find("restored-run-summary").is_none());
             assert!(rt.find("restored-run-note").is_some());
         }
+    }
+
+    #[test]
+    fn recent_activity_controls_remove_only_completed_runs() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let run = |id: &str, success| RunTrace {
+                run_id: id.into(), success, ..RunTrace::new(id, "test", "model", "low")
+            };
+            state.runs = vec![run("first", Some(true)), run("second", Some(false)), run("active", None)];
+            state.selected_run_id = Some("second".into());
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if layout::Layout::new(size).compact {
+                rt.click("mobile-recent");
+            }
+            assert!(rt.find("remove-run-active").is_none());
+            if layout::Layout::new(size).compact {
+                let (x, y) = rt.find("run-active").expect("newest run");
+                rt.wheel(x, y, -10_000.);
+            }
+            rt.click("remove-run-first");
+            assert!(rt.find("run-first").is_none());
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("second"));
+
+            rt.click("clear-recent");
+            rt.click("cancel-clear-recent");
+            assert!(rt.find("run-second").is_some());
+            if layout::Layout::new(size).compact {
+                rt.click("clear-recent");
+                rt.click("mobile-timeline");
+                rt.click("mobile-recent");
+                assert!(rt.find("confirm-clear-recent").is_none());
+            }
+            rt.click("clear-recent");
+            // The running task finishes while the confirmation is open.
+            rt.update(|s, _| s.runs.last_mut().unwrap().success = Some(true));
+            rt.click("confirm-clear-recent");
+            assert_eq!(rt.state.runs.len(), 1);
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("active"));
+            rt.click("remove-run-active");
+            assert!(rt.state.selected_run_id.is_none());
+            assert!(rt.find("clear-recent").is_none());
+        }
+    }
+
+    #[test]
+    fn live_codex_discovery_reconciles_unavailable_preset_default_model() {
+        let mut state = CompanionState::preview_demo();
+        state.live_status.running = false;
+        state.cfg_snapshot.provider = ProviderKind::Codex;
+        state.cfg_snapshot.model = "gpt-6.3-astra".into();
+        state.model_edit = TextEdit::new("gpt-6.3-astra");
+
+        let mut list = state.providers.clone();
+        let codex = list.iter_mut().find(|p| p.kind == ProviderKind::Codex).unwrap();
+        codex.source = "CLI".into();
+        codex.models = vec![buadive_providers::ModelInfo {
+            id: "gpt-5.6-luna".into(),
+            name: "GPT-5.6-Luna".into(),
+            description: String::new(),
+            supported_efforts: vec!["low".into(), "medium".into()],
+        }];
+
+        state.set_providers(list.clone());
+        assert_eq!(state.cfg_snapshot.model, "gpt-5.6-luna");
+        assert_eq!(state.model_edit.text, "gpt-5.6-luna");
+
+        // Never overwrite an explicitly typed custom model ID.
+        state.cfg_snapshot.model = "my-custom-codex-model".into();
+        state.model_edit = TextEdit::new("my-custom-codex-model");
+        state.set_providers(list);
+        assert_eq!(state.cfg_snapshot.model, "my-custom-codex-model");
+    }
+
+    #[test]
+    fn voice_settings_surface_runtime_error_until_voice_is_ready() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 1;
+        state.voice_ui.ready = false;
+        state.voice_ui.last_error = Some("Failed to load speech library: wrong architecture".into());
+        let mut rt = preview_runtime(state, (1140., 1180.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("voice-last-error").is_some());
+
+        rt.update(|s, _| s.voice_ui.ready = true);
+        rt.frame(0.3);
+        assert!(rt.find("voice-last-error").is_none());
     }
 }

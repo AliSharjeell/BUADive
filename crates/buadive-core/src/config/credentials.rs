@@ -54,6 +54,7 @@ impl Store for SystemStore {
 
 fn slots(cfg: &mut AppConfig) -> BTreeMap<String, &mut String> {
     let mut keys = BTreeMap::new();
+    keys.insert("voice/elevenlabs".to_owned(), &mut cfg.voice.elevenlabs_api_key);
     let accounts = std::iter::once(("default".to_owned(), &mut cfg.byok)).chain(
         cfg.accounts
             .iter_mut()
@@ -215,6 +216,7 @@ mod tests {
         legacy["byok"]["anthropic_api_key"] = "fake-anthropic".into();
         legacy["byok"]["gemini_api_key"] = "fake-gemini".into();
         legacy["byok"]["freebuff_api_key"] = "fake-freebuff".into();
+        legacy["voice"]["elevenlabs_api_key"] = "fake-elevenlabs".into();
         legacy["accounts"][0]["api"]["openai_api_key"] = "fake-named".into();
         fs::write(&path, legacy.to_string())?;
         let cfg = decode(&fs::read_to_string(&path)?, &store)?;
@@ -222,12 +224,13 @@ mod tests {
         save(&cfg, &path, &store)?;
         let raw = fs::read_to_string(&path)?;
         assert!(!raw.contains("fake-"));
-        assert_eq!(store.entries.borrow().len(), 5);
+        assert_eq!(store.entries.borrow().len(), 6);
         let mut cfg = decode(&raw, &store)?;
         assert_eq!(cfg.byok.openai_api_key, "fake-default");
         assert_eq!(cfg.byok.anthropic_api_key, "fake-anthropic");
         assert_eq!(cfg.byok.gemini_api_key, "fake-gemini");
         assert_eq!(cfg.byok.freebuff_api_key, "fake-freebuff");
+        assert_eq!(cfg.voice.elevenlabs_api_key, "fake-elevenlabs");
         cfg.accounts[0].name = "Renamed".into();
         cfg.byok.openai_api_key = "fake-new".into();
         cfg.byok.gemini_api_key.clear();
@@ -238,7 +241,7 @@ mod tests {
         assert!(cfg.byok.gemini_api_key.is_empty());
         cfg.accounts.clear();
         save(&cfg, &path, &store)?;
-        assert_eq!(store.entries.borrow().len(), 3);
+        assert_eq!(store.entries.borrow().len(), 4);
         Ok(())
     }
 

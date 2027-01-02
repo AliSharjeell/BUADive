@@ -1,5 +1,5 @@
 //! Spoken or typed commands that control BUA Dive itself, in English, Indonesian, Romanian,
-//! French, Russian and Chinese.
+//! French, Hebrew, Russian and Chinese.
 //!
 //! Only an utterance made up entirely of known commands and polite filler matches, so "stop
 //! listening to music" and "hide the notch and open YouTube" still go to the model.
@@ -13,6 +13,8 @@ pub enum AppCommand {
     HideNotch,
     ShowNotch,
     OpenWindow,
+    PlaceDesktopText,
+    ClearDesktopText,
 }
 use AppCommand::*;
 
@@ -21,9 +23,12 @@ impl AppCommand {
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             "stop_listening" => Some(StopListening),
+            "hide_output" => Some(HideOutput),
             "hide_notch" => Some(HideNotch),
             "show_notch" => Some(ShowNotch),
             "open_window" => Some(OpenWindow),
+            "place_desktop_text" => Some(PlaceDesktopText),
+            "clear_desktop_text" => Some(ClearDesktopText),
             _ => None,
         }
     }
@@ -112,13 +117,34 @@ static PHRASES: LazyLock<Vec<(String, AppCommand)>> = LazyLock::new(|| {
     add(OpenWindow, &["ouvre", "ouvrir", "montre", "affiche", "afficher"],
         &["bua dive", "buadive", "ta fenetre", "tes parametres", "tes reglages", "la fenetre de bua dive"], "");
     add(HideOutput, &["hide", "dismiss", "close"], &[
-        "output", "the output", "the notch output", "notch output", "the reply", "reply", "the answer",
+        "output", "the output", "the notch output", "notch output", "the reply", "reply",
+        "the answer", "answer", "popup", "the popup", "pop up", "the pop up", "that popup",
+        "this popup", "the explanation",
+    ], "");
+    add(PlaceDesktopText, &["place", "pin", "add"], &[
+        "text on desktop", "text on the desktop", "desktop text", "a desktop note",
+        "a desktop label", "text on screen", "text on the screen",
+    ], "");
+    add(ClearDesktopText, &["clear", "close", "hide", "remove", "dismiss"], &[
+        "desktop text", "the desktop text", "all desktop text", "placed text",
+        "the placed text", "desktop labels", "all popups", "the popups", "popups",
     ], "");
     for phrase in ["done reading", "im done reading", "finished reading"] {
         out.push((phrase.into(), HideOutput));
     }
     for phrase in ["shush", "quiet", "be quiet", "stop speaking", "stop reading aloud"] {
         out.push((phrase.into(), StopSpeaking));
+    }
+    // Hebrew, for men and women. "תכבה את המיקרופון" often means the one in a call, so it needs "שלך".
+    for (command, phrases) in [
+        (StopListening, &["תפסיק להקשיב", "תפסיקי להקשיב", "להפסיק להקשיב", "אל תקשיב", "אל תקשיבי",
+            "תכבה את המיקרופון שלך", "תכבי את המיקרופון שלך"][..]),
+        (HideOutput, &["תסתיר את התשובה", "תסתירי את התשובה", "הסתר את התשובה", "סיימתי לקרוא"]),
+        (StopSpeaking, &["שקט", "ששש", "שש", "בשקט", "תהיה בשקט", "תהיי בשקט", "שתוק", "שתקי", "תשתוק", "תשתקי",
+            "תפסיק לדבר", "תפסיקי לדבר", "תפסיק להקריא", "תפסיקי להקריא"]),
+        (OpenWindow, &["תפתח את ההגדרות שלך", "תפתחי את ההגדרות שלך", "תפתח את bua dive", "תפתחי את bua dive"]),
+    ] {
+        out.extend(phrases.iter().map(|phrase| (phrase.to_string(), command)));
     }
     out
 });
@@ -134,6 +160,7 @@ const LEADING: &[&str] = &[
     "te rog", "va rog", "poti sa", "hai", "si", "apoi", "acum",
     "tu peux", "peux tu", "est ce que tu peux", "sil te plait", "stp", "svp", "et", "puis", "ensuite", "maintenant", "bon", "alors",
     "faut", "il faut", "essaie de",
+    "בבקשה", "אתה יכול", "את יכולה", "אוקי", "עכשיו",
 ];
 const TRAILING: &[&str] = &[
     "please", "now", "right now", "for now", "for me", "for a while", "for a bit", "anymore",
@@ -142,6 +169,7 @@ const TRAILING: &[&str] = &[
     "makasih", "terima kasih",
     "te rog", "va rog", "acum", "un pic", "putin", "din nou", "mersi", "multumesc",
     "sil te plait", "sil vous plait", "stp", "svp", "maintenant", "un peu", "pour linstant", "encore", "merci",
+    "בבקשה", "עכשיו", "רגע", "תודה",
 ];
 
 struct Scan {
@@ -161,7 +189,7 @@ fn longest<'a>(text: &str, entries: impl Iterator<Item = &'a str>) -> Option<usi
 }
 
 fn scan(raw: &str) -> Scan {
-    let text = crate::french::fold(&crate::romanian::fold(raw)).replace(['\'', '’'], "");
+    let text = crate::french::fold(&crate::romanian::fold(&crate::hebrew::plain(raw))).replace(['\'', '’'], "");
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let mut rest = words.join(" ");
     let mut commands = Vec::new();
@@ -197,6 +225,9 @@ pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
     if let Some(cmds) = crate::chinese::app_commands(raw) {
         return Some(cmds);
     }
+    if let Some(cmds) = crate::korean::app_commands(raw) {
+        return Some(cmds);
+    }
     if let Some(cmds) = crate::russian::app_commands(raw) {
         return Some(cmds);
     }
@@ -207,7 +238,10 @@ pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
 /// Whether unfinished speech could still turn out to be only app commands. Until that is settled
 /// it must not start a task, and "stop listening" must not act before "... to music" is heard.
 pub fn may_become(raw: &str) -> bool {
-    if crate::chinese::may_become_app_command(raw) || crate::russian::may_become_app_command(raw) {
+    if crate::chinese::may_become_app_command(raw)
+        || crate::korean::may_become_app_command(raw)
+        || crate::russian::may_become_app_command(raw)
+    {
         return true;
     }
     let scan = scan(raw);
@@ -228,7 +262,12 @@ mod tests {
     fn natural_variations_map_to_app_commands() {
         for (text, want) in [
             ("Hide the output, please.", vec![HideOutput]),
+            ("Close the popup, please.", vec![HideOutput]),
+            ("Dismiss popup.", vec![HideOutput]),
             ("Done reading.", vec![HideOutput]),
+            ("Place text on the desktop.", vec![PlaceDesktopText]),
+            ("Clear desktop text.", vec![ClearDesktopText]),
+            ("Close all popups.", vec![ClearDesktopText]),
             ("Quiet!", vec![StopSpeaking]),
             ("Shush and hide the reply.", vec![StopSpeaking, HideOutput]),
             ("Stop listening.", vec![StopListening]),
@@ -261,6 +300,9 @@ mod tests {
             ("Nu mai asculta și ascunde notch-ul", vec![StopListening, HideNotch]),
             ("Arată notch-ul din nou", vec![ShowNotch]),
             ("Deschide BUA Dive", vec![OpenWindow]),
+            ("תפסיקי להקשיב בבקשה.", vec![StopListening]),
+            ("שֶׁקֶט!", vec![StopSpeaking]),
+            ("תסתיר את התשובה", vec![HideOutput]),
             ("Arrête d'écouter.", vec![StopListening]),
             ("Arrête de m’écouter, s'il te plaît", vec![StopListening]),
             ("N'écoute plus", vec![StopListening]),
@@ -316,6 +358,8 @@ mod tests {
             "Ascunde bara de activități",
             "Ascunde notch-ul și deschide YouTube",
             "Arrête d'écouter la musique",
+            "תפסיק להקשיב למוזיקה",
+            "תכבה את המיקרופון",
             "Coupe le micro",
             "Écoute",
             "Cache la barre des tâches",

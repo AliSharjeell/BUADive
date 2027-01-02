@@ -76,6 +76,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         SpeechModel::Cohere2Q8 => "Full model, requires more memory",
         SpeechModel::Cohere2Nano => "Recommended main model · 14 languages, runs locally",
         SpeechModel::GigaAm => "Russian + English, runs locally",
+        SpeechModel::GigaAmMultilingual => "Romanian + 20 languages, runs locally",
         SpeechModel::Qwen3Asr => "Chinese, Indonesian + English, runs locally",
         SpeechModel::WhisperUrdu => "Urdu (Pakistan), runs locally",
         SpeechModel::WhisperSindhi => "Sindhi (Pakistan), runs locally",
@@ -84,6 +85,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         }
         SpeechModel::WhisperTurkish => "Turkish (Türkçe), runs locally",
         SpeechModel::WhisperBengali => "Bengali (Bangladesh), runs locally",
+        SpeechModel::WhisperHebrew => "Hebrew, runs locally (845 MB download)",
         SpeechModel::ParakeetUltra => "Romanian + 24 European languages, runs locally",
         SpeechModel::Moonshine => "Legacy English model (retired — Cohere 2 Nano recommended)",
         SpeechModel::TinyAsrEnglish => "English with Telegram's TinyASR, small and fast on any CPU",
@@ -275,6 +277,11 @@ pub fn found_microphones(lang: UiLanguage, count: usize) -> String {
 pub fn could_not_clear_memory(lang: UiLanguage, err: impl std::fmt::Display) -> String {
     let err = err.to_string();
     t(lang, "Could not clear memory: {err}", &[("err", err.as_str())])
+}
+
+pub fn could_not_clear_recent_activity(lang: UiLanguage, err: impl std::fmt::Display) -> String {
+    let err = err.to_string();
+    t(lang, "Could not clear recent activity: {err}", &[("err", err.as_str())])
 }
 
 pub fn save_error(lang: UiLanguage, err: impl std::fmt::Display) -> String {
@@ -609,6 +616,11 @@ pub fn installing_percent(lang: UiLanguage, percent: u8) -> String {
     t(lang, "Installing {percent}%", &[("percent", percent.as_str())])
 }
 
+pub fn custom_downloading(lang: UiLanguage, percent: u8) -> String {
+    let percent = percent.to_string();
+    t(lang, "Downloading… {percent}%", &[("percent", percent.as_str())])
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn could_not_install_voice(lang: UiLanguage, message: &str) -> String {
     t(
@@ -716,6 +728,10 @@ mod tests {
 
     fn has_bengali(s: &str) -> bool {
         s.chars().any(|c| matches!(c as u32, 0x0980..=0x09FF))
+    }
+
+    fn has_hangul(s: &str) -> bool {
+        s.chars().any(|c| matches!(c as u32, 0xAC00..=0xD7A3))
     }
 
     #[test]
@@ -844,6 +860,76 @@ mod tests {
     }
 
     #[test]
+    fn elevenlabs_settings_are_localized() {
+        let keys = [
+            "API key",
+            "Add an ElevenLabs API key and voice ID first",
+            "ElevenLabs",
+            "ElevenLabs API key",
+            "On-device Piper",
+            "On the free plan, create a voice with ElevenLabs Voice Design and copy its ID from My Voices. Saved Voice Library voices require a paid plan for API use. Reply text is sent to ElevenLabs.",
+            "Speak each completed reply.",
+            "Spoken replies · ElevenLabs Flash v2.5 (0.5 credit per character). Requires internet.",
+            "Voice Design voice ID",
+            "Voice ID",
+        ];
+        for key in keys {
+            assert!(has_han(tr(UiLanguage::ChineseSimplified, key)), "missing Chinese translation for {key:?}");
+            assert!(has_bengali(tr(UiLanguage::Bengali, key)), "missing Bengali translation for {key:?}");
+            assert!(has_hangul(tr(UiLanguage::Korean, key)), "missing Korean translation for {key:?}");
+            assert_ne!(tr(UiLanguage::Turkish, key), key, "missing Turkish translation for {key:?}");
+        }
+    }
+
+    #[test]
+    fn korean_translates_core_ui_strings_with_hangul_characters() {
+        let keys = [
+            "New session",
+            "Timeline",
+            "Settings",
+            "Recent activity",
+            "Ultra-fast",
+            "Voice",
+            "Feedback / Complaints",
+            "Get started",
+            "Set up voice input",
+            "Skip setup",
+            "Open BUA Dive",
+            "Language",
+            "Model",
+            "Controls",
+            "Providers",
+            "Updates",
+            "Permissions",
+            "Window and startup",
+            "Notch style",
+            "Task execution",
+            "Permissions and network",
+            "Voice and memory",
+            "Confirm action",
+            "Bypass all",
+            "Allow",
+            "Deny",
+            "Hide",
+            "Stop",
+            "Planning the next step",
+            "What can I do for you?",
+            "Describe a task…",
+        ];
+        for key in keys {
+            let translated = tr(UiLanguage::Korean, key);
+            assert!(!translated.is_empty(), "empty translation for {key:?}");
+            assert_ne!(translated, key, "missing Korean translation for {key:?}");
+            assert!(
+                has_hangul(translated),
+                "expected Hangul characters in translation for {key:?}: {translated:?}"
+            );
+        }
+        assert_eq!(tr(UiLanguage::Korean, "Handoff"), "핸드오프");
+        assert_eq!(tr(UiLanguage::Korean, "Bypass all"), "모두 건너뛰기");
+    }
+
+    #[test]
     fn every_bengali_entry_is_translated() {
         let untranslated: Vec<&str> = bn::ENTRIES
             .iter()
@@ -861,6 +947,7 @@ mod tests {
         assert_eq!(commands_count(UiLanguage::English, 3), "3 commands");
         assert_eq!(commands_count(UiLanguage::ChineseSimplified, 3), "3 条指令");
         assert_eq!(commands_count(UiLanguage::Bengali, 3), "3 টি কমান্ড");
+        assert_eq!(commands_count(UiLanguage::Korean, 3), "명령 3개");
 
         assert_eq!(
             restored_run_note(UiLanguage::English, 1),

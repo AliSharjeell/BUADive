@@ -69,6 +69,18 @@ pub fn account_env(kind: &ProviderKind, id: Option<uuid::Uuid>) -> anyhow::Resul
     Ok(env)
 }
 
+/// Environment for interactive CLI sign-in: keeps the user's configured `BROWSER`
+/// so OAuth sign-in can open their browser cleanly on Linux/macOS/Windows.
+pub fn login_env(kind: &ProviderKind, id: Option<uuid::Uuid>) -> anyhow::Result<HashMap<String, String>> {
+    let mut env = account_env(kind, id)?;
+    if let Ok(browser) = std::env::var("BROWSER") {
+        if !browser.trim().is_empty() {
+            env.insert("BROWSER".into(), browser);
+        }
+    }
+    Ok(env)
+}
+
 pub fn command_for_provider(kind: &ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Antigravity => "agy",
@@ -107,11 +119,11 @@ pub fn protocol_for_provider(kind: &ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Antigravity
         | ProviderKind::Cursor
+        | ProviderKind::Grok
         | ProviderKind::Kiro
         | ProviderKind::OpenCode => "acp",
         ProviderKind::Codex => "codex app-server",
         ProviderKind::Claude => "claude stream-json",
-        ProviderKind::Grok => "grok-session",
         ProviderKind::Pi => "pi-cli",
         ProviderKind::FreebuffByok => "codebuff-sdk",
         ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok => {
@@ -192,8 +204,8 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
             models
         }
         ProviderKind::Grok => vec![
-            ModelInfo { id: "grok-4.7".into(), name: "Grok 4.7".into(), description: "".into(), supported_efforts: effort_none() },
-            ModelInfo { id: "grok-4.6".into(), name: "Grok 4.6".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "grok-4.6".into(), name: "Grok 4.6".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "grok-4.5".into(), name: "Grok 4.5".into(), description: "".into(), supported_efforts: effort_3() },
         ],
         ProviderKind::Kiro => vec![
             ModelInfo { id: "auto".into(), name: "Auto".into(), description: "".into(), supported_efforts: effort_none() },
@@ -397,7 +409,7 @@ pub async fn login_info(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await.ok()?.ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await.ok()?.ok()?;
     match out.status.code() {
         Some(0) => {
             let email = if *kind == ProviderKind::Antigravity {
@@ -450,7 +462,7 @@ async fn account_status(
         ProviderKind::OpenAiByok | ProviderKind::GeminiByok => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
         _ => (false, vec![]),
     };
-    let supports_vision = !matches!(kind, ProviderKind::Grok | ProviderKind::Kiro | ProviderKind::Pi);
+    let supports_vision = !matches!(kind, ProviderKind::Kiro | ProviderKind::Pi);
 
     let mut models = fallback_models(&kind);
     let mut source = "presets".to_string();
@@ -526,7 +538,11 @@ pub async fn probe_all_providers(live_discover: bool, last: &[ProviderStatus]) -
 
 async fn probe_live_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uuid>) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
     match kind {
-        ProviderKind::Antigravity | ProviderKind::OpenCode | ProviderKind::Cursor | ProviderKind::Kiro => {
+        ProviderKind::Antigravity
+        | ProviderKind::OpenCode
+        | ProviderKind::Cursor
+        | ProviderKind::Grok
+        | ProviderKind::Kiro => {
             probe_acp_models(kind, exe, id).await
         }
         ProviderKind::Codex => probe_codex_models(exe, id).await,
@@ -592,10 +608,11 @@ pub async fn probe_openai_compat_models(base: &str, key: &str) -> Option<Vec<Mod
 
 async fn probe_acp_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uuid>) -> Result<Option<Vec<ModelInfo>>, anyhow::Error> {
     let cwd = std::env::temp_dir();
-    let mut cmd = spawn_cli_command(exe, &["acp"]);
+    let env = account_env(kind, id)?;
+    let mut cmd = spawn_cli_command(exe, crate::acp::acp_spawn_args(kind));
     cmd.current_dir(&cwd)
         .env_clear()
-        .envs(account_env(kind, id)?)
+        .envs(&env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -613,16 +630,44 @@ async fn probe_acp_models(kind: &ProviderKind, exe: &Path, id: Option<uuid::Uuid
             "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false } },
             "clientInfo": { "name": "BUADive-Computer", "title": "BUADive-Computer", "version": "0.1.0" }
         })).await?;
-        let _ = read_rpc_response(&mut lines, 1).await?;
+        let init = read_rpc_response(&mut lines, 1).await?;
+
+        let init_models = init
+            .pointer("/_meta/modelState")
+            .map(|state| parse_acp_session_models(&json!({ "models": state })))
+            .unwrap_or_default();
 
         if matches!(kind, ProviderKind::Antigravity) {
             send_rpc(&mut stdin, 2, "authenticate", json!({ "methodId": "oauth-personal" })).await?;
             let _ = read_rpc_response(&mut lines, 2).await?;
+        } else if matches!(kind, ProviderKind::Grok) {
+            let mut authed = false;
+            for (offset, method_id) in crate::acp::grok_acp_auth_methods(&init, &env)
+                .into_iter()
+                .enumerate()
+            {
+                let req_id = 10 + offset as u64;
+                send_rpc(&mut stdin, req_id, "authenticate", json!({ "methodId": method_id })).await?;
+                if read_rpc_response(&mut lines, req_id).await.is_ok() {
+                    authed = true;
+                    break;
+                }
+            }
+            if !authed && !init_models.is_empty() {
+                return Ok::<_, anyhow::Error>(Some(init_models));
+            }
         }
 
         send_rpc(&mut stdin, 3, "session/new", json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] })).await?;
-        let sess = read_rpc_response(&mut lines, 3).await?;
+        let sess = match read_rpc_response(&mut lines, 3).await {
+            Ok(sess) => sess,
+            Err(_) if !init_models.is_empty() => return Ok::<_, anyhow::Error>(Some(init_models)),
+            Err(e) => return Err(e),
+        };
         let mut models = parse_acp_session_models(&sess);
+        if models.is_empty() && !init_models.is_empty() {
+            models = init_models;
+        }
         if matches!(kind, ProviderKind::OpenCode) {
             let preferred = read_opencode_preferred_models();
             models = prioritize_opencode_models(models, &preferred);
@@ -745,6 +790,33 @@ pub fn parse_acp_session_models(sess: &Value) -> Vec<ModelInfo> {
                     let list = efforts_by_base.entry(base.to_string()).or_default();
                     if !list.iter().any(|e| e == eff) {
                         list.push(eff.to_string());
+                    }
+                }
+                if let Some(meta_efforts) = item
+                    .pointer("/_meta/reasoningEfforts")
+                    .and_then(|v| v.as_array())
+                {
+                    let list = efforts_by_base.entry(base.to_string()).or_default();
+                    for opt in meta_efforts {
+                        if let Some(val) = opt
+                            .get("value")
+                            .or_else(|| opt.get("id"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let mapped = match val.to_ascii_lowercase().as_str() {
+                                "none" | "off" => Some("none"),
+                                "low" => Some("low"),
+                                "medium" => Some("medium"),
+                                "high" => Some("high"),
+                                "xhigh" | "max" => Some("xhigh"),
+                                _ => None,
+                            };
+                            if let Some(m) = mapped {
+                                if !list.iter().any(|e| e == m) {
+                                    list.push(m.to_string());
+                                }
+                            }
+                        }
                     }
                 }
                 raw_models.push((id.to_string(), name.to_string(), desc.to_string()));
@@ -891,32 +963,7 @@ async fn probe_codex_models(exe: &Path, id: Option<uuid::Uuid>) -> Result<Option
         stdin.write_all(format!("{}\n", list_line).as_bytes()).await?;
         stdin.flush().await?;
         let resp = read_rpc_response(&mut lines, 2).await?;
-        let mut models = Vec::new();
-        if let Some(arr) = resp.get("data").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(id) = item.get("model").or_else(|| item.get("id")).and_then(|v| v.as_str()) {
-                    let name = item.get("displayName").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or(id);
-                    let supported_efforts: Vec<String> = item
-                        .get("supportedReasoningEfforts")
-                        .and_then(|v| v.as_array())
-                        .map(|effs| {
-                            effs.iter()
-                                .filter_map(|e| e.get("reasoningEffort").and_then(|s| s.as_str()))
-                                .filter(|s| matches!(*s, "none" | "low" | "medium" | "high" | "xhigh"))
-                                .map(|s| s.to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    models.push(ModelInfo {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                        description: item.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        supported_efforts,
-                    });
-                }
-            }
-        }
-        Ok::<_, anyhow::Error>(Some(models))
+        Ok::<_, anyhow::Error>(Some(parse_codex_models(&resp)))
     }).await;
 
     let _ = child.kill().await;
@@ -924,6 +971,42 @@ async fn probe_codex_models(exe: &Path, id: Option<uuid::Uuid>) -> Result<Option
         Ok(Ok(m)) => Ok(m),
         _ => Ok(None),
     }
+}
+
+/// Parses Codex `model/list` entries, placing the account's `isDefault` model first so live
+/// discovery automatically surfaces a model the signed-in plan can actually run.
+pub fn parse_codex_models(resp: &Value) -> Vec<ModelInfo> {
+    let mut rows: Vec<(bool, ModelInfo)> = Vec::new();
+    if let Some(arr) = resp.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("model").or_else(|| item.get("id")).and_then(|v| v.as_str()) {
+                let name = item.get("displayName").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or(id);
+                let supported_efforts: Vec<String> = item
+                    .get("supportedReasoningEfforts")
+                    .and_then(|v| v.as_array())
+                    .map(|effs| {
+                        effs.iter()
+                            .filter_map(|e| e.get("reasoningEffort").and_then(|s| s.as_str()))
+                            .filter(|s| matches!(*s, "none" | "low" | "medium" | "high" | "xhigh"))
+                            .map(|s| s.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let is_default = item.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
+                rows.push((
+                    is_default,
+                    ModelInfo {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        description: item.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        supported_efforts,
+                    },
+                ));
+            }
+        }
+    }
+    rows.sort_by_key(|(is_default, _)| !*is_default);
+    rows.into_iter().map(|(_, m)| m).collect()
 }
 
 /// Spawns `.cmd`/`.bat` shims via `cmd.exe /C` on Windows, and `.exe` directly.
@@ -1199,6 +1282,68 @@ mod tests {
     }
 
     #[test]
+    fn parses_grok_acp_models_with_per_model_reasoning_efforts() {
+        let sess = json!({
+            "models": {
+                "currentModelId": "grok-4.6",
+                "availableModels": [
+                    {
+                        "modelId": "grok-4.6",
+                        "name": "Grok 4.6",
+                        "_meta": {
+                            "reasoningEfforts": [
+                                { "id": "xhigh", "value": "xhigh" },
+                                { "id": "high", "value": "high" },
+                                { "id": "medium", "value": "medium" },
+                                { "id": "low", "value": "low" }
+                            ]
+                        }
+                    },
+                    {
+                        "modelId": "grok-4.5",
+                        "name": "Grok 4.5",
+                        "_meta": {
+                            "reasoningEfforts": [
+                                { "id": "high", "value": "high" },
+                                { "id": "medium", "value": "medium" },
+                                { "id": "low", "value": "low" }
+                            ]
+                        }
+                    }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "grok-4.6",
+                    "options": [
+                        { "value": "grok-4.6", "name": "Grok 4.6" },
+                        { "value": "grok-4.5", "name": "Grok 4.5" }
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "xhigh", "name": "Extra High Effort" },
+                        { "value": "high", "name": "High Effort" },
+                        { "value": "medium", "name": "Medium Effort" },
+                        { "value": "low", "name": "Low Effort" }
+                    ]
+                }
+            ]
+        });
+        let models = parse_acp_session_models(&sess);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "grok-4.6");
+        assert_eq!(models[0].supported_efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(models[1].id, "grok-4.5");
+        assert_eq!(models[1].supported_efforts, vec!["low", "medium", "high"]);
+    }
+
+    #[test]
     fn opencode_local_models_do_not_require_an_auth_entry() {
         let dir = std::env::temp_dir().join(format!("buadive-local-{}", uuid::Uuid::new_v4()));
         let cfg = dir.join(".config/opencode");
@@ -1238,5 +1383,30 @@ mod tests {
             !clean_provider_env().contains_key("OPENCODE_CONFIG_CONTENT"),
             "OPENCODE_CONFIG_CONTENT triggers false OpenCode free-limit errors"
         );
+    }
+
+    #[test]
+    fn parse_codex_models_places_default_first() {
+        let resp = json!({
+            "data": [
+                {
+                    "model": "gpt-6.3-astra",
+                    "displayName": "GPT-6.3-Astra",
+                    "isDefault": false,
+                    "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "high"}]
+                },
+                {
+                    "model": "gpt-5.6-luna",
+                    "displayName": "GPT-5.6-Luna",
+                    "isDefault": true,
+                    "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}]
+                }
+            ]
+        });
+        let models = parse_codex_models(&resp);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gpt-5.6-luna");
+        assert_eq!(models[0].supported_efforts, vec!["low", "medium"]);
+        assert_eq!(models[1].id, "gpt-6.3-astra");
     }
 }

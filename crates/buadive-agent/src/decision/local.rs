@@ -19,6 +19,7 @@ fn command(goal: &str) -> String {
     if let Some(english) = buadive_core::russian::command(goal)
         .or_else(|| buadive_core::arabic::command(goal))
         .or_else(|| buadive_core::bengali::command(goal))
+        .or_else(|| buadive_core::hebrew::command(goal))
         .or_else(|| buadive_core::romanian::command(goal))
         .or_else(|| buadive_core::french::command(goal))
         .or_else(|| buadive_core::chinese::command(goal))
@@ -332,6 +333,13 @@ fn switch_target_action(
     Some(("switch_tab", Value::Object(payload)))
 }
 
+/// `text` without the quotes around it: `open "example.com"` names the same address as
+/// `open example.com`, and `open "Paint"` the same app as `open Paint`. A quote left open or
+/// closed alone goes too, so it never ends up inside a URL.
+fn unquote(text: &str) -> &str {
+    text.trim_matches(['"', '\'', '“', '”', '‘', '’']).trim()
+}
+
 pub fn launch_with_catalog_state(
     goal: &str,
     is_final: bool,
@@ -342,7 +350,7 @@ pub fn launch_with_catalog_state(
     let low = trimmed.to_ascii_lowercase();
     for prefix in ["open ", "go to ", "launch ", "start "] {
         if low.starts_with(prefix) {
-            let raw_target = trimmed[prefix.len()..].trim();
+            let raw_target = unquote(trimmed[prefix.len()..].trim());
             if raw_target.contains("://") && !raw_target.contains(char::is_whitespace) {
                 return Some(("open_url", json!({"url": raw_target})));
             }
@@ -399,6 +407,7 @@ pub fn launch_with_catalog_state(
     .iter()
     .find_map(|sfx| name.strip_suffix(sfx).map(|s| (s.trim(), sfx.contains("browser"))))
     .unwrap_or((name, false));
+    let name = unquote(name);
     match name {
         "youtube" | "you tube" => Some(("open_url", json!({"url":"https://www.youtube.com/"}))),
         "google docs" | "docs" | "google doc" | "a google doc" if is_go_to => {
@@ -886,7 +895,8 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     // 1. Trailing conjunction (works even on a paused partial like "Open Calculator and")
     for suffix in [
         " and", " then", " а потом", " и потом", " и", " потом", " затем", " وبعدين",
-        " وبعد ذلك", " ثم", " و", " și apoi", " si apoi", " și", " si", " apoi", " et puis", " et ensuite",
+        " وبعد ذلك", " ثم", " و", " și apoi", " si apoi", " și", " si", " apoi", " ואז", " ואחר כך",
+        " ואחרי זה", " אחר כך", " ו", " et puis", " et ensuite",
         " et", " puis", " ensuite", ",", "،",
     ] {
         if let Some(head) = low.strip_suffix(suffix) {
@@ -905,7 +915,8 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     // 2. Multi-clause sentence: "open google docs and type what's up" / "go back to whatsapp and message saim"
     for sep in [
         " and ", " then ", " а потом ", " и потом ", " и ", " потом ", " затем ", " وبعدين ",
-        " وبعد ذلك ", " ثم ", " و ", " și apoi ", " si apoi ", " și ", " si ", " apoi ", " et puis ",
+        " وبعد ذلك ", " ثم ", " و ", " și apoi ", " si apoi ", " și ", " si ", " apoi ", " ואז ",
+        " ואחר כך ", " ואחרי זה ", " אחר כך ", " et puis ",
         " et ensuite ", " et ", " puis ", " ensuite ", ", ", "، ",
     ] {
         if let Some(pos) = low.find(sep) {
@@ -922,6 +933,12 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
                     });
                 }
             }
+        }
+    }
+    // 3. Hebrew writes "and" as part of the next verb: "תפתח יוטיוב ותחפש שיר"
+    if let Some((head, _)) = buadive_core::hebrew::split_clause(raw) {
+        if let Some((tool, args)) = launch_with_catalog_state(head.trim_end_matches(','), input.is_final, apps) {
+            return Some(LocalLaunch { tool, args, has_trailing_clause: true });
         }
     }
     None
@@ -1428,6 +1445,35 @@ mod tests {
     }
 
     #[test]
+    fn launch_a_quoted_address_or_app_like_an_unquoted_one() {
+        for goal in [
+            "Open \"https://github.com/AliSharjeell/BUADive\"",
+            "open 'https://github.com/AliSharjeell/BUADive'.",
+            "Open “https://github.com/AliSharjeell/BUADive”",
+        ] {
+            assert_eq!(
+                launch(goal),
+                Some(("open_url", json!({"url": "https://github.com/AliSharjeell/BUADive"}))),
+                "{goal}"
+            );
+        }
+        assert_eq!(
+            launch("Open \"file:///C:/Temp/Form.html\"").unwrap().1["url"],
+            "file:///C:/Temp/Form.html"
+        );
+        for goal in ["open \"example.com\"", "Open ‘example.com’", "Open \"example.com\" in my browser"] {
+            assert_eq!(launch(goal), launch("open example.com"), "{goal}");
+        }
+        assert_eq!(launch("open example.com").unwrap().1["url"], "https://example.com");
+        assert_eq!(launch("Open \"YouTube\""), launch("Open YouTube"));
+        assert_eq!(launch("open “paint”"), Some(("open_app", json!({"app": "paint"}))));
+        // A quote with no partner is not part of the address either.
+        assert_eq!(launch("open \"example.com"), launch("open example.com"));
+        assert_eq!(launch("open https://example.com/\""), launch("open https://example.com/"));
+        assert!(launch("open \"").is_none());
+    }
+
+    #[test]
     fn fast_paths_scroll_nav_and_youtube_video_queries() {
         use buadive_core::SteerEvent;
         let final_ev = |text| SteerEvent::voice_final(text, 6);
@@ -1644,6 +1690,26 @@ mod tests {
             assert_eq!((launch.tool, launch.has_trailing_clause), (tool, trailing), "{text}");
         }
         for text in ["ارسم بيت وشجرة", "افتح فيديو عن القطط", "لا تفتح الحاسبة"] {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn hebrew_commands_use_the_same_local_actions() {
+        let event = |text: &str| buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count());
+        for (text, tool, trailing) in [
+            ("תפתח את המחשבון.", "open_app", false),
+            ("תפתח את ההורדות.", "open_path", false),
+            ("תגלול למטה.", "scroll", false),
+            ("תסגור את הלשונית", "hotkey", false),
+            ("תחזור ליוטיוב", "switch_tab", false),
+            ("תפתח יוטיוב ותחפש שיעור גיטרה.", "open_url", true),
+            ("תפתח את פנקס הרשימות, ואז תכתוב שלום", "open_app", true),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((launch.tool, launch.has_trailing_clause), (tool, trailing), "{text}");
+        }
+        for text in ["תצייר בית ועץ", "תפתח סרטון על חתולים", "אל תפתח את המחשבון", "לא לפתוח את המחשבון"] {
             assert!(early_launch(&event(text), None).is_none(), "{text}");
         }
     }

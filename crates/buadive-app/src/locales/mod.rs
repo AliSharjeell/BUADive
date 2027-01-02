@@ -13,6 +13,7 @@
 //! That's it — no lookup arm, message builder or formatter needs to learn the language.
 
 pub mod bn;
+pub mod ko;
 pub mod tr;
 pub mod zh_cn;
 
@@ -60,6 +61,10 @@ static TURKISH: Locale = Locale {
     entries: tr::ENTRIES,
     typography: Typography::Latin,
 };
+static KOREAN: Locale = Locale {
+    entries: ko::ENTRIES,
+    typography: Typography::Script,
+};
 
 /// The catalog for a selected UI language. English has no table: its source strings are already
 /// the copy.
@@ -69,6 +74,7 @@ pub fn of(lang: UiLanguage) -> &'static Locale {
         UiLanguage::ChineseSimplified => &CHINESE_SIMPLIFIED,
         UiLanguage::Bengali => &BENGALI,
         UiLanguage::Turkish => &TURKISH,
+        UiLanguage::Korean => &KOREAN,
     }
 }
 
@@ -120,6 +126,7 @@ mod tests {
             ("zh_cn", zh_cn::ENTRIES),
             ("bn", bn::ENTRIES),
             ("tr", tr::ENTRIES),
+            ("ko", ko::ENTRIES),
         ] {
             for pair in entries.windows(2) {
                 assert!(
@@ -154,6 +161,8 @@ mod tests {
         // Turkish may trail: a new string shows in English until someone translates it.
         let stale: Vec<_> = tr::ENTRIES.iter().map(|(source, _)| *source).filter(|key| !zh.contains(key)).collect();
         assert!(stale.is_empty(), "tr has keys zh_cn does not: {stale:?}");
+        let stale_ko: Vec<_> = ko::ENTRIES.iter().map(|(source, _)| *source).filter(|key| !zh.contains(key)).collect();
+        assert!(stale_ko.is_empty(), "ko has keys zh_cn does not: {stale_ko:?}");
     }
 
     #[test]
@@ -162,6 +171,7 @@ mod tests {
             ("zh_cn", zh_cn::ENTRIES),
             ("bn", bn::ENTRIES),
             ("tr", tr::ENTRIES),
+            ("ko", ko::ENTRIES),
         ] {
             for (source, translation) in entries {
                 let source = placeholders(source);

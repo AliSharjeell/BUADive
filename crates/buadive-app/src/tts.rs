@@ -1,13 +1,23 @@
-//! Optional local speech for replies and macOS action acknowledgments.
+//! Optional speech for replies and macOS action acknowledgments.
+//! On Windows, replies the English voice can't read use a voice installed in Windows instead.
 #[cfg(windows)]
 use crate::install::piper;
 use anyhow::{Result, anyhow, ensure};
+use buadive_core::VoiceConfig;
+#[cfg(windows)]
+use buadive_core::SpeechOutput;
+#[cfg(windows)]
+use buadive_voice::windows_voice;
 use buadive_voice::{SpeechFeedbackGuard, VoiceEngine};
 #[cfg(windows)]
 use std::path::Path;
 use std::{process::Stdio, time::Duration};
 #[cfg(target_os = "macos")]
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+#[cfg(target_os = "macos")]
+use buadive_core::{AppConfig, VoiceFeedbackMode};
+#[cfg(target_os = "macos")]
+use parking_lot::RwLock;
 #[cfg(windows)]
 use tokio::{io::AsyncReadExt, sync::mpsc};
 use tokio::{io::AsyncWriteExt, sync::watch};
@@ -21,24 +31,41 @@ mod echo_probe;
 /// A single consumer owns the speaker. A new request supersedes the previous answer.
 #[derive(Clone)]
 pub struct Speaker {
+    #[cfg(target_os = "macos")]
     pending: watch::Sender<Option<String>>,
+    #[cfg(windows)]
+    pending: watch::Sender<Option<SpeechRequest>>,
     #[cfg(target_os = "macos")]
     actions: watch::Sender<Option<String>>,
+    #[cfg(target_os = "macos")]
+    config: Arc<RwLock<AppConfig>>,
     guard: SpeechFeedbackGuard,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct SpeechRequest {
+    text: String,
+    config: VoiceConfig,
 }
 
 impl Speaker {
     pub fn start(
         rt: &tokio::runtime::Runtime,
         voice: VoiceEngine,
-        #[cfg(target_os = "macos")] always_listening: bool,
+        #[cfg(target_os = "macos")] config: Arc<RwLock<AppConfig>>,
     ) -> Self {
+        #[cfg(target_os = "macos")]
         let (pending, mut requests) = watch::channel::<Option<String>>(None);
+        #[cfg(windows)]
+        let (pending, mut requests) = watch::channel::<Option<SpeechRequest>>(None);
         #[cfg(target_os = "macos")]
         let (actions, mut action_requests) = watch::channel::<Option<String>>(None);
         let guard = voice.speech_guard().clone();
         #[cfg(target_os = "macos")]
-        warm_action_voice(rt.handle(), &voice, always_listening);
+        warm_action_voice(rt.handle(), &voice, &config);
+        #[cfg(target_os = "macos")]
+        let live_config = Arc::clone(&config);
         rt.spawn(async move {
             loop {
                 #[cfg(target_os = "macos")]
@@ -50,19 +77,60 @@ impl Speaker {
                 #[cfg(windows)]
                 let selected = requests.changed().await.map(|_| &mut requests);
                 let Ok(selected) = selected else { break };
-                let Some(text) = selected.borrow_and_update().clone() else {
+                let Some(request) = selected.borrow_and_update().clone() else {
                     continue;
                 };
+                #[cfg(target_os = "macos")]
+                if !mac_output_enabled(&live_config, action) {
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                let text = &request;
+                #[cfg(windows)]
+                let text = &request.text;
                 let guard = voice.speech_guard();
                 #[cfg(windows)]
                 let Ok(dir) = piper::directory() else {
                     continue;
                 };
                 #[cfg(windows)]
-                if !piper::ready(&dir) {
+                let selected_voice = request.config.selected_speech_voice();
+                // Piper's English voice skips Hebrew, Arabic and Russian letters.
+                #[cfg(windows)]
+                let language = windows_voice::language_of(text);
+                // ElevenLabs Flash reads Arabic and Russian but not Hebrew.
+                #[cfg(windows)]
+                let cloud = request.config.speech_output == SpeechOutput::ElevenLabs && language != Some("he");
+                #[cfg(windows)]
+                if cloud
+                    && (request.config.elevenlabs_api_key.trim().is_empty()
+                        || request.config.elevenlabs_voice_id.trim().is_empty())
+                {
                     continue;
                 }
-                let Some(spoken) = guard.begin_utterance(&text, 0) else {
+                #[cfg(windows)]
+                let mut use_windows_voice = false;
+                #[cfg(windows)]
+                let readable = match language {
+                    _ if cloud => text.clone(),
+                    Some(language) => {
+                        if !windows_voice::spoken_languages().iter().any(|l| l == language) {
+                            tracing::info!("No Windows voice can read this reply ({language})");
+                            continue;
+                        }
+                        use_windows_voice = true;
+                        windows_voice::readable(text)
+                    }
+                    None if selected_voice.is_some_and(windows_voice::has_voice) => {
+                        use_windows_voice = true;
+                        windows_voice::readable(text)
+                    }
+                    None if piper::ready(&dir) => text.clone(),
+                    None => continue,
+                };
+                #[cfg(windows)]
+                let text = &readable;
+                let Some(spoken) = guard.begin_utterance(text, 0) else {
                     continue;
                 };
                 // A new task may have replaced the reply during the disk checks.
@@ -74,18 +142,27 @@ impl Speaker {
                 crate::notch::wake();
                 #[cfg(target_os = "macos")]
                 {
-                    let cancel = interrupted(guard);
+                    let preferred_voice = live_config
+                        .read()
+                        .voice
+                        .selected_speech_voice()
+                        .map(str::to_owned);
+                    let cancel = interrupted(guard, || mac_output_enabled(&live_config, action));
                     let result = if action {
                         action_voice::speak(&spoken, cancel).await
                     } else {
-                        speak_on_mac(&spoken, cancel).await
+                        speak_on_mac(&spoken, preferred_voice.as_deref(), cancel).await
                     };
                     if let Err(e) = result {
                         tracing::warn!("Local speech playback failed: {e:#}");
                     }
                 }
                 #[cfg(windows)]
-                play_piper(&dir, &spoken, guard).await;
+                if cloud {
+                    play_elevenlabs(&request.config, &spoken, guard).await;
+                } else {
+                    play_on_windows(&dir, &spoken, language, use_windows_voice, &request.config, guard).await;
+                }
                 guard.finish_utterance();
                 crate::notch::wake();
             }
@@ -94,6 +171,8 @@ impl Speaker {
             pending,
             #[cfg(target_os = "macos")]
             actions,
+            #[cfg(target_os = "macos")]
+            config,
             guard,
         }
     }
@@ -107,17 +186,39 @@ impl Speaker {
 
     #[cfg(target_os = "macos")]
     pub fn announce(&self, action: &str) {
-        if self.guard.mode() != buadive_core::VoiceFeedbackMode::Silent {
+        if mac_output_enabled(&self.config, true) {
             tracing::trace!(target: "buadive_echo_probe", %action, "action queued for speech");
             self.actions.send_replace(Some(action.to_owned()));
         }
     }
 
-    pub fn read(&self, answer: &str) {
-        if self.guard.mode() != buadive_core::VoiceFeedbackMode::Silent && !answer.trim().is_empty()
-        {
-            self.pending.send_replace(Some(answer.to_owned()));
+    pub fn read(&self, answer: &str, config: &VoiceConfig) {
+        #[cfg(target_os = "macos")]
+        let enabled = mac_output_enabled(&self.config, false);
+        #[cfg(windows)]
+        let enabled = self.guard.mode() != buadive_core::VoiceFeedbackMode::Silent;
+        if enabled && !answer.trim().is_empty() {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = config;
+                self.pending.send_replace(Some(answer.to_owned()));
+            }
+            #[cfg(windows)]
+            self.pending.send_replace(Some(SpeechRequest {
+                text: answer.to_owned(),
+                config: config.clone(),
+            }));
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_output_enabled(config: &RwLock<AppConfig>, action: bool) -> bool {
+    let config = config.read();
+    if action {
+        config.voice.narrates_task_execution()
+    } else {
+        config.voice.feedback_mode != VoiceFeedbackMode::Silent
     }
 }
 
@@ -125,11 +226,13 @@ impl Speaker {
 pub(crate) fn warm_action_voice(
     rt: &tokio::runtime::Handle,
     voice: &VoiceEngine,
-    always_listening: bool,
+    config: &Arc<RwLock<AppConfig>>,
 ) {
-    if voice.speech_guard().mode() == buadive_core::VoiceFeedbackMode::Silent {
+    if !mac_output_enabled(config, true) {
         return;
     }
+    let always_listening = config.read().voice.always_listening;
+    let config = Arc::clone(config);
     let voice = voice.clone();
     rt.spawn(async move {
         // Starting the microphone and playing silent warm-up audio can contend for CoreAudio.
@@ -144,19 +247,35 @@ pub(crate) fn warm_action_voice(
                 return;
             }
         }
-        if voice.speech_guard().mode() != buadive_core::VoiceFeedbackMode::Silent {
+        if mac_output_enabled(&config, true) {
             action_voice::warm();
         }
     });
 }
 
 #[cfg(windows)]
-async fn play_piper(dir: &Path, spoken: &str, guard: &SpeechFeedbackGuard) {
+async fn play_on_windows(
+    dir: &Path,
+    spoken: &str,
+    language: Option<&'static str>,
+    use_windows_voice: bool,
+    config: &VoiceConfig,
+    guard: &SpeechFeedbackGuard,
+) {
     let (tx, rx) = mpsc::channel(6);
     let active = guard.clone();
-    let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active));
+    let (rate, gain) = (config.speech_rate(), config.speech_gain());
+    let preferred_voice = config.selected_speech_voice().map(str::to_owned);
+    let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active, gain));
+    let voice = async {
+        if use_windows_voice {
+            windows_speech(spoken.to_owned(), preferred_voice, language, rate, tx).await
+        } else {
+            synthesize(dir, spoken, rate, tx).await
+        }
+    };
     let result = tokio::select! {
-        result = synthesize(dir, spoken, tx) => result,
+        result = voice => result,
         _ = interrupted(guard) => Ok(()),
     };
     if let Err(e) = result {
@@ -167,6 +286,137 @@ async fn play_piper(dir: &Path, spoken: &str, guard: &SpeechFeedbackGuard) {
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn interrupted(guard: &SpeechFeedbackGuard, enabled: impl Fn() -> bool) {
+    while guard.is_speaking() && enabled() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(windows)]
+async fn play_elevenlabs(config: &VoiceConfig, spoken: &str, guard: &SpeechFeedbackGuard) {
+    let (tx, rx) = mpsc::channel(6);
+    let active = guard.clone();
+    let gain = config.speech_gain();
+    let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active, gain));
+    let result = tokio::select! {
+        result = synthesize_elevenlabs(config, spoken, tx) => result,
+        _ = interrupted(guard) => Ok(()),
+    };
+    if let Err(e) = result {
+        tracing::warn!("ElevenLabs speech synthesis failed: {e:#}");
+    }
+    if let Ok(Err(e)) = device.await {
+        tracing::warn!("ElevenLabs speech playback failed: {e:#}");
+    }
+}
+
+#[cfg(windows)]
+async fn synthesize_elevenlabs(config: &VoiceConfig, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
+    let voice_id = config.elevenlabs_voice_id.trim();
+    ensure!(voice_id.chars().all(|c| c.is_ascii_alphanumeric()), "Invalid ElevenLabs voice ID");
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .build()?;
+    for chunk in speech_chunks(text, 10_000) {
+        let mut response = client
+            .post(format!("https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format=pcm_16000"))
+            .header("xi-api-key", config.elevenlabs_api_key.trim())
+            .json(&serde_json::json!({"text": chunk, "model_id": "eleven_flash_v2_5"}))
+            .send().await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(elevenlabs_error(status, &body));
+        }
+        let mut spare = None;
+        let mut received = false;
+        while let Some(bytes) = response.chunk().await? {
+            let mut samples = Vec::with_capacity((bytes.len() + 1) / 2);
+            let mut iter = bytes.iter().copied();
+            if let Some(low) = spare.take() {
+                if let Some(high) = iter.next() {
+                    samples.push(i16::from_le_bytes([low, high]));
+                } else {
+                    spare = Some(low);
+                }
+            }
+            while let Some(low) = iter.next() {
+                if let Some(high) = iter.next() {
+                    samples.push(i16::from_le_bytes([low, high]));
+                } else {
+                    spare = Some(low);
+                }
+            }
+            if !samples.is_empty() {
+                received = true;
+                audio.send(samples).await.map_err(|_| anyhow!("Playback closed"))?;
+            }
+        }
+        ensure!(received && spare.is_none(), "Missing or incomplete ElevenLabs audio");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn elevenlabs_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let detail = serde_json::from_str::<serde_json::Value>(body).ok();
+    let code = detail.as_ref()
+        .and_then(|value| value.pointer("/detail/code"))
+        .and_then(|value| value.as_str());
+    match code {
+        Some("paid_plan_required") => anyhow!(
+            "ElevenLabs HTTP {status}: Free accounts cannot use Voice Library voices through the API. Choose a voice you created with Voice Design."
+        ),
+        Some("insufficient_credits") => anyhow!(
+            "ElevenLabs HTTP {status}: This account has insufficient credits for speech."
+        ),
+        _ => anyhow!("ElevenLabs returned HTTP {status} ({})", code.unwrap_or("unknown error")),
+    }
+}
+
+#[cfg(windows)]
+fn speech_chunks(text: &str, max: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + max).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < text.len() {
+            if let Some(split) = text[start..end].rfind(char::is_whitespace) {
+                if split > 0 {
+                    end = start + split + text[start + split..].chars().next().unwrap().len_utf8();
+                }
+            }
+        }
+        chunks.push(&text[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn elevenlabs_chunks_preserve_unicode_and_whitespace() {
+    let input = format!("{}{}", "Hello world. ".repeat(900), "語".repeat(500));
+    let chunks = speech_chunks(&input, 10_000);
+    assert!(chunks.len() > 1);
+    assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 10_000));
+    assert_eq!(chunks.concat(), input);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn elevenlabs_free_voice_restriction_has_actionable_error() {
+    let body = r#"{"detail":{"type":"payment_required","code":"paid_plan_required"}}"#;
+    let error = elevenlabs_error(reqwest::StatusCode::PAYMENT_REQUIRED, body).to_string();
+    assert!(error.contains("Voice Design"));
+}
+
+#[cfg(windows)]
 async fn interrupted(guard: &SpeechFeedbackGuard) {
     while guard.is_speaking() {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -533,6 +783,53 @@ fn pick_voice_for_text<'a>(text: &str, installed: &'a [InstalledVoice]) -> Optio
         .map(|(_, voice)| voice.name.as_str())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn pick_voice_for_request<'a>(
+    text: &str,
+    preferred: Option<&str>,
+    installed: &'a [InstalledVoice],
+) -> Option<&'a str> {
+    let chosen = preferred
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .and_then(|name| installed.iter().find(|voice| voice.name == name));
+    if let Some(lang) = detect_speech_locale(text) {
+        if let Some(voice) = chosen.filter(|voice| locale_matches_lang(&voice.locale, lang)) {
+            return Some(voice.name.as_str());
+        }
+        return pick_voice_for_text(text, installed);
+    }
+    chosen.map(|voice| voice.name.as_str())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_selectable_voices(installed: &[InstalledVoice]) -> Vec<(String, String)> {
+    let mut voices: Vec<(String, String)> = installed
+        .iter()
+        .filter(|voice| !is_novelty_voice(&voice.name))
+        .map(|voice| (voice.name.clone(), format!("{} ({})", voice.name, voice.locale)))
+        .collect();
+    voices.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    voices.dedup_by(|a, b| a.0 == b.0);
+    voices
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn system_voices() -> Vec<(String, String)> {
+    let Ok(output) = std::process::Command::new("/usr/bin/say")
+        .args(["-v", "?"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    format_selectable_voices(&parse_say_voices(&String::from_utf8_lossy(&output.stdout)))
+}
+
 #[cfg(target_os = "macos")]
 async fn load_installed_voices() -> Option<Vec<InstalledVoice>> {
     let mut cmd = tokio::process::Command::new("/usr/bin/say");
@@ -573,10 +870,15 @@ async fn installed_voices() -> Option<&'static [InstalledVoice]> {
 }
 
 #[cfg(target_os = "macos")]
-async fn speak_on_mac(text: &str, cancel: impl std::future::Future<Output = ()>) -> Result<()> {
+async fn speak_on_mac(
+    text: &str,
+    preferred_voice: Option<&str>,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     let mut cancel = std::pin::pin!(cancel);
-    // Keep English replies zero-overhead: only inspect the macOS voice catalog for non-Latin scripts.
-    let voice = if detect_speech_locale(text).is_some() {
+    let preferred = preferred_voice.map(str::trim).filter(|name| !name.is_empty());
+    // Keep default English replies zero-overhead: only inspect the macOS voice catalog when needed.
+    let voice = if detect_speech_locale(text).is_some() || preferred.is_some() {
         let catalog = tokio::select! {
             catalog = installed_voices() => catalog,
             _ = &mut cancel => {
@@ -584,7 +886,7 @@ async fn speak_on_mac(text: &str, cancel: impl std::future::Future<Output = ()>)
                 return Ok(());
             }
         };
-        catalog.and_then(|voices| pick_voice_for_text(text, voices))
+        catalog.and_then(|voices| pick_voice_for_request(text, preferred, voices))
     } else {
         None
     };
@@ -652,10 +954,57 @@ fn phrases(text: &str) -> String {
 }
 
 #[cfg(windows)]
-async fn synthesize(dir: &Path, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
+/// Ends early when the player stops taking sound.
+async fn windows_speech(
+    text: String,
+    preferred_voice: Option<String>,
+    language: Option<&'static str>,
+    rate: f32,
+    audio: mpsc::Sender<Vec<i16>>,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        for phrase in phrases(&text).lines() {
+            let Some(samples) = windows_voice::synthesize_for(
+                phrase,
+                preferred_voice.as_deref(),
+                language,
+                rate,
+            )? else {
+                return Err(anyhow!("The Windows voice was removed"));
+            };
+            for block in samples.chunks(2048) {
+                if audio.blocking_send(block.to_vec()).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// Piper's length scale stretches each sound, so it is the inverse of the speaking pace.
+#[cfg(windows)]
+fn piper_args(rate: f32) -> Vec<String> {
+    let mut args: Vec<String> = ["--model", piper::MODEL, "--output_raw"].map(String::from).into();
+    if rate != 1.0 {
+        args.extend(["--length_scale".into(), format!("{:.3}", 1.0 / rate)]);
+    }
+    args
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_faster_pace_shortens_piper_sounds() {
+    assert_eq!(piper_args(1.0).len(), 3);
+    assert_eq!(piper_args(1.25)[3..], ["--length_scale", "0.800"]);
+}
+
+#[cfg(windows)]
+async fn synthesize(dir: &Path, text: &str, rate: f32, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
     let mut child = tokio::process::Command::new(dir.join("piper/piper.exe"))
         .current_dir(dir)
-        .args(["--model", piper::MODEL, "--output_raw"])
+        .args(piper_args(rate))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -727,6 +1076,30 @@ fn long_replies_keep_all_words_and_bound_the_first_chunk() {
 }
 
 #[cfg(windows)]
+/// Uses the voices on this computer and plays nothing.
+#[tokio::test]
+async fn a_windows_voice_feeds_the_player_and_stops_with_it() -> Result<()> {
+    let installed = windows_voice::spoken_languages();
+    let Some(language) = ["he", "en"].into_iter().find(|l| installed.iter().any(|i| i == l)) else {
+        return Ok(());
+    };
+    let (tx, mut rx) = mpsc::channel::<Vec<i16>>(6);
+    let text = "BUA Dive 5. ".repeat(40);
+    let count = async {
+        let mut samples = 0;
+        while let Some(block) = rx.recv().await {
+            samples += block.len();
+        }
+        Ok(samples)
+    };
+    let ((), samples) = tokio::try_join!(windows_speech(text.clone(), None, Some(language), 1.0, tx), count)?;
+    ensure!(samples > 100_000, "{samples}");
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    windows_speech(text, None, Some(language), 1.0, tx).await
+}
+
+#[cfg(windows)]
 #[tokio::test]
 #[ignore = "Downloads pinned Windows Piper voice into a test folder and synthesizes without playing audio"]
 async fn verify_local_voice() -> Result<()> {
@@ -748,7 +1121,7 @@ async fn verify_local_voice() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     };
     tokio::try_join!(
-        synthesize(&dir, "Hello, this is a local voice test.", tx),
+        synthesize(&dir, "Hello, this is a local voice test.", 1.0, tx),
         consume
     )?;
     Ok(())
@@ -756,7 +1129,10 @@ async fn verify_local_voice() -> Result<()> {
 
 #[cfg(test)]
 mod voice_selection_tests {
-    use super::{InstalledVoice, detect_speech_locale, parse_say_voices, pick_voice_for_text};
+    use super::{
+        InstalledVoice, detect_speech_locale, format_selectable_voices, parse_say_voices,
+        pick_voice_for_request, pick_voice_for_text,
+    };
 
     const SAMPLE_SAY_CATALOG: &str = "\
 Albert              en_US    # Hello! My name is Albert.
@@ -1032,5 +1408,38 @@ Daria bg_BG # Здравей
         );
         assert_eq!(pick_voice_for_text("Привет", &no_ru), None);
         assert_eq!(pick_voice_for_text("你好", &[]), None);
+    }
+
+    #[test]
+    fn preferred_voice_is_used_when_compatible_and_falls_back_for_other_scripts() {
+        let catalog = parse_say_voices(SAMPLE_SAY_CATALOG);
+
+        // Chosen English voice speaks English replies, while Chinese replies fall back to Chinese.
+        assert_eq!(
+            pick_voice_for_request("Hello world", Some("Samantha"), &catalog),
+            Some("Samantha")
+        );
+        assert_eq!(
+            pick_voice_for_request("你好世界", Some("Samantha"), &catalog),
+            Some("Tingting")
+        );
+        // Chosen Chinese voice overrides the default Chinese preference.
+        assert_eq!(
+            pick_voice_for_request("你好世界", Some("Meijia"), &catalog),
+            Some("Meijia")
+        );
+        // Missing or flag-like voice names are ignored safely.
+        assert_eq!(
+            pick_voice_for_request("Hello world", Some("RemovedVoice"), &catalog),
+            None
+        );
+        assert_eq!(
+            pick_voice_for_request("Hello world", Some("-v"), &catalog),
+            None
+        );
+
+        let selectable = format_selectable_voices(&catalog);
+        assert!(selectable.iter().any(|(name, _)| name == "Samantha"));
+        assert!(!selectable.iter().any(|(name, _)| name == "Albert" || name == "Bad News"));
     }
 }

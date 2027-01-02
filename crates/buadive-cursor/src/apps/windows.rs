@@ -2,8 +2,9 @@
 use super::{is_self_app_name, AppCatalog, InstalledApp};
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use windows::core::PCWSTR;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -51,6 +52,7 @@ pub(super) fn index_store_apps(catalog: &AppCatalog) {
 }
 
 fn index_start_apps_uwp(catalog: &AppCatalog) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = Command::new("powershell")
         .args([
             "-NoProfile",
@@ -58,6 +60,8 @@ fn index_start_apps_uwp(catalog: &AppCatalog) {
             "-Command",
             "Get-StartApps | ForEach-Object { \"$($_.Name)|$($_.AppID)\" }",
         ])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
     let Ok(out) = output else { return };
     if !out.status.success() {

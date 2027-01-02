@@ -24,7 +24,10 @@ pub(crate) fn approval_label(
 ) -> Option<String> {
     match tool {
         // An expired badge is an error in the executor, so there is nothing to approve.
-        "click_number" => number.and_then(|c| risk(&c.role, &[&c.name], false)),
+        "click_number" => {
+            let destructive = snap.is_some_and(is_destructive_dialog);
+            number.and_then(|c| risk(&c.role, &[&c.name], false, destructive))
+        }
         // The last three fall back to a plain click when the control lacks the pattern.
         "click" | "select" | "toggle" | "expand" => click_label(args, snap, number),
         "type_text" => {
@@ -38,7 +41,8 @@ pub(crate) fn approval_label(
             let main = parts.pop()?;
             let held = |names: &[&str]| parts.iter().any(|p| names.contains(p));
             let cmd = held(&["cmd", "command", "win", "super", "meta", "lwin"]);
-            let alt = held(&["alt", "option", "opt"]);
+            // Every name the input backends send as Alt/Option: "menu" is VK_MENU on Windows.
+            let alt = held(&["alt", "option", "opt", "menu"]);
             match main {
                 "enter" | "return" if cmd || held(&["ctrl", "control"]) => Some(keys.clone()),
                 "enter" | "return" if parts.is_empty() => message_field(args, snap).or_else(|| focused_button(snap)),
@@ -75,7 +79,7 @@ pub(crate) fn approval_label(
         "open_app" => {
             let app = args["app"].as_str().unwrap_or("").trim();
             let has_args = args["args"].as_str().is_some_and(|a| !a.trim().is_empty());
-            if is_shell_or_script_app(app) || (has_args && is_executable_path(app)) {
+            if is_shell_or_script_app(app) || is_uninstaller_app(app) || (has_args && is_executable_path(app)) {
                 Some(format!("launch '{}'", app.chars().take(48).collect::<String>()))
             } else {
                 None
@@ -131,7 +135,27 @@ pub(crate) fn is_shell_or_script_app(app: &str) -> bool {
         stem,
         "cmd" | "pwsh" | "wscript" | "cscript" | "mshta" | "regedit" | "wt"
             | "bash" | "sh" | "zsh" | "fish" | "wsl" | "rundll32" | "certutil"
+            | "winget" | "msiexec" | "wmic" | "reg" | "sc" | "schtasks" | "diskpart"
+            | "format" | "icacls" | "takeown" | "pnputil" | "dism"
+            | "choco" | "scoop" | "brew" | "apt" | "apt-get" | "dnf" | "pacman" | "flatpak" | "snap"
     ) || ["powershell", "terminal", "command prompt"].iter().any(|name| stem.contains(name))
+}
+
+/// Detects standalone uninstaller executables and Start Menu uninstall shortcuts even without args.
+fn is_uninstaller_app(app: &str) -> bool {
+    let stem = app
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stem = [".exe", ".lnk", ".app", ".msi"].iter().find_map(|ext| stem.strip_suffix(ext)).unwrap_or(&stem);
+    stem.contains("uninstall")
+        || stem.starts_with("unins")
+        || stem.contains("deinstall")
+        || stem.contains("제거")
+        || stem.contains("卸载")
 }
 
 fn is_sensitive_path(raw: &str) -> bool {
@@ -188,20 +212,21 @@ fn click_label(args: &Value, snap: Option<&UiSnapshot>, number: Option<&SomCandi
     let find = |id, name| snap.and_then(|s| s.find_node(id, name));
     let node = find(id, name).or_else(|| find(Some(&number?.element_id), None));
     let freeform = snap.is_some_and(is_freeform);
+    let destructive = snap.is_some_and(is_destructive_dialog);
     if let Some(node) = node {
         // A text box called "Send a message" only takes focus.
         if is_text_box(node) {
             return None;
         }
         // The ID wins over a name that doesn't match it, so either one is reason enough to ask.
-        return node_risk(node, freeform).or_else(|| consequential(name));
+        return node_risk(node, freeform, destructive).or_else(|| consequential_in_context(name, destructive));
     }
     let (Some(x), Some(y)) = (args["x"].as_i64(), args["y"].as_i64()) else {
         if let Some(badge) = number {
-            return risk(&badge.role, &[&badge.name], freeform);
+            return risk(&badge.role, &[&badge.name], freeform, destructive);
         }
         // Without a control or a point the executor refuses to click.
-        return consequential(name);
+        return consequential_in_context(name, destructive);
     };
     let under: Vec<&UiNode> = snap
         .map(|s| s.nodes.as_slice())
@@ -212,26 +237,37 @@ fn click_label(args: &Value, snap: Option<&UiSnapshot>, number: Option<&SomCandi
     let named = under
         .iter()
         .filter(|n| !is_text_box(n))
-        .find_map(|n| node_risk(n, true))
-        .or_else(|| consequential(name));
+        .find_map(|n| node_risk(n, true, destructive))
+        .or_else(|| consequential_in_context(name, destructive));
     // A right click only opens a menu, and drawing is made of clicks on blank canvas.
     if named.is_some() || freeform || args["right"] == true {
         return named;
     }
     match under.iter().min_by_key(|n| i64::from(n.rect.width()) * i64::from(n.rect.height())) {
-        Some(node) => node_risk(node, false),
+        Some(node) => node_risk(node, false, destructive),
         None => Some(UNLABELED.into()),
     }
 }
 
-fn node_risk(node: &UiNode, allow_unlabeled: bool) -> Option<String> {
-    risk(&node.role, &[&node.name, node.help.as_deref().unwrap_or("")], allow_unlabeled)
+fn node_risk(node: &UiNode, allow_unlabeled: bool, destructive_dialog: bool) -> Option<String> {
+    risk(
+        &node.role,
+        &[&node.name, node.help.as_deref().unwrap_or("")],
+        allow_unlabeled,
+        destructive_dialog,
+    )
 }
 
-/// Asks for a label that sends, buys or deletes, and for a button that has no label at all.
-fn risk(role: &str, labels: &[&str], allow_unlabeled: bool) -> Option<String> {
+/// Asks for a label that sends, buys, deletes or uninstalls, for an affirmative button inside
+/// an uninstaller/deletion confirmation dialog, and for a button that has no label at all.
+fn risk(role: &str, labels: &[&str], allow_unlabeled: bool, destructive_dialog: bool) -> Option<String> {
     if let Some(label) = labels.iter().find(|l| is_consequential_label(l)) {
         return Some(label.trim().to_string());
+    }
+    if destructive_dialog {
+        if let Some(label) = labels.iter().find(|l| is_dialog_affirmative(l)) {
+            return Some(label.trim().to_string());
+        }
     }
     // Icon fonts put their glyphs in the private use area.
     let readable = |c: char| !c.is_whitespace() && !('\u{e000}'..='\u{f8ff}').contains(&c);
@@ -240,8 +276,79 @@ fn risk(role: &str, labels: &[&str], allow_unlabeled: bool) -> Option<String> {
     (unlabeled && button_like && !allow_unlabeled).then(|| UNLABELED.into())
 }
 
-fn consequential(name: Option<&str>) -> Option<String> {
-    name.filter(|n| is_consequential_label(n)).map(str::to_string)
+fn consequential_in_context(name: Option<&str>, destructive_dialog: bool) -> Option<String> {
+    name.filter(|n| is_consequential_label(n) || (destructive_dialog && is_dialog_affirmative(n)))
+        .map(str::to_string)
+}
+
+/// Whether the foreground window is an uninstaller wizard or destructive removal confirmation
+/// where generic buttons like "Yes", "OK", "Next", or "Continue" actually delete a program/file.
+fn is_destructive_dialog(snap: &UiSnapshot) -> bool {
+    let title = snap.window.title.to_ascii_lowercase();
+    let proc = snap.window.process_name.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "uninstall",
+        "uninstaller",
+        "programs and features",
+        "add or remove programs",
+        "remove program",
+        "confirm delete",
+        "confirm removal",
+        "delete file",
+        "delete folder",
+        "permanently delete",
+        "deinstall",
+        "désinstall",
+        "desinstall",
+        "卸载",
+        "프로그램 제거",
+        "앱 제거",
+        "삭제 확인",
+    ];
+    if PATTERNS.iter().any(|p| title.contains(p) || proc.contains(p))
+        || proc.starts_with("unins")
+        || proc.starts_with("msiexec")
+    {
+        return true;
+    }
+    snap.nodes.iter().any(|n| {
+        matches!(n.layer, Some(buadive_uia::UiLayer::Dialog | buadive_uia::UiLayer::Sheet)) && {
+            let low = n.name.to_ascii_lowercase();
+            PATTERNS.iter().any(|p| low.contains(p))
+        }
+    })
+}
+
+fn is_dialog_affirmative(label: &str) -> bool {
+    let trimmed = label
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    matches!(
+        trimmed.as_str(),
+        "yes"
+            | "ok"
+            | "next"
+            | "continue"
+            | "confirm"
+            | "proceed"
+            | "accept"
+            | "i agree"
+            | "finish"
+            | "예"
+            | "확인"
+            | "다음"
+            | "계속"
+            | "是"
+            | "确定"
+            | "下一步"
+            | "ja"
+            | "weiter"
+            | "oui"
+            | "suivant"
+            | "tak"
+            | "da"
+    )
 }
 
 /// The message or comment box that Enter would send. Without a target, focus may have moved since
@@ -260,7 +367,12 @@ fn message_field(args: &Value, snap: Option<&UiSnapshot>) -> Option<String> {
 
 /// Enter and Space press the button that has keyboard focus.
 fn focused_button(snap: Option<&UiSnapshot>) -> Option<String> {
-    snap?.nodes.iter().filter(|n| n.has_focus && !is_text_box(n)).find_map(|n| node_risk(n, true))
+    let snap = snap?;
+    let destructive = is_destructive_dialog(snap);
+    snap.nodes
+        .iter()
+        .filter(|n| n.has_focus && !is_text_box(n))
+        .find_map(|n| node_risk(n, true, destructive))
 }
 
 fn is_text_box(node: &UiNode) -> bool {
@@ -412,6 +524,7 @@ mod tests {
         for args in [
             json!({"keys": "Ctrl + Enter"}), json!({"combo": "command+return"}), json!({"keys": ["cmd", "enter"]}),
             json!({"keys": "shift+del"}), json!({"keys": "option+cmd+backspace"}),
+            json!({"keys": "cmd+menu+backspace"}), json!({"keys": ["menu", "command", "delete"]}),
         ] {
             assert!(ask("hotkey", args.clone(), &s).is_some(), "{args}");
         }
@@ -448,6 +561,10 @@ mod tests {
             ("open_app", json!({"app": "wt"})),
             ("open_app", json!({"app": "Command Prompt"})),
             ("open_app", json!({"app": "Windows PowerShell"})),
+            ("open_app", json!({"app": "winget", "args": "uninstall Opensky"})),
+            ("open_app", json!({"app": "msiexec.exe", "args": "/x {GUID}"})),
+            ("open_app", json!({"app": "unins000.exe"})),
+            ("open_app", json!({"app": "Uninstall Opensky"})),
             ("read_file", json!({"path": r"C:\Users\alice\AppData\Roaming\BUADive-Computer\config.json"})),
             ("read_file", json!({"path": "~/.ssh/id_ed25519"})),
             ("read_file", json!({"path": "/etc/passwd"})),
@@ -457,5 +574,41 @@ mod tests {
         ] {
             assert!(ask(tool, args.clone(), &s).is_some(), "expected approval required: {tool} {args}");
         }
+    }
+
+    #[test]
+    fn uninstalling_programs_and_confirming_uninstall_dialogs_require_approval() {
+        // Clicking Uninstall in Windows Settings or Programs and Features must ask first.
+        let settings = snap(
+            "Settings",
+            vec![
+                node("e1", "btn", "Uninstall", 0),
+                node("e2", "btn", "Modify", 100),
+                node("e3", "btn", "OK", 200),
+            ],
+        );
+        assert_eq!(ask("click", json!({"id": "e1"}), &settings).as_deref(), Some("Uninstall"));
+        assert_eq!(ask("click", json!({"id": "e2"}), &settings), None);
+        // Normal windows still allow clicking OK without prompting.
+        assert_eq!(ask("click", json!({"id": "e3"}), &settings), None);
+
+        // Inside an uninstaller dialog, affirmative buttons (Yes/OK/Next/Continue) must also ask,
+        // while Cancel/No stay unblocked.
+        let mut yes = node("e1", "btn", "Yes", 0);
+        yes.has_focus = true;
+        let wizard = snap(
+            "Opensky Uninstall",
+            vec![
+                yes,
+                node("e2", "btn", "Next >", 100),
+                node("e3", "btn", "No", 200),
+                node("e4", "btn", "Cancel", 300),
+            ],
+        );
+        assert_eq!(ask("click", json!({"id": "e1"}), &wizard).as_deref(), Some("Yes"));
+        assert_eq!(ask("click", json!({"id": "e2"}), &wizard).as_deref(), Some("Next >"));
+        assert_eq!(ask("hotkey", json!({"keys": "enter"}), &wizard).as_deref(), Some("Yes"));
+        assert_eq!(ask("click", json!({"id": "e3"}), &wizard), None);
+        assert_eq!(ask("click", json!({"id": "e4"}), &wizard), None);
     }
 }

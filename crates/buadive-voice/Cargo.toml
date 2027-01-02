@@ -11,14 +11,19 @@ cpal.workspace = true
 libloading.workspace = true
 ort.workspace = true
 parking_lot.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tinyasr.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
+    "Foundation_Collections",
+    "Media_SpeechSynthesis",
+    "Storage_Streams",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Media_Audio",
     "Win32_System_Com_StructuredStorage",

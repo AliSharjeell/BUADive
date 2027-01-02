@@ -27,9 +27,22 @@ impl Panel {
         interactive: bool,
         on_event: impl Fn(&str) + Send + 'static,
     ) -> Result<Self> {
+        Self::spawn_mode(title, if interactive { "notch" } else { "overlay" }, on_event)
+    }
+    pub fn spawn_note(
+        title: &str,
+        on_event: impl Fn(&str) + Send + 'static,
+    ) -> Result<Self> {
+        Self::spawn_mode(title, "note", on_event)
+    }
+    fn spawn_mode(
+        title: &str,
+        mode: &str,
+        on_event: impl Fn(&str) + Send + 'static,
+    ) -> Result<Self> {
         let mut child = buadive_core::linux::python(include_str!("panel.py"))
             .arg(title)
-            .arg(if interactive { "notch" } else { "overlay" })
+            .arg(mode)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
