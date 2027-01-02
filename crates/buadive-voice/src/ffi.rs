@@ -535,6 +535,7 @@ pub struct TranscribeEngine {
     backend: Backend,
     model_family: SttModelFamily,
     cohere_vietnamese: bool,
+    cohere_language: Option<CString>,
     romanian_speech: bool,
     model_label: String,
     stream_active: bool,
@@ -668,6 +669,9 @@ impl TranscribeEngine {
             Self::load(Path::new(&cfg.transcribe_dll_path), model, cfg.n_threads, cfg.use_vulkan)?
         };
         engine.cohere_vietnamese = cfg.cohere_vietnamese;
+        engine.cohere_language = cfg
+            .resolved_cohere_language()
+            .and_then(|code| CString::new(code).ok());
         engine.romanian_speech = cfg.romanian_speech;
         Ok(engine)
     }
@@ -718,6 +722,7 @@ impl TranscribeEngine {
             backend,
             model_family,
             cohere_vietnamese: false,
+            cohere_language: None,
             romanian_speech: false,
             model_label,
             stream_active: false,
@@ -983,6 +988,15 @@ impl TranscribeEngine {
         }
         if self.model_family == SttModelFamily::Custom {
             None
+        } else if self.model_family == SttModelFamily::CohereTranscribe2 {
+            self.cohere_language
+                .as_ref()
+                .map(|l| l.to_string_lossy().into_owned())
+                .or_else(|| {
+                    self.model_family
+                        .language(self.cohere_vietnamese, self.romanian_speech)
+                        .map(|l| l.to_string_lossy().into_owned())
+                })
         } else {
             self.model_family.language(self.cohere_vietnamese, self.romanian_speech).map(|l| l.to_string_lossy().into_owned())
         }
@@ -991,6 +1005,12 @@ impl TranscribeEngine {
     fn run_language_ptr(&self) -> Option<*const c_char> {
         if self.model_family == SttModelFamily::Custom {
             self.custom_language.as_ref().map(|l| l.as_ptr())
+        } else if self.model_family == SttModelFamily::CohereTranscribe2 {
+            self.cohere_language.as_ref().map(|l| l.as_ptr()).or_else(|| {
+                self.model_family
+                    .language(self.cohere_vietnamese, self.romanian_speech)
+                    .map(|l| l.as_ptr())
+            })
         } else {
             self.model_family.language(self.cohere_vietnamese, self.romanian_speech).map(|l| l.as_ptr())
         }

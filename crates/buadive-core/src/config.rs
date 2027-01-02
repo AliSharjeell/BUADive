@@ -470,9 +470,13 @@ pub struct VoiceConfig {
     pub raw_microphone: bool,
     pub transcribe_dll_path: String,
     pub stt_model_path: String,
-    /// Pin the source language for Cohere Transcribe 2. Other backends ignore this.
+    /// Pin the source language for Cohere Transcribe 2 (legacy Vietnamese toggle; see `cohere_language`).
     #[serde(default)]
     pub cohere_vietnamese: bool,
+    /// Pin the source language code for Cohere Transcribe 2 (e.g. `"ko"`, `"en"`, `"vi"`).
+    /// `None` lets Cohere detect from its 14 languages automatically.
+    #[serde(default)]
+    pub cohere_language: Option<String>,
     /// Tell GigaAM Multilingual that the speech is Romanian, and write what it or Parakeet Ultra hears with
     /// Romanian letters. Both can pick another alphabet by themselves, even Cyrillic.
     #[serde(default)]
@@ -525,7 +529,37 @@ pub struct VoiceConfig {
     pub custom_speech_models: Vec<CustomSpeechModel>,
 }
 
+/// The 14 languages supported by Cohere Transcribe 2 (`(iso_code, display_label)`).
+pub const COHERE_LANGUAGES: &[(&str, &str)] = &[
+    ("ko", "Korean (한국어)"),
+    ("en", "English"),
+    ("ja", "Japanese (日本語)"),
+    ("zh", "Chinese (中文)"),
+    ("vi", "Vietnamese (Tiếng Việt)"),
+    ("fr", "French (Français)"),
+    ("de", "German (Deutsch)"),
+    ("es", "Spanish (Español)"),
+    ("it", "Italian (Italiano)"),
+    ("pt", "Portuguese (Português)"),
+    ("nl", "Dutch (Nederlands)"),
+    ("pl", "Polish (Polski)"),
+    ("el", "Greek (Ελληνικά)"),
+    ("ar", "Arabic (العربية)"),
+];
+
 impl VoiceConfig {
+    /// Returns the pinned Cohere Transcribe 2 language code, or `None` for automatic detection.
+    pub fn resolved_cohere_language(&self) -> Option<&str> {
+        if let Some(code) = self.cohere_language.as_deref() {
+            let trimmed = code.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                return None;
+            }
+            return Some(trimmed);
+        }
+        self.cohere_vietnamese.then_some("vi")
+    }
+
     pub fn active_custom_speech_model(&self) -> Option<&CustomSpeechModel> {
         self.custom_speech_models
             .iter()
@@ -636,6 +670,7 @@ impl Default for VoiceConfig {
             transcribe_dll_path,
             stt_model_path,
             cohere_vietnamese: false,
+            cohere_language: None,
             romanian_speech: false,
             vad_model_path,
             steer_word_stride: 3,
@@ -1703,9 +1738,25 @@ mod tests {
         saved.as_object_mut().unwrap().remove("cohere_vietnamese");
         let mut voice: VoiceConfig = serde_json::from_value(saved).unwrap();
         assert!(!voice.cohere_vietnamese);
+        assert_eq!(voice.resolved_cohere_language(), None);
         voice.cohere_vietnamese = true;
         let loaded: VoiceConfig = serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
         assert!(loaded.cohere_vietnamese);
+        assert_eq!(loaded.resolved_cohere_language(), Some("vi"));
+    }
+
+    #[test]
+    fn cohere_language_overrides_legacy_toggle_and_persists() {
+        let mut voice = VoiceConfig::default();
+        voice.cohere_language = Some("ko".into());
+        voice.cohere_vietnamese = true;
+        let loaded: VoiceConfig = serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
+        assert_eq!(loaded.resolved_cohere_language(), Some("ko"));
+
+        let mut auto = VoiceConfig::default();
+        auto.cohere_language = Some("auto".into());
+        auto.cohere_vietnamese = true;
+        assert_eq!(auto.resolved_cohere_language(), None);
     }
 
     #[test]

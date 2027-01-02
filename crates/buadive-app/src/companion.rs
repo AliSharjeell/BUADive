@@ -358,6 +358,7 @@ pub struct CompanionState {
     model_picker: SelectState,
     microphone_picker: SelectState,
     legacy_speech_picker: SelectState,
+    cohere_language_picker: SelectState,
     #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
     speech_voice_picker: SelectState,
     #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
@@ -478,6 +479,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
+            cohere_language_picker: SelectState::new(),
             #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
             speech_voice_picker: SelectState::new(),
             #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
@@ -666,6 +668,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
+            cohere_language_picker: SelectState::new(),
             #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
             speech_voice_picker: SelectState::new(),
             #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]

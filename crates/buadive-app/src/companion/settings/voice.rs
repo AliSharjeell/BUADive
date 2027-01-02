@@ -1,5 +1,9 @@
 use super::super::*;
 
+fn local_copy(lang: UiLanguage, en: &'static str, ko: &'static str) -> &'static str {
+    if lang == UiLanguage::Korean { ko } else { tr(lang, en) }
+}
+
 pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<El>) -> El {
     let lang = s.lang();
     let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
@@ -123,20 +127,30 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 )
             }))
             .children((s.active_custom_speech.is_none() && matches!(s.speech_model, SpeechModel::Cohere2Nano | SpeechModel::Cohere2Q6 | SpeechModel::Cohere2Q8)).then(|| {
-                toggle_row(
-                    tr(lang, "Vietnamese speech (Tiếng Việt)"),
-                    tr(lang, "Use Vietnamese for speech recognition. Turn off to detect the language automatically."),
-                    s.cfg_snapshot.voice.cohere_vietnamese,
-                    "sw-cohere-vietnamese",
-                    |s: &mut CompanionState| {
-                        s.cfg_snapshot.voice.cohere_vietnamese = !s.cfg_snapshot.voice.cohere_vietnamese;
+                let options = std::iter::once(SelectOption::new("", local_copy(lang, "Auto-detect (14 languages)", "자동 감지 (14개 언어)")))
+                    .chain(buadive_core::COHERE_LANGUAGES.iter().map(|(code, label)| SelectOption::new(*code, *label)));
+                let current = s.cfg_snapshot.voice.resolved_cohere_language().unwrap_or("");
+                let picker = Select::options("cohere-language-picker", options)
+                    .current(Some(current))
+                    .label(local_copy(lang, "Cohere language", "Cohere 인식 언어"))
+                    .appearance(SelectAppearance::Field)
+                    .fill()
+                    .match_trigger_width()
+                    .control_size(ControlSize::Regular)
+                    .open_state(&s.cohere_language_picker, |s: &mut CompanionState| &mut s.cohere_language_picker)
+                    .on_choose(|s: &mut CompanionState, code, _| {
+                        let pinned = (!code.is_empty()).then(|| code.to_owned());
+                        s.cfg_snapshot.voice.cohere_vietnamese = pinned.as_deref() == Some("vi");
+                        s.cfg_snapshot.voice.cohere_language = pinned;
                         s.commit_config(true);
                         if let Some(ref deps) = s.deps {
                             deps.voice.reload(s.cfg_snapshot.voice.clone());
                         }
-                    },
-                    k,
-                )
+                    })
+                    .build(k, overlays);
+                col().w_full().gap(4.)
+                    .child(picker)
+                    .child(field_label(local_copy(lang, "Pin one language for Cohere Transcribe 2, or choose Auto-detect.", "Cohere Transcribe 2에서 인식할 언어를 고정하거나 자동 감지를 선택하세요.")))
             }));
     }
     voice_body = voice_body.child(toggle_row(
@@ -166,6 +180,48 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 },
                 k,
             ));
+    if !custom_api {
+        voice_body = voice_body.child(
+            line()
+                .child(
+                    label_column()
+                        .gap(2.0)
+                        .child(
+                            text(local_copy(lang, "Silence timeout", "무음 대기 시간"))
+                                .font(ui_style(lang, 13.0, 500.0).lh(16.0))
+                                .color(text_primary()),
+                        )
+                        .child(
+                            text(local_copy(lang, "How long to wait after you stop speaking before finalizing. Raise this if sentences get cut off.", "말을 멈춘 뒤 문장을 확정하기까지 기다리는 시간입니다. 문장이 자주 끊기면 늘려보세요."))
+                                .font(ui_style(lang, 11.5, 400.0).lh(15.0))
+                                .color(text_dim())
+                                .wrap(),
+                        ),
+                )
+                .child({
+                    const VAD_SILENCE_MS: [u64; 5] = [550, 780, 1100, 1500, 2200];
+                    const VAD_LABELS: [&str; 5] = ["550ms", "780ms", "1.1s", "1.5s", "2.2s"];
+                    let current = s.cfg_snapshot.voice.vad_silence_ms;
+                    let silence_idx = VAD_SILENCE_MS
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, v)| v.abs_diff(current))
+                        .map(|(i, _)| i)
+                        .unwrap_or(1);
+                    SegmentedControl::new(&VAD_LABELS, Some(silence_idx))
+                        .key("seg-vad-silence")
+                        .fit()
+                        .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                            s.cfg_snapshot.voice.vad_silence_ms = VAD_SILENCE_MS[idx];
+                            s.commit_config(true);
+                            if let Some(ref deps) = s.deps {
+                                deps.voice.reload(s.cfg_snapshot.voice.clone());
+                            }
+                        })
+                        .build(k)
+                }),
+        );
+    }
     if !custom_api {
         voice_body = voice_body.child(
                 line()
