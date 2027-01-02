@@ -769,17 +769,20 @@ pub fn is_consequential_label(label: &str) -> bool {
         || CONSEQUENTIAL_SUFFIXES.iter().any(|s| low.ends_with(s))
         || buadive_core::french::is_consequential_label(label)
         || buadive_core::chinese::is_consequential_label(label)
+        || buadive_core::korean::is_consequential_label(label)
 }
 
 /// Whether Enter in a text box with this label sends a message or comment.
 pub fn is_message_field(label: &str) -> bool {
     if buadive_core::french::is_search_field(label)
         || buadive_core::chinese::is_search_field(label)
+        || buadive_core::korean::is_search_field(label)
     {
         return false;
     }
     if buadive_core::french::is_message_field(label)
         || buadive_core::chinese::is_message_field(label)
+        || buadive_core::korean::is_message_field(label)
     {
         return true;
     }

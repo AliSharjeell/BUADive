@@ -255,10 +255,18 @@ pub enum UiLanguage {
     Bengali,
     #[serde(rename = "tr")]
     Turkish,
+    #[serde(rename = "ko")]
+    Korean,
 }
 
 impl UiLanguage {
-    pub const ALL: [Self; 4] = [Self::English, Self::ChineseSimplified, Self::Bengali, Self::Turkish];
+    pub const ALL: [Self; 5] = [
+        Self::English,
+        Self::ChineseSimplified,
+        Self::Bengali,
+        Self::Turkish,
+        Self::Korean,
+    ];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -266,6 +274,7 @@ impl UiLanguage {
             Self::ChineseSimplified => "zh-CN",
             Self::Bengali => "bn",
             Self::Turkish => "tr",
+            Self::Korean => "ko",
         }
     }
 
@@ -275,6 +284,7 @@ impl UiLanguage {
             Self::ChineseSimplified => "简体中文",
             Self::Bengali => "বাংলা",
             Self::Turkish => "Türkçe",
+            Self::Korean => "한국어",
         }
     }
 
@@ -284,6 +294,7 @@ impl UiLanguage {
             "zh" | "zh-cn" | "zh-hans" | "zh-sg" | "chinese" => Some(Self::ChineseSimplified),
             "bn" | "bn-bd" | "bn-in" | "bangla" | "bengali" => Some(Self::Bengali),
             "tr" | "tr-tr" | "turkish" | "türkçe" => Some(Self::Turkish),
+            "ko" | "ko-kr" | "korean" | "한국어" => Some(Self::Korean),
             _ => None,
         }
     }
@@ -2060,10 +2071,12 @@ mod tests {
         assert_eq!(UiLanguage::from_code("Bangla"), Some(UiLanguage::Bengali));
         assert_eq!(UiLanguage::from_code("tr_TR"), Some(UiLanguage::Turkish));
         assert_eq!(serde_json::to_string(&UiLanguage::Turkish).unwrap(), "\"tr\"");
+        assert_eq!(UiLanguage::from_code("ko_KR"), Some(UiLanguage::Korean));
+        assert_eq!(serde_json::to_string(&UiLanguage::Korean).unwrap(), "\"ko\"");
         assert_eq!(UiLanguage::from_code("xx"), None);
         assert_eq!(
             UiLanguage::ALL.map(UiLanguage::code),
-            ["en", "zh-CN", "bn", "tr"]
+            ["en", "zh-CN", "bn", "tr", "ko"]
         );
         assert!(UiLanguage::ALL.iter().all(|l| !l.native_name().is_empty()));
 
