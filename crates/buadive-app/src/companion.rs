@@ -352,6 +352,10 @@ pub struct CompanionState {
     model_picker: SelectState,
     microphone_picker: SelectState,
     legacy_speech_picker: SelectState,
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+    speech_voice_picker: SelectState,
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+    speech_voices: Vec<(String, String)>,
     update_status: String,
     checking: bool,
     connecting: Option<ProviderKind>,
@@ -463,6 +467,10 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+            speech_voice_picker: SelectState::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+            speech_voices: settings::voice::list_speech_voices(),
             update_status: if cfg.automatic_updates {
                 "Automatic updates enabled".into()
             } else {
@@ -641,6 +649,10 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+            speech_voice_picker: SelectState::new(),
+            #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+            speech_voices: Vec::new(),
             update_status: if cfg.automatic_updates {
                 "Automatic updates enabled".into()
             } else {
@@ -3626,6 +3638,53 @@ mod tests {
         rt.frame(0.3);
         rt.try_click_by_role_in("seg-speech-volume", "radio", "50%").unwrap();
         assert_eq!((rt.state.cfg_snapshot.voice.speech_speed, rt.state.cfg_snapshot.voice.speech_volume), (150, 50));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+    #[test]
+    fn speech_voice_picker_appears_once_replies_are_read_and_persists_choice() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 1;
+        state.speech_voices = vec![
+            ("am_michael".into(), "Michael (en-US)".into()),
+            ("voice-two".into(), "Voice Two (en-GB)".into()),
+        ];
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            state.speech_pack = SpeechPack::Ready;
+        }
+        let mut rt = preview_runtime(state, (1140., 1800.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("speech-voice-picker").is_none());
+        rt.update(|s, _| s.cfg_snapshot.voice.feedback_mode = buadive_core::VoiceFeedbackMode::Conversational);
+        rt.frame(0.3);
+        rt.click_by_role("combobox", "Voice");
+        rt.frame(0.25);
+        rt.click_by_role("option", "Voice Two (en-GB)");
+        rt.frame(0.25);
+        assert_eq!(rt.state.cfg_snapshot.voice.selected_speech_voice(), Some("voice-two"));
+
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            // Without Piper installed, turning on a Windows voice selects the first installed voice.
+            let mut win_state = CompanionState::preview_demo();
+            win_state.tab = ActiveTab::Models;
+            win_state.settings_page = 1;
+            win_state.speech_voices = vec![("win-default".into(), "Microsoft David (en-US)".into())];
+            let mut win_rt = preview_runtime(win_state, (1140., 1600.), 1.);
+            win_rt.frame(0.);
+            win_rt.click("sw-read-windows");
+            win_rt.frame(0.25);
+            assert_eq!(
+                win_rt.state.cfg_snapshot.voice.feedback_mode,
+                buadive_core::VoiceFeedbackMode::Conversational
+            );
+            assert_eq!(
+                win_rt.state.cfg_snapshot.voice.selected_speech_voice(),
+                Some("win-default")
+            );
+        }
     }
 
     #[test]

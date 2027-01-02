@@ -93,6 +93,8 @@ impl Speaker {
                 let Ok(dir) = piper::directory() else {
                     continue;
                 };
+                #[cfg(windows)]
+                let selected_voice = request.config.selected_speech_voice();
                 // Piper's English voice skips Hebrew, Arabic and Russian letters.
                 #[cfg(windows)]
                 let language = windows_voice::language_of(text);
@@ -107,6 +109,8 @@ impl Speaker {
                     continue;
                 }
                 #[cfg(windows)]
+                let mut use_windows_voice = false;
+                #[cfg(windows)]
                 let readable = match language {
                     _ if cloud => text.clone(),
                     Some(language) => {
@@ -114,6 +118,11 @@ impl Speaker {
                             tracing::info!("No Windows voice can read this reply ({language})");
                             continue;
                         }
+                        use_windows_voice = true;
+                        windows_voice::readable(text)
+                    }
+                    None if selected_voice.is_some_and(windows_voice::has_voice) => {
+                        use_windows_voice = true;
                         windows_voice::readable(text)
                     }
                     None if piper::ready(&dir) => text.clone(),
@@ -133,11 +142,16 @@ impl Speaker {
                 crate::notch::wake();
                 #[cfg(target_os = "macos")]
                 {
+                    let preferred_voice = live_config
+                        .read()
+                        .voice
+                        .selected_speech_voice()
+                        .map(str::to_owned);
                     let cancel = interrupted(guard, || mac_output_enabled(&live_config, action));
                     let result = if action {
                         action_voice::speak(&spoken, cancel).await
                     } else {
-                        speak_on_mac(&spoken, cancel).await
+                        speak_on_mac(&spoken, preferred_voice.as_deref(), cancel).await
                     };
                     if let Err(e) = result {
                         tracing::warn!("Local speech playback failed: {e:#}");
@@ -147,7 +161,7 @@ impl Speaker {
                 if cloud {
                     play_elevenlabs(&request.config, &spoken, guard).await;
                 } else {
-                    play_on_windows(&dir, &spoken, language, &request.config, guard).await;
+                    play_on_windows(&dir, &spoken, language, use_windows_voice, &request.config, guard).await;
                 }
                 guard.finish_utterance();
                 crate::notch::wake();
@@ -244,17 +258,20 @@ async fn play_on_windows(
     dir: &Path,
     spoken: &str,
     language: Option<&'static str>,
+    use_windows_voice: bool,
     config: &VoiceConfig,
     guard: &SpeechFeedbackGuard,
 ) {
     let (tx, rx) = mpsc::channel(6);
     let active = guard.clone();
     let (rate, gain) = (config.speech_rate(), config.speech_gain());
+    let preferred_voice = config.selected_speech_voice().map(str::to_owned);
     let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active, gain));
     let voice = async {
-        match language {
-            Some(language) => windows_speech(spoken.to_owned(), language, rate, tx).await,
-            None => synthesize(dir, spoken, rate, tx).await,
+        if use_windows_voice {
+            windows_speech(spoken.to_owned(), preferred_voice, language, rate, tx).await
+        } else {
+            synthesize(dir, spoken, rate, tx).await
         }
     };
     let result = tokio::select! {
@@ -766,6 +783,53 @@ fn pick_voice_for_text<'a>(text: &str, installed: &'a [InstalledVoice]) -> Optio
         .map(|(_, voice)| voice.name.as_str())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn pick_voice_for_request<'a>(
+    text: &str,
+    preferred: Option<&str>,
+    installed: &'a [InstalledVoice],
+) -> Option<&'a str> {
+    let chosen = preferred
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .and_then(|name| installed.iter().find(|voice| voice.name == name));
+    if let Some(lang) = detect_speech_locale(text) {
+        if let Some(voice) = chosen.filter(|voice| locale_matches_lang(&voice.locale, lang)) {
+            return Some(voice.name.as_str());
+        }
+        return pick_voice_for_text(text, installed);
+    }
+    chosen.map(|voice| voice.name.as_str())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_selectable_voices(installed: &[InstalledVoice]) -> Vec<(String, String)> {
+    let mut voices: Vec<(String, String)> = installed
+        .iter()
+        .filter(|voice| !is_novelty_voice(&voice.name))
+        .map(|voice| (voice.name.clone(), format!("{} ({})", voice.name, voice.locale)))
+        .collect();
+    voices.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    voices.dedup_by(|a, b| a.0 == b.0);
+    voices
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn system_voices() -> Vec<(String, String)> {
+    let Ok(output) = std::process::Command::new("/usr/bin/say")
+        .args(["-v", "?"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    format_selectable_voices(&parse_say_voices(&String::from_utf8_lossy(&output.stdout)))
+}
+
 #[cfg(target_os = "macos")]
 async fn load_installed_voices() -> Option<Vec<InstalledVoice>> {
     let mut cmd = tokio::process::Command::new("/usr/bin/say");
@@ -806,10 +870,15 @@ async fn installed_voices() -> Option<&'static [InstalledVoice]> {
 }
 
 #[cfg(target_os = "macos")]
-async fn speak_on_mac(text: &str, cancel: impl std::future::Future<Output = ()>) -> Result<()> {
+async fn speak_on_mac(
+    text: &str,
+    preferred_voice: Option<&str>,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     let mut cancel = std::pin::pin!(cancel);
-    // Keep English replies zero-overhead: only inspect the macOS voice catalog for non-Latin scripts.
-    let voice = if detect_speech_locale(text).is_some() {
+    let preferred = preferred_voice.map(str::trim).filter(|name| !name.is_empty());
+    // Keep default English replies zero-overhead: only inspect the macOS voice catalog when needed.
+    let voice = if detect_speech_locale(text).is_some() || preferred.is_some() {
         let catalog = tokio::select! {
             catalog = installed_voices() => catalog,
             _ = &mut cancel => {
@@ -817,7 +886,7 @@ async fn speak_on_mac(text: &str, cancel: impl std::future::Future<Output = ()>)
                 return Ok(());
             }
         };
-        catalog.and_then(|voices| pick_voice_for_text(text, voices))
+        catalog.and_then(|voices| pick_voice_for_request(text, preferred, voices))
     } else {
         None
     };
@@ -888,13 +957,19 @@ fn phrases(text: &str) -> String {
 /// Ends early when the player stops taking sound.
 async fn windows_speech(
     text: String,
-    language: &'static str,
+    preferred_voice: Option<String>,
+    language: Option<&'static str>,
     rate: f32,
     audio: mpsc::Sender<Vec<i16>>,
 ) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         for phrase in phrases(&text).lines() {
-            let Some(samples) = windows_voice::synthesize(phrase, language, rate)? else {
+            let Some(samples) = windows_voice::synthesize_for(
+                phrase,
+                preferred_voice.as_deref(),
+                language,
+                rate,
+            )? else {
                 return Err(anyhow!("The Windows voice was removed"));
             };
             for block in samples.chunks(2048) {
@@ -1017,11 +1092,11 @@ async fn a_windows_voice_feeds_the_player_and_stops_with_it() -> Result<()> {
         }
         Ok(samples)
     };
-    let ((), samples) = tokio::try_join!(windows_speech(text.clone(), language, 1.0, tx), count)?;
+    let ((), samples) = tokio::try_join!(windows_speech(text.clone(), None, Some(language), 1.0, tx), count)?;
     ensure!(samples > 100_000, "{samples}");
     let (tx, rx) = mpsc::channel(1);
     drop(rx);
-    windows_speech(text, language, 1.0, tx).await
+    windows_speech(text, None, Some(language), 1.0, tx).await
 }
 
 #[cfg(windows)]
@@ -1054,7 +1129,10 @@ async fn verify_local_voice() -> Result<()> {
 
 #[cfg(test)]
 mod voice_selection_tests {
-    use super::{InstalledVoice, detect_speech_locale, parse_say_voices, pick_voice_for_text};
+    use super::{
+        InstalledVoice, detect_speech_locale, format_selectable_voices, parse_say_voices,
+        pick_voice_for_request, pick_voice_for_text,
+    };
 
     const SAMPLE_SAY_CATALOG: &str = "\
 Albert              en_US    # Hello! My name is Albert.
@@ -1330,5 +1408,38 @@ Daria bg_BG # Здравей
         );
         assert_eq!(pick_voice_for_text("Привет", &no_ru), None);
         assert_eq!(pick_voice_for_text("你好", &[]), None);
+    }
+
+    #[test]
+    fn preferred_voice_is_used_when_compatible_and_falls_back_for_other_scripts() {
+        let catalog = parse_say_voices(SAMPLE_SAY_CATALOG);
+
+        // Chosen English voice speaks English replies, while Chinese replies fall back to Chinese.
+        assert_eq!(
+            pick_voice_for_request("Hello world", Some("Samantha"), &catalog),
+            Some("Samantha")
+        );
+        assert_eq!(
+            pick_voice_for_request("你好世界", Some("Samantha"), &catalog),
+            Some("Tingting")
+        );
+        // Chosen Chinese voice overrides the default Chinese preference.
+        assert_eq!(
+            pick_voice_for_request("你好世界", Some("Meijia"), &catalog),
+            Some("Meijia")
+        );
+        // Missing or flag-like voice names are ignored safely.
+        assert_eq!(
+            pick_voice_for_request("Hello world", Some("RemovedVoice"), &catalog),
+            None
+        );
+        assert_eq!(
+            pick_voice_for_request("Hello world", Some("-v"), &catalog),
+            None
+        );
+
+        let selectable = format_selectable_voices(&catalog);
+        assert!(selectable.iter().any(|(name, _)| name == "Samantha"));
+        assert!(!selectable.iter().any(|(name, _)| name == "Albert" || name == "Bad News"));
     }
 }

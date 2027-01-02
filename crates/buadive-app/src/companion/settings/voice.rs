@@ -193,7 +193,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     ));
     #[cfg(target_os = "linux")]
     let voice_card = if s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent {
-        voice_card.child(toggle_row(
+        let card = voice_card.child(toggle_row(
             tr(lang, "Answer during tasks with Codex"),
             tr(lang, "Extra Codex requests use tokens and send recent activity and, for questions, a task screenshot. Takes effect on the next task."),
             s.cfg_snapshot.voice.codex_task_replies,
@@ -203,7 +203,13 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 s.commit_config(true);
             },
             k,
-        ).key("codex-task-replies-row")).child(speech_pace(s, k, true))
+        ).key("codex-task-replies-row"));
+        let card = if !s.speech_voices.is_empty() {
+            card.child(speech_voice_picker(s, k, None, Some(buadive_voice::kokoro::DEFAULT_VOICE), overlays))
+        } else {
+            card
+        };
+        card.child(speech_pace(s, k, true))
     } else { voice_card };
     #[cfg(target_os = "linux")]
     let voice_card = voice_card.child(toggle_row(
@@ -254,29 +260,79 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 k,
             ));
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let controls = controls.child(spoken_replies(s, k, stack));
+    let controls = controls.child(spoken_replies(s, k, stack, overlays));
     let page = col().w_full().gap(16.).child(input)
         .child(section_card(tr(lang, "Voice and pointer"), controls));
     #[cfg(target_os = "macos")]
-    let page = page.child(section_card(tr(lang, "Voice Output"), col().w_full().gap(12.)
-        .child(toggle_row(
-            tr(lang, "Read replies aloud"),
-            tr(lang, "Speak replies and final task results in your Mac’s system voice."),
-            s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent,
-            "sw-read-replies",
-            |s| s.read_replies(s.cfg_snapshot.voice.feedback_mode == buadive_core::VoiceFeedbackMode::Silent),
-            k,
-        ))
-        .child(toggle_row(
-            tr(lang, "Narrate task execution"),
-            tr(lang, "Announce actions such as opening apps and switching tabs."),
-            s.cfg_snapshot.voice.narrates_task_execution(),
-            "sw-narrate-tasks",
-            |s| s.narrate_task_execution(!s.cfg_snapshot.voice.narrates_task_execution()),
-            k,
-        ))));
+    let page = {
+        let mut mac_output = col().w_full().gap(12.)
+            .child(toggle_row(
+                tr(lang, "Read replies aloud"),
+                tr(lang, "Speak replies and final task results in your Mac’s system voice."),
+                s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent,
+                "sw-read-replies",
+                |s| s.read_replies(s.cfg_snapshot.voice.feedback_mode == buadive_core::VoiceFeedbackMode::Silent),
+                k,
+            ))
+            .child(toggle_row(
+                tr(lang, "Narrate task execution"),
+                tr(lang, "Announce actions such as opening apps and switching tabs."),
+                s.cfg_snapshot.voice.narrates_task_execution(),
+                "sw-narrate-tasks",
+                |s| s.narrate_task_execution(!s.cfg_snapshot.voice.narrates_task_execution()),
+                k,
+            ));
+        if s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent && !s.speech_voices.is_empty() {
+            mac_output = mac_output.child(speech_voice_picker(s, k, Some("System default"), None, overlays));
+        }
+        page.child(section_card(tr(lang, "Voice Output"), mac_output))
+    };
     page.child(voice_card)
         .child(super::custom_speech::custom_speech_card(s, k, stack, overlays))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+fn speech_voice_picker(
+    s: &CompanionState,
+    k: &Kit,
+    default_label: Option<&'static str>,
+    default_value: Option<&'static str>,
+    overlays: &mut Vec<El>,
+) -> El {
+    let lang = s.lang();
+    let options = default_label
+        .into_iter()
+        .map(|label| SelectOption::new("", tr(lang, label)))
+        .chain(s.speech_voices.iter().map(|(id, label)| SelectOption::new(id, label)));
+    let current = s
+        .cfg_snapshot
+        .voice
+        .selected_speech_voice()
+        .or(default_value)
+        .unwrap_or_default();
+    col()
+        .w_full()
+        .gap(6.)
+        .child(field_label(tr(lang, "Voice")))
+        .child(
+            Select::options("speech-voice-picker", options)
+                .current(Some(current))
+                .placeholder(tr(lang, "Voice unavailable"))
+                .label(tr(lang, "Voice"))
+                .appearance(SelectAppearance::Field)
+                .fill()
+                .match_trigger_width()
+                .control_size(ControlSize::Regular)
+                .open_state(&s.speech_voice_picker, |s: &mut CompanionState| {
+                    &mut s.speech_voice_picker
+                })
+                .on_choose(move |s: &mut CompanionState, id, _| {
+                    let is_default = id.is_empty() || default_value == Some(id);
+                    s.cfg_snapshot.voice.speech_voice = (!is_default).then(|| id.to_owned());
+                    s.commit_config(true);
+                })
+                .build(k, overlays),
+        )
 }
 
 /// Speaking speed and volume of spoken replies.
@@ -318,9 +374,31 @@ pub(in crate::companion) fn has_hebrew_voice() -> bool {
     buadive_voice::windows_voice::spoken_languages().iter().any(|language| language == "he")
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+pub(in crate::companion) fn list_speech_voices() -> Vec<(String, String)> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        buadive_voice::windows_voice::installed_voices()
+            .into_iter()
+            .map(|voice| {
+                let label = voice.label();
+                (voice.id, label)
+            })
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::tts::system_voices()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::tts::available_voices()
+    }
+}
+
 /// Hebrew replies use a voice installed in Windows, with or without the English Piper voice.
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
+fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<El>) -> El {
     let lang = s.lang();
     let on = s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent;
     let selected = usize::from(s.cfg_snapshot.voice.speech_output == SpeechOutput::ElevenLabs);
@@ -338,12 +416,27 @@ fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
     } else {
         col().w_full().gap(10.).child(choice).child(english_replies(s, k, stack))
     };
+    let piper_ready = matches!(s.speech_pack, SpeechPack::Ready);
     let mut block = col().w_full().gap(6.).child(replies);
-    if !cloud && s.hebrew_voice && !matches!(s.speech_pack, SpeechPack::Ready) {
+    if !cloud && s.hebrew_voice && !piper_ready {
         block = block.child(toggle_row(
             tr(lang, "Read Hebrew replies aloud"),
             tr(lang, "Uses the Hebrew voice installed in Windows. Say “שקט” to silence it."),
             on, "sw-read-hebrew", move |s| s.read_replies(!on), k,
+        ));
+    } else if !cloud && !piper_ready && !s.speech_voices.is_empty() {
+        block = block.child(toggle_row(
+            tr(lang, "Use a Windows voice"),
+            tr(lang, "Speak replies with a voice already installed in Windows, without downloading Piper."),
+            on,
+            "sw-read-windows",
+            move |s| {
+                if !on && s.cfg_snapshot.voice.selected_speech_voice().is_none() {
+                    s.cfg_snapshot.voice.speech_voice = s.speech_voices.first().map(|(id, _)| id.clone());
+                }
+                s.read_replies(!on);
+            },
+            k,
         ));
     } else if s.speech_model == SpeechModel::WhisperHebrew {
         block = block.child(field_label(tr(lang, if s.hebrew_voice {
@@ -353,6 +446,16 @@ fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
         })));
     }
     if on {
+        if !cloud && !s.speech_voices.is_empty() {
+            let default_label = if piper_ready {
+                Some("Automatic (Piper · Lessac)")
+            } else if s.hebrew_voice {
+                Some("Automatic")
+            } else {
+                None
+            };
+            block = block.child(speech_voice_picker(s, k, default_label, None, overlays));
+        }
         // ElevenLabs keeps the pace its voice was designed with.
         block = block.child(speech_pace(s, k, !cloud));
     }
