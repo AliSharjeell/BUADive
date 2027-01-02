@@ -897,6 +897,10 @@ mod tests {
     /// A game drawn from the frame number, recording what the script did.
     struct Fake {
         tick: i64,
+        /// Draws from the milliseconds since the first click instead: a screen that answers in
+        /// real time, however slowly a busy machine takes its frames.
+        by_clock: bool,
+        clicked_at: Option<Instant>,
         draw: fn(i64) -> Vec<(i64, i64, i64, i64, i64)>,
         events: Rc<RefCell<Vec<String>>>,
     }
@@ -904,6 +908,9 @@ mod tests {
     impl PlayIo for Fake {
         fn frame(&mut self) -> Result<Vec<u8>> {
             let mut colours = vec![BACK; (W * H) as usize];
+            if self.by_clock {
+                self.tick = self.clicked_at.map_or(0, |at| at.elapsed().as_millis() as i64);
+            }
             for (x, y, w, h, colour) in (self.draw)(self.tick) {
                 for py in y.max(0)..(y + h).min(H as i64) {
                     for px in x.max(0)..(x + w).min(W as i64) {
@@ -919,6 +926,7 @@ mod tests {
             Ok(())
         }
         fn click(&mut self, x: i32, y: i32) -> Result<()> {
+            self.clicked_at.get_or_insert_with(Instant::now);
             self.events.borrow_mut().push(format!("click {x} {y}"));
             Ok(())
         }
@@ -944,8 +952,17 @@ mod tests {
         draw: fn(i64) -> Vec<(i64, i64, i64, i64, i64)>,
         limits: Limits,
     ) -> (PlayReport, Vec<String>) {
+        play_on(false, script, draw, limits)
+    }
+
+    fn play_on(
+        by_clock: bool,
+        script: &str,
+        draw: fn(i64) -> Vec<(i64, i64, i64, i64, i64)>,
+        limits: Limits,
+    ) -> (PlayReport, Vec<String>) {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let io = Box::new(Fake { tick: 0, draw, events: events.clone() });
+        let io = Box::new(Fake { tick: 0, by_clock, clicked_at: None, draw, events: events.clone() });
         let report = run(script, io, (W, H), limits).expect("script compiles");
         let events = events.borrow().clone();
         (report, events)
@@ -1049,10 +1066,11 @@ mod tests {
 
     #[test]
     fn a_slow_screen_is_learnt_and_waited_out() {
-        // The target goes 20 frames after it was hit, as on an emulator.
-        let (report, _) = play(
+        // The target goes a quarter of a second after it was hit, as on an emulator.
+        let (report, _) = play_on(
+            true,
             r#"click(65, 25); look(); print(color(65, 25)); click(65, 25); let t = now(); look(); print(now() - t >= 200);"#,
-            |tick| if tick < 20 { vec![(60, 20, 11, 11, 0x00ff00)] } else { vec![] },
+            |ms| if ms < 250 { vec![(60, 20, 11, 11, 0x00ff00)] } else { vec![] },
             Limits { still: Duration::from_secs(2), ..short() },
         );
         assert_eq!(report.log, [BACK.to_string(), "true".to_string()], "{report}");
@@ -1158,7 +1176,7 @@ mod tests {
         let (report, _) = play("look();\nclik(1, 2);", runner, short());
         assert!(report.ended.starts_with("script error:") && report.ended.contains("line 2"), "{report}");
         let events = Rc::new(RefCell::new(Vec::new()));
-        let io = Box::new(Fake { tick: 0, draw: runner, events });
+        let io = Box::new(Fake { tick: 0, by_clock: false, clicked_at: None, draw: runner, events });
         let error = run("let = ;", io, (W, H), short()).unwrap_err();
         assert!(error.to_string().contains("does not compile"), "{error}");
     }
