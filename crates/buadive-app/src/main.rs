@@ -470,7 +470,9 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         if !buadive_core::steer::pointing_question(text) || !pointer_config.try_read()?.pointer_context {
             return None;
         }
-        buadive_cursor::lens::user_pointer()
+        let point = buadive_cursor::lens::user_pointer()?;
+        notch::remember_pointer_question(point.0, point.1);
+        Some(point)
     });
     #[cfg(target_os = "macos")]
     {

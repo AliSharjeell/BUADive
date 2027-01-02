@@ -32,16 +32,20 @@ type PinnedFile = (&'static str, &'static str, u64, &'static str);
 const SPEECH: PinnedFile = ("speech.whl", "https://files.pythonhosted.org/packages/c1/f5/ec28c26e2b922bf108620beff7526b222820f6ed9608ab3216de38f7cb8f/transcribe_cpp_native-0.6.0-py3-none-win_amd64.whl", 18283895, "962831b15077339d2b2fbf3a70d8ade163e67941577f5ffbee3797e5a7d20d4f");
 #[cfg(windows)]
 const ONNX: PinnedFile = ("runtime.whl", "https://files.pythonhosted.org/packages/a9/3e/27039badc39a1b01628b6b40b1ff1bf4a886e6dfb2f311c483606b7c86f7/onnxruntime-1.32.0-cp312-cp312-win_amd64.whl", 16698767, "efe7456952c243a05a53d5b8732953625144642c2f3989094277f6217f0c0c40");
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const SPEECH: PinnedFile = ("speech.whl", "https://files.pythonhosted.org/packages/83/61/045b4540cae41707f09c71b584cf2dfcca9662b874f48fe8ce8a082fba6d/transcribe_cpp_native-0.6.0-py3-none-macosx_11_0_arm64.whl", 2838179, "cd55e62b8f164acb44d2a097c1b45ae919d37d819f2b6d86150b08bef44595f8");
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const ONNX: PinnedFile = ("runtime.whl", "https://files.pythonhosted.org/packages/6f/a4/480cd367bc135dd9951c89d461cc6af6be9302cd2ce91e231f6cb0e7ee1b/onnxruntime-1.32.0-cp312-cp312-macosx_14_0_arm64.whl", 22519308, "d52510bbbcc880c13b826f7d75cdf33ac5cf0bb864d960000fc29ce73f0cb83e");
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const SPEECH: PinnedFile = ("speech.whl", "https://files.pythonhosted.org/packages/f1/e8/33404c69d30d24dc1284877f4259b72ca0e363e69f8d13db37a965548aed/transcribe_cpp_native-0.6.0-py3-none-macosx_11_0_x86_64.whl", 1925999, "be75e6640b4cde75d05aec55c8498f64bfab6d945c45cc5fde8946afe40b9d51");
 #[cfg(all(target_os="linux",not(any(target_arch="x86_64",target_arch="aarch64"))))]
 const RUNTIME: [PinnedFile; 0] = [];
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const RUNTIME: [PinnedFile; 1] = [SPEECH];
 #[cfg(any(
-    not(target_os = "linux"),
-    target_arch = "x86_64",
-    target_arch = "aarch64"
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 const RUNTIME: [PinnedFile; 3] = [
     SPEECH,
@@ -755,8 +759,10 @@ pub fn download_mb(model: SpeechModel, runtime_ready: bool) -> u64 {
 
 #[cfg(windows)]
 const REQUIRED: [&str; 4] = [TRANSCRIBE_LIB, ONNX_LIB, "ggml.dll", "ggml-cpu-x64.dll"];
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const REQUIRED: [&str; 6] = [TRANSCRIBE_LIB, ONNX_LIB, "libggml.dylib", "libggml-base.dylib", "libggml-cpu.dylib", "libggml-metal.dylib"];
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const REQUIRED: [&str; 4] = [TRANSCRIBE_LIB, "libggml.dylib", "libggml-base.dylib", "libggml-cpu.dylib"];
 
 pub fn folder() -> Result<PathBuf> {
     Ok(buadive_core::paths::local_data_root().context("Missing local application folder")?
@@ -868,18 +874,61 @@ async fn download_runtime_files(
     Ok(())
 }
 
+/// Checks whether the 8-byte Mach-O header of a macOS dylib matches `expect_x86_64`.
+/// Universal (fat) binaries and non-Mach-O files return `true` so callers don't reject valid files.
+#[cfg(any(target_os = "macos", test))]
+fn macho_header_matches_arch(header: &[u8; 8], expect_x86_64: bool) -> bool {
+    // MH_MAGIC_64 (little-endian): bytes 4..8 hold Mach-O cputype.
+    if header[0..4] == [0xCF, 0xFA, 0xED, 0xFE] {
+        let cpu = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        return if expect_x86_64 {
+            cpu == 0x0100_0007 // CPU_TYPE_X86_64
+        } else {
+            cpu == 0x0100_000C // CPU_TYPE_ARM64
+        };
+    }
+    true
+}
+
+/// Detects a single-architecture Mach-O dylib built for the wrong CPU (for example an arm64
+/// `libtranscribe.dylib` left on an Intel Mac by an older build) so `ensure_runtime` replaces it.
+fn native_lib_matches_host_arch(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(mut f) = std::fs::File::open(path) else { return false };
+        let mut header = [0u8; 8];
+        if f.read_exact(&mut header).is_err() {
+            return false;
+        }
+        macho_header_matches_arch(&header, cfg!(target_arch = "x86_64"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        path.is_file()
+    }
+}
+
+/// Whether the local speech runtime (`transcribe` + ggml + Silero VAD where shipped) is present
+/// and built for this CPU architecture.
+pub fn runtime_ready(cfg: &VoiceConfig) -> bool {
+    let dll = Path::new(&cfg.transcribe_dll_path);
+    let vad = Path::new(&cfg.vad_model_path);
+    let need_vad = !cfg!(all(target_os = "macos", target_arch = "x86_64"));
+    dll.is_file()
+        && native_lib_matches_host_arch(dll)
+        && (!need_vad || vad.is_file())
+        && dll
+            .parent()
+            .is_some_and(|dir| REQUIRED.iter().all(|name| dir.join(name).is_file()))
+}
+
 /// Downloads `transcribe.dll`, the ggml libraries and Silero VAD when they are missing and points
 /// `cfg` at them. Custom models need the same speech runtime as the built-in presets.
 pub async fn ensure_runtime(
     cfg: &mut VoiceConfig,
     progress: impl FnMut(u8) + Send,
 ) -> Result<()> {
-    let dll = Path::new(&cfg.transcribe_dll_path);
-    let vad = Path::new(&cfg.vad_model_path);
-    let ready = dll.is_file()
-        && vad.is_file()
-        && dll.parent().is_some_and(|dir| REQUIRED.iter().all(|name| dir.join(name).is_file()));
-    if ready {
+    if runtime_ready(cfg) {
         return Ok(());
     }
     crate::dependencies::speech_runtime().await?;
@@ -1017,6 +1066,19 @@ fn every_speech_model_has_a_pinned_download() {
         assert!(name.contains(buadive_providers::DIVE_VISION_VERSION) || name.ends_with(".gbnf"));
         assert!(size > 0 && hash.len() == 64);
     }
+}
+
+#[test]
+fn macho_arch_check_rejects_mismatched_single_arch_dylibs() {
+    let x86_64 = [0xCF, 0xFA, 0xED, 0xFE, 0x07, 0x00, 0x00, 0x01];
+    let arm64 = [0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01];
+    let universal = [0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x02];
+    assert!(macho_header_matches_arch(&x86_64, true));
+    assert!(!macho_header_matches_arch(&arm64, true));
+    assert!(macho_header_matches_arch(&arm64, false));
+    assert!(!macho_header_matches_arch(&x86_64, false));
+    assert!(macho_header_matches_arch(&universal, true));
+    assert!(macho_header_matches_arch(&universal, false));
 }
 
 #[test]

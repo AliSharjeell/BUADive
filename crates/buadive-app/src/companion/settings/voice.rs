@@ -35,6 +35,16 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 .font(ui_style(lang, 13., 440.)).color(text_muted()))
             .child(row().w(meter_width).h(5.).radius(3.).fill(bg_hover())
                 .child(el().w(level).h_full().radius(3.).fill(success_color()))))
+        .children((!s.voice_ui.ready)
+            .then(|| s.voice_ui.last_error.as_deref().map(str::trim).filter(|e| !e.is_empty()))
+            .flatten()
+            .map(|err| {
+                text(err.to_owned())
+                    .key("voice-last-error")
+                    .font(ui_style(lang, 11.5, 450.).lh(15.))
+                    .color(warning_color())
+                    .wrap()
+            }))
             .children(cfg!(target_os = "macos").then(|| {
                 row()
                     .w_full()

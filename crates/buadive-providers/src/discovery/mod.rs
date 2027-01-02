@@ -69,6 +69,18 @@ pub fn account_env(kind: &ProviderKind, id: Option<uuid::Uuid>) -> anyhow::Resul
     Ok(env)
 }
 
+/// Environment for interactive CLI sign-in: keeps the user's configured `BROWSER`
+/// so OAuth sign-in can open their browser cleanly on Linux/macOS/Windows.
+pub fn login_env(kind: &ProviderKind, id: Option<uuid::Uuid>) -> anyhow::Result<HashMap<String, String>> {
+    let mut env = account_env(kind, id)?;
+    if let Ok(browser) = std::env::var("BROWSER") {
+        if !browser.trim().is_empty() {
+            env.insert("BROWSER".into(), browser);
+        }
+    }
+    Ok(env)
+}
+
 pub fn command_for_provider(kind: &ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Antigravity => "agy",
@@ -397,7 +409,7 @@ pub async fn login_info(kind: &ProviderKind, path: &Path, id: Option<uuid::Uuid>
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
-    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await.ok()?.ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await.ok()?.ok()?;
     match out.status.code() {
         Some(0) => {
             let email = if *kind == ProviderKind::Antigravity {
@@ -951,32 +963,7 @@ async fn probe_codex_models(exe: &Path, id: Option<uuid::Uuid>) -> Result<Option
         stdin.write_all(format!("{}\n", list_line).as_bytes()).await?;
         stdin.flush().await?;
         let resp = read_rpc_response(&mut lines, 2).await?;
-        let mut models = Vec::new();
-        if let Some(arr) = resp.get("data").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(id) = item.get("model").or_else(|| item.get("id")).and_then(|v| v.as_str()) {
-                    let name = item.get("displayName").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or(id);
-                    let supported_efforts: Vec<String> = item
-                        .get("supportedReasoningEfforts")
-                        .and_then(|v| v.as_array())
-                        .map(|effs| {
-                            effs.iter()
-                                .filter_map(|e| e.get("reasoningEffort").and_then(|s| s.as_str()))
-                                .filter(|s| matches!(*s, "none" | "low" | "medium" | "high" | "xhigh"))
-                                .map(|s| s.to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    models.push(ModelInfo {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                        description: item.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        supported_efforts,
-                    });
-                }
-            }
-        }
-        Ok::<_, anyhow::Error>(Some(models))
+        Ok::<_, anyhow::Error>(Some(parse_codex_models(&resp)))
     }).await;
 
     let _ = child.kill().await;
@@ -984,6 +971,42 @@ async fn probe_codex_models(exe: &Path, id: Option<uuid::Uuid>) -> Result<Option
         Ok(Ok(m)) => Ok(m),
         _ => Ok(None),
     }
+}
+
+/// Parses Codex `model/list` entries, placing the account's `isDefault` model first so live
+/// discovery automatically surfaces a model the signed-in plan can actually run.
+pub fn parse_codex_models(resp: &Value) -> Vec<ModelInfo> {
+    let mut rows: Vec<(bool, ModelInfo)> = Vec::new();
+    if let Some(arr) = resp.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("model").or_else(|| item.get("id")).and_then(|v| v.as_str()) {
+                let name = item.get("displayName").or_else(|| item.get("name")).and_then(|v| v.as_str()).unwrap_or(id);
+                let supported_efforts: Vec<String> = item
+                    .get("supportedReasoningEfforts")
+                    .and_then(|v| v.as_array())
+                    .map(|effs| {
+                        effs.iter()
+                            .filter_map(|e| e.get("reasoningEffort").and_then(|s| s.as_str()))
+                            .filter(|s| matches!(*s, "none" | "low" | "medium" | "high" | "xhigh"))
+                            .map(|s| s.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let is_default = item.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
+                rows.push((
+                    is_default,
+                    ModelInfo {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        description: item.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        supported_efforts,
+                    },
+                ));
+            }
+        }
+    }
+    rows.sort_by_key(|(is_default, _)| !*is_default);
+    rows.into_iter().map(|(_, m)| m).collect()
 }
 
 /// Spawns `.cmd`/`.bat` shims via `cmd.exe /C` on Windows, and `.exe` directly.
@@ -1360,5 +1383,30 @@ mod tests {
             !clean_provider_env().contains_key("OPENCODE_CONFIG_CONTENT"),
             "OPENCODE_CONFIG_CONTENT triggers false OpenCode free-limit errors"
         );
+    }
+
+    #[test]
+    fn parse_codex_models_places_default_first() {
+        let resp = json!({
+            "data": [
+                {
+                    "model": "gpt-6.3-astra",
+                    "displayName": "GPT-6.3-Astra",
+                    "isDefault": false,
+                    "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "high"}]
+                },
+                {
+                    "model": "gpt-5.6-luna",
+                    "displayName": "GPT-5.6-Luna",
+                    "isDefault": true,
+                    "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}]
+                }
+            ]
+        });
+        let models = parse_codex_models(&resp);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gpt-5.6-luna");
+        assert_eq!(models[0].supported_efforts, vec!["low", "medium"]);
+        assert_eq!(models[1].id, "gpt-6.3-astra");
     }
 }

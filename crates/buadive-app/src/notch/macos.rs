@@ -26,17 +26,27 @@ const IDLE_CHECK: Duration = Duration::from_millis(1500);
 #[derive(Clone, Copy)]
 pub(super) struct Window;
 
+// Notch placement & desktop text items in the menu bar menu. 1 and 2 belong to `TrayCommand`.
+const TRAY_LOCK_ID: usize = 3;
+const TRAY_RESET_ID: usize = 4;
+const TRAY_PLACE_TEXT_ID: usize = 5;
+const TRAY_CLEAR_TEXT_ID: usize = 6;
+
 enum Input {
     Wake,
     Toggle,
     MicShortcut(bool),
     Lens,
     ToggleMode,
+    ToggleLock,
+    ResetPosition,
+    PlaceDesktopText,
+    ClearDesktopText,
     Hover(f64, f64),
     Leave,
-    Down(f64, f64),
-    Drag(bool),
-    Up(f64, f64, bool),
+    Down(f64, f64, Option<(i32, i32)>, (f32, f32)),
+    Drag(bool, Option<((i32, i32), (i32, i32, i32, i32))>),
+    Up(f64, f64, bool, Option<((i32, i32), (i32, i32, i32, i32))>),
 }
 
 static INPUT: OnceLock<Sender<Input>> = OnceLock::new();
@@ -46,6 +56,7 @@ struct NotchFrame {
     pixels: Pixmap,
     bottom: bool,
     lift: f32,
+    anchor: Option<((i32, i32), i32)>,
 }
 
 /// Only the newest frame matters when the main thread falls behind.
@@ -92,18 +103,24 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let (x, y) = self.top_left(event);
-            send(Input::Down(x, y));
+            let size = self.bounds().size;
+            let grab = (
+                (x / size.width.max(1.0)).clamp(0.0, 1.0) as f32,
+                (y / size.height.max(1.0)).clamp(0.0, 1.0) as f32,
+            );
+            let global = self.pointer_state().map(|(pt, _)| pt);
+            send(Input::Down(x, y, global, grab));
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            send(Input::Drag(self.inside(event)));
+            send(Input::Drag(self.inside(event), self.pointer_state()));
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             let (x, y) = self.top_left(event);
-            send(Input::Up(x, y, self.inside(event)));
+            send(Input::Up(x, y, self.inside(event), self.pointer_state()));
         }
 
         #[unsafe(method(rightMouseUp:))]
@@ -123,6 +140,48 @@ impl NotchView {
         let at = self.convertPoint_fromView(event.locationInWindow(), None);
         (at.x, self.bounds().size.height - at.y)
     }
+
+    fn pointer_state(&self) -> Option<((i32, i32), (i32, i32, i32, i32))> {
+        let mtm = MainThreadMarker::new()?;
+        let screens = NSScreen::screens(mtm);
+        let primary = screens.firstObject()?;
+        let primary_h = primary.frame().size.height;
+        let pt = NSEvent::mouseLocation();
+        let screen = screens
+            .into_iter()
+            .find(|screen| contains_pointer(screen.frame(), pt))
+            .unwrap_or(primary);
+        Some((
+            appkit_point_to_top_down(pt, primary_h),
+            appkit_rect_to_top_down(screen.visibleFrame(), primary_h),
+        ))
+    }
+}
+
+/// Converts a global AppKit point (bottom-left origin, Y up) to top-down desktop points (Y down).
+fn appkit_point_to_top_down(point: NSPoint, primary_height: f64) -> (i32, i32) {
+    (point.x.round() as i32, (primary_height - point.y).round() as i32)
+}
+
+/// Converts a global AppKit rect to `(left, top, right, bottom)` in top-down desktop points.
+fn appkit_rect_to_top_down(rect: NSRect, primary_height: f64) -> (i32, i32, i32, i32) {
+    let left = rect.origin.x.round() as i32;
+    let right = (rect.origin.x + rect.size.width).round() as i32;
+    let top = (primary_height - (rect.origin.y + rect.size.height)).round() as i32;
+    let bottom = (primary_height - rect.origin.y).round() as i32;
+    (left, top, right, bottom)
+}
+
+/// Converts a top-down `(x, y)` origin and AppKit `size` back to an AppKit `NSRect`.
+fn top_down_origin_to_appkit(x: i32, y: i32, size: NSSize, primary_height: f64) -> NSRect {
+    NSRect::new(
+        NSPoint::new(x as f64, primary_height - (y as f64 + size.height)),
+        size,
+    )
+}
+
+fn contains_top_down(rect: (i32, i32, i32, i32), point: (i32, i32)) -> bool {
+    point.0 >= rect.0 && point.0 < rect.2 && point.1 >= rect.1 && point.1 < rect.3
 }
 
 // AppKit uses global points with the Y axis pointing up. Include the top and
@@ -182,15 +241,26 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
         .tooltip(tr(lang, "BUA Dive · Click to toggle the mic · Right-click to open or quit"))
         .menu(vec![
             TrayItem::action(TrayCommand::Open.id().to_string(), tr(lang, "Open BUA Dive")),
+            TrayItem::action(TRAY_PLACE_TEXT_ID.to_string(), tr(lang, "Place desktop text")),
+            TrayItem::action(TRAY_CLEAR_TEXT_ID.to_string(), tr(lang, "Clear desktop text")),
+            TrayItem::action(TRAY_LOCK_ID.to_string(), tr(lang, "Lock notch position")),
+            TrayItem::action(TRAY_RESET_ID.to_string(), tr(lang, "Reset notch position")),
             TrayItem::action(TrayCommand::Quit.id().to_string(), tr(lang, "Quit BUA Dive")),
         ]);
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => send(Input::Toggle),
-        TrayEvent::Menu(id) => {
-            if let Some(command) = id.parse().ok().and_then(TrayCommand::from_id) {
-                command.signal(&open_companion, &quit);
+        TrayEvent::Menu(id) => match id.parse::<usize>().ok() {
+            Some(TRAY_PLACE_TEXT_ID) => send(Input::PlaceDesktopText),
+            Some(TRAY_CLEAR_TEXT_ID) => send(Input::ClearDesktopText),
+            Some(TRAY_LOCK_ID) => send(Input::ToggleLock),
+            Some(TRAY_RESET_ID) => send(Input::ResetPosition),
+            Some(cmd_id) => {
+                if let Some(command) = TrayCommand::from_id(cmd_id) {
+                    command.signal(&open_companion, &quit);
+                }
             }
-        }
+            None => {}
+        },
         _ => {}
     });
     if let Err(e) = &tray {
@@ -287,23 +357,54 @@ fn handle(input: Input) {
         }
         Input::Lens => trigger_dive_lens_point(Window),
         Input::ToggleMode => toggle_notch_mode(Window),
+        Input::ToggleLock => {
+            update_notch_config(Window, |cfg| cfg.notch_locked = !cfg.notch_locked);
+        }
+        Input::ResetPosition => {
+            update_notch_config(Window, |cfg| cfg.notch_anchor = None);
+        }
+        Input::PlaceDesktopText => {
+            let scale = state_slot()
+                .lock()
+                .as_ref()
+                .map_or_else(Default::default, |st| st.shared.config.read().overlay_scale);
+            buadive_cursor::desktop_notes::start_place_text(scale);
+        }
+        Input::ClearDesktopText => {
+            buadive_cursor::desktop_notes::clear_all();
+        }
         Input::Wake => {
             if let Some(st) = state_slot().lock().as_mut() {
                 start_animation(Window, st);
             }
         }
-        Input::Down(x, y) => {
-            let (x, y) = pixels(x, y);
-            notch_button(Window, ButtonPhase::Down, x, y);
+        Input::Down(x, y, global, grab) => {
+            let (px, py) = pixels(x, y);
+            if let Some(pointer) = global {
+                begin_drag(px, py, pointer, grab);
+            }
+            notch_button(Window, ButtonPhase::Down, px, py);
         }
-        Input::Drag(inside) => {
+        Input::Drag(inside, state) => {
+            if state.is_some_and(|(pointer, work)| drag_to_pointer(pointer, work)) {
+                return;
+            }
             if let Some(st) = state_slot().lock().as_mut() {
                 drag_preview(Window, st, inside);
             }
         }
-        Input::Up(x, y, inside) => {
-            let (x, y) = pixels(x, y);
-            notch_button(Window, if inside { ButtonPhase::Up } else { ButtonPhase::Cancel }, x, y);
+        Input::Up(x, y, inside, state) => {
+            if let Some((pointer, work)) = state {
+                let _ = drag_to_pointer(pointer, work);
+            }
+            let was_drag = finish_drag();
+            let (px, py) = pixels(x, y);
+            notch_button(
+                Window,
+                if !was_drag && inside { ButtonPhase::Up } else { ButtonPhase::Cancel },
+                px,
+                py,
+            );
         }
         Input::Hover(x, y) => {
             let (x, y) = pixels(x, y);
@@ -354,15 +455,108 @@ pub(super) fn hide(_: Window) {
     });
 }
 
+/// Remembers where a press on the notch body started, in case it turns into a drag.
+fn begin_drag(x: i32, y: i32, pointer: (i32, i32), grab: (f32, f32)) {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return };
+    st.drag = None;
+    if !draggable(st, x, y) {
+        return;
+    }
+    st.drag = Some(NotchDrag {
+        pointer,
+        grab,
+        anchor: (0, 0),
+        moving: false,
+    });
+}
+
+/// Moves the notch with the pointer during a drag. Returns false when there is no drag yet,
+/// so a small wobble during a click still previews the press as usual.
+fn drag_to_pointer(pointer: (i32, i32), work: (i32, i32, i32, i32)) -> bool {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return false };
+    let Some(mut drag) = st.drag else { return false };
+    if !drag.past_threshold(pointer, 1.0) {
+        return false;
+    }
+    if !drag.moving {
+        // From here on the press is a move. Releasing it must not toggle the mic or mode.
+        drag.moving = true;
+        st.press_origin = None;
+        st.motion.pressed = false;
+        st.hovered_row = None;
+        st.hovered_stop = false;
+        st.hovered_hide = false;
+        start_animation(Window, st);
+    }
+    let scale = st.shared.config.read().overlay_scale.size();
+    let pts = |n: f32| (n * scale).round() as i32;
+    let size = (pts(st.motion.width()), pts(st.motion.height()));
+    drag.anchor = drag.place(pointer, work, size, pts(IDLE_H as f32));
+    st.drag = Some(drag);
+    drop(guard);
+    render_and_present(Window);
+    true
+}
+
+/// Ends a press. Returns true and saves the new position if the notch was dragged.
+fn finish_drag() -> bool {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return false };
+    let Some(drag) = st.drag.take().filter(|d| d.moving) else { return false };
+    let mut cfg = st.shared.config.write();
+    cfg.notch_anchor = Some(drag.anchor);
+    if let Err(e) = cfg.save() {
+        tracing::warn!("Could not save the notch position: {e:#}");
+    }
+    true
+}
+
+pub(super) fn present_anchored(_: Window, frame: &Pixmap, scale: f32, anchor: (i32, i32), idle_h: i32) {
+    enqueue_frame(NotchFrame { pixels: frame.clone(), bottom: false, lift: 1.0, anchor: Some((anchor, idle_h)) }, scale);
+}
+
 pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32, bottom: bool) {
+    enqueue_frame(NotchFrame { pixels: frame.clone(), bottom, lift, anchor: None }, scale);
+}
+
+fn enqueue_frame(frame: NotchFrame, scale: f32) {
     let scale = scale.max(1.0);
-    let frame = NotchFrame { pixels: frame.clone(), bottom, lift };
     if NEXT_FRAME.lock().replace((frame, scale)).is_some() {
         return; // The main thread has yet to draw the frame this one replaces.
     }
     on_main(|mtm| {
         let Some((frame, scale)) = NEXT_FRAME.lock().take() else { return };
-        let Some(screen) = pointer_screen(mtm) else { return };
+        let NotchFrame { pixels: frame, bottom, lift, anchor } = frame;
+        let Some(image) = image_from_pixmap(&frame) else { return };
+        let size = NSSize::new(frame.width() as f64 / scale as f64, frame.height() as f64 / scale as f64);
+        let screens = NSScreen::screens(mtm);
+        let Some(primary) = screens.firstObject() else { return };
+        let primary_h = primary.frame().size.height;
+        let (screen, rect) = if let Some((anchor, idle_h)) = anchor {
+            *FOLLOW_BOUNDS.lock() = None;
+            let screen = screens
+                .into_iter()
+                .find(|s| contains_top_down(appkit_rect_to_top_down(s.frame(), primary_h), anchor))
+                .unwrap_or(primary);
+            let work = appkit_rect_to_top_down(screen.visibleFrame(), primary_h);
+            let size_pts = (size.width.round() as i32, size.height.round() as i32);
+            let (x, y) = anchored_origin(work, anchor, size_pts, idle_h);
+            (screen, top_down_origin_to_appkit(x, y, size, primary_h))
+        } else {
+            let Some(screen) = pointer_screen(mtm) else { return };
+            let bounds = screen.frame();
+            let camera = screen.safeAreaInsets().top;
+            let inset = notch_inset(bounds, screen.visibleFrame(), camera, lift);
+            let mut rect = below_camera(bounds, inset, size);
+            if bottom {
+                // AppKit coordinates grow upward. Keep clear of the Dock.
+                let visible = screen.visibleFrame();
+                rect.origin.y = visible.origin.y + f64::from(FLOATING_GAP).min((visible.size.height - size.height).max(0.));
+            }
+            (screen, rect)
+        };
         DISPLAY_HZ.store(screen.maximumFramesPerSecond().clamp(30, 120) as u32, Ordering::Relaxed);
         REDUCE_MOTION.store(
             objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
@@ -371,18 +565,6 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32, bottom: 
         let backing = (screen.backingScaleFactor() as f32).max(1.0);
         if BACKING_SCALE.swap(backing.to_bits(), Ordering::Relaxed) != backing.to_bits() {
             wake();
-        }
-        let NotchFrame { pixels: frame, bottom, lift } = frame;
-        let Some(image) = image_from_pixmap(&frame) else { return };
-        let size = NSSize::new(frame.width() as f64 / scale as f64, frame.height() as f64 / scale as f64);
-        let bounds = screen.frame();
-        let camera = screen.safeAreaInsets().top;
-        let inset = notch_inset(bounds, screen.visibleFrame(), camera, lift);
-        let mut rect = below_camera(bounds, inset, size);
-        if bottom {
-            // AppKit coordinates grow upward. Keep clear of the Dock.
-            let visible = screen.visibleFrame();
-            rect.origin.y = visible.origin.y + f64::from(FLOATING_GAP).min((visible.size.height - size.height).max(0.));
         }
         UI.with_borrow(|ui| {
             if let Some((panel, _)) = ui {
@@ -557,5 +739,27 @@ mod tests {
         let size = NSSize::new(166., 26.);
         assert_eq!(below_camera(displays[1], 0., size).origin, NSPoint::new(-803., 874.));
         assert_eq!(below_camera(displays[2], 42., size).origin, NSPoint::new(637., 1732.));
+    }
+
+    #[test]
+    fn appkit_top_down_conversion_preserves_dragged_position_across_displays() {
+        let primary_h = 982.0;
+        let primary_visible = NSRect::new(NSPoint::new(0., 70.), NSSize::new(1512., 875.));
+        let work = appkit_rect_to_top_down(primary_visible, primary_h);
+        assert_eq!(work, (0, 37, 1512, 912));
+
+        let size = NSSize::new(166., 26.);
+        let back = top_down_origin_to_appkit(300, 120, size, primary_h);
+        assert_eq!(back.origin, NSPoint::new(300., 836.));
+        assert_eq!(appkit_rect_to_top_down(back, primary_h), (300, 120, 466, 146));
+
+        // Secondary display stacked above primary (AppKit y >= primary_h -> negative top-down y).
+        let upper = NSRect::new(NSPoint::new(0., 982.), NSSize::new(1440., 900.));
+        let upper_td = appkit_rect_to_top_down(upper, primary_h);
+        assert_eq!(upper_td, (0, -900, 1440, 0));
+        assert!(contains_top_down(upper_td, (500, -400)));
+        assert!(!contains_top_down(upper_td, (500, 100)));
+        let placed = top_down_origin_to_appkit(500, -860, size, primary_h);
+        assert_eq!(placed.origin, NSPoint::new(500., 1816.));
     }
 }

@@ -62,6 +62,30 @@ const MAX_EXPAND_LINES: usize = 7;
 
 
 static LENS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Last screen coordinate captured for a pointing question ("what's this thing?") or Dive Lens pin.
+static LAST_POINTER_ANCHOR: parking_lot::Mutex<Option<(i32, i32, Instant)>> =
+    parking_lot::Mutex::new(None);
+
+/// Records where the user was pointing so the next reply can open a contextual popup beside it.
+pub fn remember_pointer_question(x: i32, y: i32) {
+    *LAST_POINTER_ANCHOR.lock() = Some((x, y, Instant::now()));
+}
+
+fn take_fresh_pointer_anchor(max_age: Duration) -> Option<(i32, i32)> {
+    let mut slot = LAST_POINTER_ANCHOR.lock();
+    let (x, y, at) = (*slot)?;
+    *slot = None;
+    (at.elapsed() <= max_age).then_some((x, y))
+}
+
+#[test]
+fn pointer_anchor_is_consumed_once_and_expires_when_stale() {
+    remember_pointer_question(640, 420);
+    assert_eq!(take_fresh_pointer_anchor(Duration::from_secs(10)), Some((640, 420)));
+    assert_eq!(take_fresh_pointer_anchor(Duration::from_secs(10)), None);
+    *LAST_POINTER_ANCHOR.lock() = Some((100, 100, Instant::now() - Duration::from_secs(120)));
+    assert_eq!(take_fresh_pointer_anchor(Duration::from_secs(90)), None);
+}
 /// Whether the tray icon is up. Without it, a window hidden to the tray could not be reopened.
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
 
@@ -267,7 +291,7 @@ struct NotchWindowState {
     hovered_stop: bool,
     hovered_hide: bool,
     tracking_mouse: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     drag: Option<NotchDrag>,
     output_page: usize,
     page_timestamp: Option<Instant>,
@@ -294,16 +318,17 @@ struct NotchWindowState {
     #[cfg(unix)]
     caption: Option<Instant>,
     bubble: Option<Instant>,
+    pointer_popup: Option<Instant>,
     /// How much of an unfinished answer has been sent to the screen.
     #[cfg(unix)]
     drafted: usize,
 }
 
 /// A press on the notch body. It moves the notch once the pointer travels past a small threshold.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy, Debug)]
 struct NotchDrag {
-    /// Physical desktop point at button down and the point grabbed inside the panel.
+    /// Desktop point at button down (physical pixels on Windows, top-down points on macOS) and the point grabbed inside the panel.
     pointer: (i32, i32),
     grab: (f32, f32),
     /// Idle centre that reproduces the dragged window. Valid once `moving` is set.
@@ -311,7 +336,7 @@ struct NotchDrag {
     moving: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl NotchDrag {
     fn past_threshold(self, pointer: (i32, i32), dpi: f32) -> bool {
         let dx = pointer.0.abs_diff(self.pointer.0);
@@ -329,7 +354,7 @@ impl NotchDrag {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn notch_drag_tolerates_click_jitter_and_tracks_the_grab_across_dpi_changes() {
     let drag = NotchDrag { pointer: (300, 15), grab: (0.25, 0.5), moving: false, anchor: (0, 0) };
@@ -344,14 +369,14 @@ fn notch_drag_tolerates_click_jitter_and_tracks_the_grab_across_dpi_changes() {
 
 /// Where the user left the idle notch, or None for the edge chosen in settings.
 fn notch_anchor(st: &NotchWindowState) -> Option<(i32, i32)> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if let Some(drag) = st.drag.filter(|d| d.moving) {
             return Some(drag.anchor);
         }
         st.shared.config.read().notch_anchor
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = st;
         None
@@ -359,7 +384,7 @@ fn notch_anchor(st: &NotchWindowState) -> Option<(i32, i32)> {
 }
 
 /// Whether a press here may move the notch instead of operating one of its buttons.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn draggable(st: &NotchWindowState, x: i32, y: i32) -> bool {
     !st.shared.config.read().notch_locked
         && inside_notch(st, x, y)
@@ -371,7 +396,7 @@ fn draggable(st: &NotchWindowState, x: i32, y: i32) -> bool {
 }
 
 /// Changes a notch placement preference from the notch itself and saves it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn update_notch_config(hwnd: Window, change: impl FnOnce(&mut AppConfig)) {
     if let Some(st) = state_slot().lock().as_mut() {
         {
@@ -425,7 +450,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         hovered_stop: false,
         hovered_hide: false,
         tracking_mouse: false,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         drag: None,
         output_page: 0,
         page_timestamp: None,
@@ -449,6 +474,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         #[cfg(unix)]
         caption: None,
         bubble: None,
+        pointer_popup: None,
         #[cfg(unix)]
         drafted: 0,
     });
@@ -486,6 +512,7 @@ fn toggle_mic(hwnd: Window) {
 
 fn trigger_dive_lens_point(hwnd: Window) {
     let Some((x, y)) = buadive_cursor::cursor_pos() else { return };
+    remember_pointer_question(x, y);
     if let Some(st) = state_slot().lock().as_mut() {
         let rev = LENS_REV.fetch_add(1, Ordering::Relaxed);
         let sel = st.shared.harness.lens.append_gesture(
@@ -532,6 +559,7 @@ pub fn dismiss_output() {
         st.hovered_hide = false;
         st.expanded_row = None;
     }
+    buadive_cursor::desktop_notes::dismiss_popups();
 }
 
 fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, output_fresh: bool, cli_booting: bool) -> bool {
@@ -614,6 +642,7 @@ pub fn clear_reply_history() {
         st.draft.clear();
         st.reply_lines.clear();
     }
+    buadive_cursor::desktop_notes::dismiss_popups();
     wake();
 }
 
@@ -1221,6 +1250,22 @@ fn tick_notch_animation(hwnd: Window) {
         #[cfg(unix)]
         update_caption(st);
         let status = st.shared.harness.status();
+        if let Some(at) = status.output_updated_at {
+            if st.pointer_popup != Some(at)
+                && !status.output_quiet
+                && is_compact_output_visible(&status.output_text, Some(at), None)
+            {
+                st.pointer_popup = Some(at);
+                if let Some((ax, ay)) = take_fresh_pointer_anchor(Duration::from_secs(90)) {
+                    buadive_cursor::desktop_notes::show_pointer_popup(
+                        ax,
+                        ay,
+                        &status.output_text,
+                        overlay,
+                    );
+                }
+            }
+        }
         if st.shared.config.read().reply_bubbles {
             if let Some(at) = status.output_updated_at {
                 if st.bubble != Some(at) && !status.output_quiet {
@@ -1505,6 +1550,12 @@ fn render_and_present(hwnd: Window) {
         if let Some(anchor) = anchor {
             let idle_h = (IDLE_H as f32 * st.scale).round() as i32;
             platform::present_anchored(hwnd, &frame, anchor, idle_h);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(anchor) = anchor {
+            let idle_h = (IDLE_H as f32 * st.scale / st.backing_scale.max(1.0)).round() as i32;
+            platform::present_anchored(hwnd, &frame, st.backing_scale, anchor, idle_h);
             return;
         }
         present(hwnd, &frame, st.backing_scale, st.motion.lift.value, bottom);
@@ -3355,7 +3406,7 @@ fn panel_origin(bounds: (i32, i32, i32, i32), width: i32, inset: i32) -> (i32, i
 
 /// Idle centre that reproduces `rect`. The notch grows away from the nearer horizontal edge
 /// of `work`, so one left near the bottom of the screen expands upward.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn rect_anchor(work: (i32, i32, i32, i32), rect: (i32, i32, i32, i32), idle_h: i32) -> (i32, i32) {
     let (left, top, right, bottom) = rect;
     let half = idle_h.div_euclid(2);
@@ -3364,7 +3415,7 @@ fn rect_anchor(work: (i32, i32, i32, i32), rect: (i32, i32, i32, i32), idle_h: i
 }
 
 /// Top-left corner of a notch of `size` whose idle centre is `anchor`, kept inside `work`.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn anchored_origin(
     work: (i32, i32, i32, i32),
     anchor: (i32, i32),

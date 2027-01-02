@@ -45,6 +45,13 @@ pub fn spawn(
                     }
                 }
                 AppCommand::OpenWindow => open_window.store(true, Ordering::SeqCst),
+                AppCommand::PlaceDesktopText => {
+                    let scale = config.read().overlay_scale;
+                    buadive_cursor::desktop_notes::start_place_text(scale);
+                }
+                AppCommand::ClearDesktopText => {
+                    buadive_cursor::desktop_notes::clear_all();
+                }
             }
             crate::notch::wake();
         }

@@ -5,6 +5,7 @@ pub mod apps;
 mod caption;
 pub mod clipboard;
 pub mod cv_watch;
+pub mod desktop_notes;
 pub mod input;
 pub mod lens;
 pub mod overlay;

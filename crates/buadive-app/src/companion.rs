@@ -344,6 +344,7 @@ pub struct CompanionState {
     text_session: u64,
     selected_run_id: Option<String>,
     pending_clear_recent: Vec<CompletedRun>,
+    recent_search_edit: TextEdit,
     fresh_session: bool,
     details: bool,
     open_trace: Option<String>,
@@ -520,6 +521,7 @@ impl CompanionState {
             intro_seconds: 0.,
             selected_run_id: None,
             pending_clear_recent: Vec::new(),
+            recent_search_edit: TextEdit::new(""),
             toast: None,
             live_status: deps.harness.status(),
             voice_ui: deps.companion_voice(),
@@ -706,6 +708,7 @@ impl CompanionState {
             intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
             pending_clear_recent: Vec::new(),
+            recent_search_edit: TextEdit::new(""),
             toast: None,
             live_status: LiveStatus {
                 running: false,
@@ -1187,12 +1190,9 @@ impl CompanionState {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.installing.is_some() { return; }
         let model = self.speech_model;
-        let dll_path = std::path::Path::new(&self.cfg_snapshot.voice.transcribe_dll_path);
-        let vad_path = std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path);
         let current_runtime = self.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
             || self.voice_ui.backend_label.contains("0.6.");
-        let runtime_ready = dll_path.is_file()
-            && vad_path.is_file()
+        let runtime_ready = crate::install::runtime_ready(&self.cfg_snapshot.voice)
             && (current_runtime || !matches!(model, SpeechModel::Cohere2Nano | SpeechModel::GigaAmMultilingual));
         self.installing = Some(0);
         self.setup_error = None;
@@ -1836,9 +1836,47 @@ impl CompanionState {
     fn set_providers(&mut self, list: Vec<ProviderStatus>) -> bool {
         let held = self.selected_outdated();
         self.providers = list;
+        let model_updated = self.reconcile_live_cli_model();
         let resumed = held && !self.selected_outdated();
-        if resumed { self.prewarm_selected_provider(); }
+        if resumed || model_updated {
+            self.prewarm_selected_provider();
+        }
         resumed
+    }
+
+    /// When live CLI discovery returns the account's actual model list and the selected preset
+    /// default (e.g. `gpt-6.3-astra` on a plan without access) is absent, switch to the account's
+    /// first discovered model while never overwriting a user-entered custom model ID.
+    fn reconcile_live_cli_model(&mut self) -> bool {
+        if self.live_status.running || self.cfg_snapshot.provider.is_byok() {
+            return false;
+        }
+        let current = self.cfg_snapshot.model.trim();
+        let Some(p) = self.providers.iter().find(|p| p.kind == self.cfg_snapshot.provider) else {
+            return false;
+        };
+        if p.source != "CLI" || p.models.is_empty() {
+            return false;
+        }
+        if !current.is_empty() && p.models.iter().any(|m| m.id == current) {
+            return false;
+        }
+        let is_preset = current.is_empty()
+            || buadive_providers::discovery::fallback_models(&p.kind)
+                .iter()
+                .any(|m| m.id == current);
+        if !is_preset {
+            return false;
+        }
+        let replacement = p.models[0].id.clone();
+        self.cfg_snapshot.model = replacement.clone();
+        self.model_edit = TextEdit::new(&replacement);
+        self.cfg_snapshot.save_model();
+        if self.deps.is_some() {
+            self.commit_config(true);
+            self.reconfigure_session();
+        }
+        true
     }
 
     fn apply_recheck(&mut self, fresh: ProviderStatus) -> bool {
@@ -1976,10 +2014,91 @@ fn load_system_bengali_font() -> Option<Vec<u8>> {
     None
 }
 
+fn load_system_korean_font() -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            for rel in [
+                "Library/Fonts/PretendardVariable.ttf",
+                "Library/Fonts/Pretendard-Regular.otf",
+                "Library/Fonts/Pretendard-Regular.ttf",
+            ] {
+                let path = std::path::Path::new(&home).join(rel);
+                if let Ok(bytes) = std::fs::read(path) {
+                    if !bytes.is_empty() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            for rel in [
+                r"Microsoft\Windows\Fonts\PretendardVariable.ttf",
+                r"Microsoft\Windows\Fonts\Pretendard-Regular.otf",
+                r"Microsoft\Windows\Fonts\Pretendard-Regular.ttf",
+                r"Microsoft\Windows\Fonts\Pretendard-Medium.otf",
+                r"Microsoft\Windows\Fonts\Pretendard-Medium.ttf",
+            ] {
+                let path = std::path::Path::new(&local_app_data).join(rel);
+                if let Ok(bytes) = std::fs::read(path) {
+                    if !bytes.is_empty() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/Library/Fonts/PretendardVariable.ttf",
+        "/Library/Fonts/Pretendard-Regular.otf",
+        "/Library/Fonts/Pretendard-Regular.ttf",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/Library/Fonts/NanumGothic.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ];
+    #[cfg(windows)]
+    let candidates: &[&str] = &[
+        r"C:\Windows\Fonts\PretendardVariable.ttf",
+        r"C:\Windows\Fonts\Pretendard-Regular.otf",
+        r"C:\Windows\Fonts\Pretendard-Regular.ttf",
+        r"C:\Windows\Fonts\Pretendard-Medium.otf",
+        r"C:\Windows\Fonts\Pretendard-Medium.ttf",
+        r"C:\Windows\Fonts\malgun.ttf",
+        r"C:\Windows\Fonts\malgunbd.ttf",
+        r"C:\Windows\Fonts\gulim.ttc",
+    ];
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let candidates: &[&str] = &[
+        "/usr/share/fonts/opentype/pretendard/PretendardVariable.ttf",
+        "/usr/share/fonts/truetype/pretendard/PretendardVariable.ttf",
+        "/usr/share/fonts/opentype/pretendard/Pretendard-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansKR-Regular.otf",
+        "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
 fn companion_fonts() -> &'static [&'static [u8]] {
     static LOADED: std::sync::OnceLock<&'static [&'static [u8]]> = std::sync::OnceLock::new();
     LOADED.get_or_init(|| {
         let mut list: Vec<&'static [u8]> = vec![rune_theme_opencode::FONTS[0]];
+        if let Some(bytes) = load_system_korean_font() {
+            list.push(Box::leak(bytes.into_boxed_slice()));
+        }
         if let Some(bytes) = load_system_cjk_font() {
             list.push(Box::leak(bytes.into_boxed_slice()));
         }
@@ -2347,6 +2466,19 @@ fn apply_window_icon_from_exe() {
     }
 }
 
+#[cfg(windows)]
+fn windows_supports_acrylic_gpu() -> bool {
+    let cpu_only = std::env::var("RUNE_CPU_FIRST")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("only"));
+    if cpu_only {
+        return false;
+    }
+    let instance = rune::gpu::Instance::new(
+        rune::gpu::InstanceDescriptor::new_without_display_handle(),
+    );
+    rune::gpu::pick::pick_quiet_with_requirement(&instance, None, true, true).is_ok()
+}
+
 /// Launches the pure-Rust GPU-rendered Rune Companion App window.
 pub fn run_rune_companion(deps: Arc<AppDeps>) {
     // Rune's default fast exit ends the process via TerminateProcess/_exit without returning
@@ -2371,8 +2503,18 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         .on_key_capture(handle_key_capture)
         .on_close_request(handle_close_request);
     // Keep the workspace opaque. Only the sidebar reveals the system surface.
+    // On Windows systems without a qualifying hardware DX12 GPU (such as older pre-DX12 GPUs,
+    // Basic Display Adapter, or headless VMs), skip transparent Acrylic so Rune stays on its
+    // opaque CPU renderer instead of hitting repeated DX12/WARP surface loss (#217).
     #[cfg(windows)]
-    let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Acrylic);
+    let app = if windows_supports_acrylic_gpu() {
+        app.transparent(true).window_backdrop(rune::WindowBackdrop::Acrylic)
+    } else {
+        tracing::info!(
+            "No qualifying hardware DX12 GPU detected (or RUNE_CPU_FIRST=only); using opaque window"
+        );
+        app
+    };
     #[cfg(target_os = "linux")]
     let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Blur);
     #[cfg(target_os = "macos")]
@@ -3572,7 +3714,7 @@ mod tests {
         assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn notch_lock_and_reset_change_only_the_notch_position() {
         let mut state = CompanionState::preview_demo();
@@ -4108,6 +4250,14 @@ mod tests {
         assert!(rt.find_by_role("button", "Zaman çizelgesi").is_ok());
         assert!(rt.find_by_role("button", "Ayarlar").is_ok());
 
+        rt.try_click_by_role_in("seg-ui-language", "radio", "한국어")
+            .expect("Korean option in Controls language toggle");
+        rt.frame(0.1);
+        assert_eq!(rt.state.cfg_snapshot.ui_language, UiLanguage::Korean);
+        assert!(rt.find_by_role("button", "새 세션").is_ok());
+        assert!(rt.find_by_role("button", "타임라인").is_ok());
+        assert!(rt.find_by_role("button", "설정").is_ok());
+
         rt.try_click_by_role_in("seg-ui-language", "radio", "English")
             .expect("English option in Controls language toggle");
         rt.frame(0.1);
@@ -4115,6 +4265,58 @@ mod tests {
         assert!(rt.find_by_role("button", "New session").is_ok());
         assert!(rt.find_by_role("button", "Timeline").is_ok());
         assert!(rt.find_by_role("button", "Settings").is_ok());
+    }
+
+    #[test]
+    fn recent_activity_search_filters_titles_and_summaries_without_changing_selection() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let run = |id: &str, goal: &str, summary: Option<&str>| RunTrace {
+                run_id: id.into(),
+                success: Some(true),
+                summary: summary.map(str::to_owned),
+                ..RunTrace::new(goal, "codex", "test", "low")
+            };
+            state.runs = vec![
+                run("title", "Open YouTube", None),
+                run("summary", "Find a tutorial", Some("Found a video on YouTube.")),
+                run("selected", "Open Calculator", None),
+            ];
+            state.selected_run_id = Some("selected".into());
+            state.fresh_session = false;
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if layout::Layout::new(size).compact {
+                rt.click("mobile-recent");
+            }
+
+            rt.click_by_role("textbox", "Search recent activity");
+            rt.paste("  YOUTUBE  ");
+            rt.frame(0.1);
+            let (_, summary_y) = rt.find("run-summary").expect("summary match");
+            let (_, title_y) = rt.find("run-title").expect("title match");
+            assert!(summary_y < title_y);
+            assert!(rt.find("run-selected").is_none());
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("selected"));
+            assert_eq!(rt.state.runs.len(), 3);
+
+            rt.paste("missing");
+            rt.frame(0.1);
+            assert!(rt.find("run-summary").is_none());
+            assert!(rt.elements().iter().any(|element| {
+                element.text.as_deref() == Some("No matching runs")
+            }));
+
+            rt.click_by_role("button", "Clear search");
+            assert!(rt.state.recent_search_edit.text.is_empty());
+            assert!(rt.find("run-selected").is_some());
+
+            rt.click_by_role("textbox", "Search recent activity");
+            rt.paste("tutorial");
+            rt.frame(0.1);
+            rt.click("run-summary");
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("summary"));
+        }
     }
 
     #[test]
@@ -4266,6 +4468,10 @@ mod tests {
                 rt.click("mobile-recent");
             }
             assert!(rt.find("remove-run-active").is_none());
+            if layout::Layout::new(size).compact {
+                let (x, y) = rt.find("run-active").expect("newest run");
+                rt.wheel(x, y, -10_000.);
+            }
             rt.click("remove-run-first");
             assert!(rt.find("run-first").is_none());
             assert_eq!(rt.state.selected_run_id.as_deref(), Some("second"));
@@ -4289,5 +4495,50 @@ mod tests {
             assert!(rt.state.selected_run_id.is_none());
             assert!(rt.find("clear-recent").is_none());
         }
+    }
+
+    #[test]
+    fn live_codex_discovery_reconciles_unavailable_preset_default_model() {
+        let mut state = CompanionState::preview_demo();
+        state.live_status.running = false;
+        state.cfg_snapshot.provider = ProviderKind::Codex;
+        state.cfg_snapshot.model = "gpt-6.3-astra".into();
+        state.model_edit = TextEdit::new("gpt-6.3-astra");
+
+        let mut list = state.providers.clone();
+        let codex = list.iter_mut().find(|p| p.kind == ProviderKind::Codex).unwrap();
+        codex.source = "CLI".into();
+        codex.models = vec![buadive_providers::ModelInfo {
+            id: "gpt-5.6-luna".into(),
+            name: "GPT-5.6-Luna".into(),
+            description: String::new(),
+            supported_efforts: vec!["low".into(), "medium".into()],
+        }];
+
+        state.set_providers(list.clone());
+        assert_eq!(state.cfg_snapshot.model, "gpt-5.6-luna");
+        assert_eq!(state.model_edit.text, "gpt-5.6-luna");
+
+        // Never overwrite an explicitly typed custom model ID.
+        state.cfg_snapshot.model = "my-custom-codex-model".into();
+        state.model_edit = TextEdit::new("my-custom-codex-model");
+        state.set_providers(list);
+        assert_eq!(state.cfg_snapshot.model, "my-custom-codex-model");
+    }
+
+    #[test]
+    fn voice_settings_surface_runtime_error_until_voice_is_ready() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 1;
+        state.voice_ui.ready = false;
+        state.voice_ui.last_error = Some("Failed to load speech library: wrong architecture".into());
+        let mut rt = preview_runtime(state, (1140., 1180.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("voice-last-error").is_some());
+
+        rt.update(|s, _| s.voice_ui.ready = true);
+        rt.frame(0.3);
+        assert!(rt.find("voice-last-error").is_none());
     }
 }

@@ -1,5 +1,11 @@
 use super::*;
 
+static ICON_SEARCH: Icon = Icon {
+    name: "buadive-search",
+    view: 16.0,
+    body: r#"<circle cx="7" cy="7" r="4.25" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="m10.1 10.1 3.2 3.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
+};
+
 pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: f32) -> El {
     let lang = s.lang();
     let win_btn = |key: &'static str, ic: &'static Icon, hover_bg: Color, label: &'static str| {
@@ -199,8 +205,33 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .child(nav_item("Timeline", &ICON_TIMELINE, ActiveTab::Timeline, "nav-timeline"))
         .child(nav_item("Settings", &ICON_MODELS, ActiveTab::Models, "nav-models"));
 
-    let mut runs_list = col().w_full().gap(4.);
+    let query = s.recent_search_edit.text.trim().to_lowercase();
+    let search_label = tr(lang, "Search recent activity");
+    let search = (!s.runs.is_empty() || !s.recent_search_edit.text.is_empty()).then(|| {
+        row().key("recent-search").w_full().px(12.).pt(2.).pb(6.).child(
+            TextInput::new(&s.recent_search_edit)
+                .width(None)
+                .leading_icon(&ICON_SEARCH)
+                .leading_icon_size(13.)
+                .placeholder(search_label)
+                .label(search_label)
+                .clear_button()
+                .clear_button_label(tr(lang, "Clear search"))
+                .on_action(|s: &mut CompanionState, _| s.recent_search_edit = TextEdit::new(""))
+                .on_edit(|s: &mut CompanionState| &mut s.recent_search_edit)
+                .build(k),
+        )
+    });
+    let mut runs_list = col().key("recent-runs").w_full().gap(4.);
+    let mut has_match = false;
     for run in s.runs.iter().rev() {
+        if !query.is_empty()
+            && !run.goal.to_lowercase().contains(&query)
+            && !run.summary.as_ref().is_some_and(|summary| summary.to_lowercase().contains(&query))
+        {
+            continue;
+        }
+        has_match = true;
         let id = run.run_id.clone();
         let selected = !s.fresh_session && s.tab == ActiveTab::Timeline && s.selected_run_id.as_ref() == Some(&id);
         let count = run.command_count();
@@ -216,7 +247,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
                 .on_press(move |s: &mut CompanionState| s.remove_recent(std::slice::from_ref(&entry)))
                 .build(k).key(format!("remove-run-{id}"))
         });
-        runs_list = runs_list.child(row().w_full().items_center().child(
+        runs_list = runs_list.child(row().key(format!("recent-entry-{id}")).w_full().items_center().child(
             row().key(format!("run-{id}")).role("button").label(format!("{status} · {}", run.goal))
                 .grow(1.).shrink().min_w(0.).px(11.).py(10.).gap(10.).radius(9.)
                 .fill(if selected { text_primary().alpha(0.065) } else { Color::TRANSPARENT })
@@ -234,6 +265,17 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
                     .child(text(format!("{label}  ·  {duration}")).truncate()
                         .font(ui_style(lang, 12., 420.).lh(16.)).color(text_dim()))),
         ).children(remove));
+    }
+
+    if !has_match && !query.is_empty() {
+        runs_list = runs_list.child(
+            text(tr(lang, "No matching runs"))
+                .key("recent-no-matches")
+                .font(ui_style(lang, 12.5, 450.).lh(17.))
+                .color(text_dim())
+                .px(11.)
+                .py(10.),
+        );
     }
 
     let shortcut = if s.recording_hotkey {
@@ -306,6 +348,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .child(brand)
         .child(nav)
         .child(recent_header(s, k))
+        .children(search)
         .child(
             runs_list
                 .px(12.)

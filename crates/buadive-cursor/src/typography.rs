@@ -335,6 +335,16 @@ fn layout(
     pen
 }
 
+fn is_hangul(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}' | '\u{302E}'..='\u{302F}' |
+        '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' |
+        '\u{AC00}'..='\u{D7A3}' | '\u{D7B0}'..='\u{D7FF}' |
+        '\u{FFA0}'..='\u{FFDC}'
+    )
+}
+
 fn face_for<'a>(primary: &'a Font, ch: char) -> (&'a Font, bool) {
     if primary.lookup_glyph_index(ch) != 0 {
         return (primary, false);
@@ -352,10 +362,13 @@ fn face_for<'a>(primary: &'a Font, ch: char) -> (&'a Font, bool) {
             }
         }
     } else {
-        if let Some(fb) = chinese_fallback(semibold) {
-            if fb.lookup_glyph_index(ch) != 0 {
-                return (fb, true);
-            }
+        // fontdue also reads Hiragino Sans GB's legacy cmap, where U+B2E4 (다)
+        // collides with the GB2312 code for 蹭. Never use that mapping for Hangul.
+        if !(cfg!(target_os = "macos") && is_hangul(ch))
+            && let Some(fb) = chinese_fallback(semibold)
+            && fb.lookup_glyph_index(ch) != 0
+        {
+            return (fb, true);
         }
         if let Some(fb) = cjk_fallback(semibold) {
             if fb.lookup_glyph_index(ch) != 0 {
@@ -577,6 +590,25 @@ mod tests {
             for ch in 'א'..='ת' {
                 let (face, used_fb) = face_for(inter(bold).unwrap(), ch);
                 assert!(used_fb && face.lookup_glyph_index(ch) != 0, "{ch}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hangul_uses_the_korean_face_even_when_a_legacy_chinese_cmap_matches() {
+        for bold in [false, true] {
+            let primary = inter(bold).unwrap();
+            let korean = cjk_fallback(bold).unwrap();
+            let chinese = chinese_fallback(bold).unwrap();
+            for ch in "ㄷㅏ".chars().chain('가'..='힣') {
+                let (face, fallback) = face_for(primary, ch);
+                assert!(fallback && std::ptr::eq(face, korean), "{ch}, bold={bold}");
+                assert_ne!(face.lookup_glyph_index(ch), 0, "{ch}, bold={bold}");
+            }
+            // The actual Han characters that collided with 다 and 쪽 still use the Chinese face.
+            for ch in ['蹭', '式'] {
+                assert!(std::ptr::eq(face_for(primary, ch).0, chinese), "{ch}, bold={bold}");
             }
         }
     }

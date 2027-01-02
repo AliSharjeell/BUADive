@@ -718,48 +718,52 @@ pub fn is_reversible_early_stream_tool(tool: &str, args: &Value) -> bool {
     }
 }
 
-/// Whole labels of controls that send, publish, buy or delete.
+/// Whole labels of controls that send, publish, buy, delete, or uninstall.
 const CONSEQUENTIAL_LABELS: &[&str] = &[
     "send", "post", "publish", "comment", "submit order", "buy now", "place order", "place your order",
-    "pay", "delete", "delete permanently", "remove",
+    "pay", "delete", "delete permanently", "remove", "uninstall",
     // Polish
     "wyślij", "opublikuj", "skomentuj", "kup", "kupuję i płacę", "zamawiam", "złóż zamówienie", "zapłać",
-    "usuń", "skasuj",
+    "usuń", "skasuj", "odinstaluj",
     // Romanian, without diacritics
     "trimite", "trimiteti", "expediaza", "publica", "publicati", "posteaza", "postati", "comenteaza", "distribuie acum",
     "cumpara", "cumparati", "plateste", "platiti", "comanda", "comanda acum", "trimite comanda", "plaseaza comanda",
     "plasati comanda", "finalizeaza comanda", "finalizati comanda", "confirma comanda", "confirma plata",
-    "autorizeaza", "transfera", "sterge", "stergeti", "elimina", "eliminati",
+    "autorizeaza", "transfera", "sterge", "stergeti", "elimina", "eliminati", "dezinstaleaza", "dezinstalati",
     // German
     "senden", "absenden", "abschicken", "posten", "veröffentlichen", "kommentieren", "kaufen", "bestellen",
     "bestellung aufgeben", "bestellung bestätigen", "kauf abschließen", "kauf bestätigen", "bezahlen", "zahlen",
-    "zahlung bestätigen", "überweisen", "löschen", "entfernen",
+    "zahlung bestätigen", "überweisen", "löschen", "entfernen", "deinstallieren",
+    // Turkish
+    "kaldır", "programı kaldır",
     // Hebrew buttons use the verb ("שלח") or its noun ("שליחה")
     "שלח", "שלחי", "שלחו", "שליחה", "לשלוח", "פרסם", "פרסמי", "פרסמו", "פרסום", "הגב", "תגובה", "שתף עכשיו",
-    "מחק", "מחקי", "מחיקה", "למחוק", "הסר", "הסרה", "קנה", "קנו", "קנייה", "קניה", "לקנייה", "רכישה", "לרכישה",
+    "מחק", "מחקי", "מחיקה", "למחוק", "הסר", "הסרה", "הסר התקנה", "הסרת התקנה", "קנה", "קנו", "קנייה", "קניה", "לקנייה", "רכישה", "לרכישה",
     "רכוש", "שלם", "שלמו", "תשלום", "לתשלום", "הזמן", "הזמינו", "בצע הזמנה", "ביצוע הזמנה", "אישור הזמנה",
     "אשר הזמנה", "סיום הזמנה", "אישור תשלום", "אשר תשלום", "העבר כסף",
 ];
 
-/// The same for labels that go on: "Send message", "Kup teraz".
+/// The same for labels that go on: "Send message", "Uninstall Opensky", "Kup teraz".
 const CONSEQUENTIAL_PREFIXES: &[&str] = &[
-    "send ", "delete ", "buy ", "pay ",
+    "send ", "delete ", "buy ", "pay ", "uninstall ",
+    "remove program", "remove app", "remove account", "remove device", "remove extension",
+    "remove permanently", "remove all",
     // Polish
-    "wyślij ", "opublikuj ", "kup ", "zamawiam ", "zapłać ", "usuń ", "skasuj ",
+    "wyślij ", "opublikuj ", "kup ", "zamawiam ", "zapłać ", "usuń ", "skasuj ", "odinstaluj ",
     // Romanian, without diacritics
     "trimite ", "trimiteti ", "publica ", "posteaza ", "cumpara ", "cumparati ", "plateste ", "platiti ",
-    "sterge ", "stergeti ", "elimina ", "eliminati ",
+    "sterge ", "stergeti ", "elimina ", "eliminati ", "dezinstaleaza ", "dezinstalati ",
     // German
-    "senden ", "kaufen ", "bestellen ", "bezahlen ", "löschen ",
+    "senden ", "kaufen ", "bestellen ", "bezahlen ", "löschen ", "deinstallieren ",
     // Hebrew
     "שלח ", "שלחי ", "שלחו ", "שליחת ", "פרסם ", "פרסמו ", "פרסום תגובה", "פרסום פוסט", "מחק ", "מחיקת ",
-    "הסר ", "קנה ", "קנו ", "רכוש ", "שלם ", "שלמו ", "הזמן ", "הזמינו ", "אישור ההזמנה", "אישור התשלום",
+    "הסר ", "הסרת התקנה ", "קנה ", "קנו ", "רכוש ", "שלם ", "שלמו ", "הזמן ", "הזמינו ", "אישור ההזמנה", "אישור התשלום",
 ];
 
 /// German puts the verb last: "Nachricht senden", "Zahlungspflichtig bestellen", "Endgültig löschen".
 const CONSEQUENTIAL_SUFFIXES: &[&str] = &[
     " senden", " absenden", " abschicken", " veröffentlichen", " kaufen", " bestellen", " bezahlen", " zahlen",
-    " überweisen", " löschen",
+    " überweisen", " löschen", " deinstallieren", " uninstall",
 ];
 
 /// Whether a control with this label sends, publishes, buys or deletes something.
@@ -781,17 +785,20 @@ pub fn is_consequential_label(label: &str) -> bool {
         || CONSEQUENTIAL_SUFFIXES.iter().any(|s| low.ends_with(s))
         || buadive_core::french::is_consequential_label(label)
         || buadive_core::chinese::is_consequential_label(label)
+        || buadive_core::korean::is_consequential_label(label)
 }
 
 /// Whether Enter in a text box with this label sends a message or comment.
 pub fn is_message_field(label: &str) -> bool {
     if buadive_core::french::is_search_field(label)
         || buadive_core::chinese::is_search_field(label)
+        || buadive_core::korean::is_search_field(label)
     {
         return false;
     }
     if buadive_core::french::is_message_field(label)
         || buadive_core::chinese::is_message_field(label)
+        || buadive_core::korean::is_message_field(label)
     {
         return true;
     }
@@ -1265,5 +1272,28 @@ mod tests {
         }
         assert_eq!(actions, 400);
         assert!(!p.has_failed());
+    }
+
+    #[test]
+    fn uninstall_and_program_removal_labels_need_authorization() {
+        for label in [
+            "Uninstall",
+            "Uninstall…",
+            "Uninstall Opensky",
+            "Remove program",
+            "Remove app",
+            "Deinstallieren",
+            "App deinstallieren",
+            "Odinstaluj",
+            "Dezinstalează",
+            "הסר התקנה",
+            "Kaldır",
+            "프로그램 제거",
+        ] {
+            assert!(is_consequential_label(label), "expected consequential: {label}");
+        }
+        for safe in ["Install", "Install app", "Installed apps", "Remove filter", "Cancel"] {
+            assert!(!is_consequential_label(safe), "expected safe: {safe}");
+        }
     }
 }

@@ -38,15 +38,18 @@ def notch_left(width, w):
     return max(0, min(width - w, (width + 1) // 2 + clearance))
 
 
-notch = sys.argv[2] == "notch"
+mode = sys.argv[2]
+notch = mode == "notch"
+note = mode == "note"
+interactive = notch or note
 position = notch_position() if notch else None
 over_bar = os.getenv("BUADIVE_NOTCH_OVER_BAR") == "1"
 win = Gtk.Window(
-    type=Gtk.WindowType.TOPLEVEL if layer and layer.is_supported() else Gtk.WindowType.POPUP
+    type=Gtk.WindowType.TOPLEVEL if (layer and layer.is_supported()) or note else Gtk.WindowType.POPUP
 )
 win.set_title(sys.argv[1])
 win.set_decorated(False)
-win.set_accept_focus(False)
+win.set_accept_focus(note)
 win.set_keep_above(True)
 win.set_skip_taskbar_hint(True)
 win.set_app_paintable(True)
@@ -140,14 +143,14 @@ def frame(*_):
     win.resize(w, h)
     win.set_opacity(float(opacity))
     win.show()
-    if not notch:
+    if not interactive:
         win.input_shape_combine_region(cairo.Region())
     win.queue_draw()
     return True
 
 
 win.connect("draw", draw)
-if notch:
+if interactive:
     win.connect("notify::scale-factor", lambda widget, _: print("scale", widget.get_scale_factor()))
     print("scale", win.get_scale_factor())
     win.add_events(
@@ -155,6 +158,7 @@ if notch:
         | Gdk.EventMask.BUTTON_PRESS_MASK
         | Gdk.EventMask.BUTTON_RELEASE_MASK
         | Gdk.EventMask.LEAVE_NOTIFY_MASK
+        | (Gdk.EventMask.KEY_PRESS_MASK if note else 0)
     )
     win.connect("motion-notify-event", lambda _, e: print("hover", int(e.x), int(e.y)))
     win.connect("leave-notify-event", lambda *_: print("leave"))
@@ -170,6 +174,16 @@ if notch:
     win.connect("button-press-event", button_event)
     win.connect("button-release-event", button_event)
     win.connect("grab-broken-event", lambda *_: print("cancel"))
+    if note:
+        def key_event(_, event):
+            name = Gdk.keyval_name(event.keyval) or ""
+            text = event.string or ""
+            if text in ("\r", "\n"):
+                text = ""
+            print("key", name, text)
+            return True
+
+        win.connect("key-press-event", key_event)
     if "X11" in type(win.get_display()).__name__:
         import ctypes as c
 
