@@ -43,5 +43,6 @@ hands off the mouse and keyboard while it runs.
 | `web` | 9/10; the miss (tickmoor) passed on rerun. Median 1.70 s, mean 3.85 s per action, $1.31 |
 | `games` | 1/5: Nibbles level 1, passed in all three runs. Frozen Bubble, Nibbles 10, Pingus and Quadrapassel fail |
 | `reflex` | Click grid 516/min, aim 89 to 100 ms, moles 44/44, fruit 22 sliced and 3 dropped, breakout 10 bricks and none missed, birds 2 of 10 |
+| `driver` | Adapter v5: 84/100 held-out replies exact (98% leaving out closing-message wording), median 574 ms |
 | `engine` | Click grid 516/min, aim 68 to 114 ms, birds 10 of 10 in 1.6 s |
 | `sites` | Human Benchmark 129 ms a target (30/30), aimtrainer 305 hits, Fruit Ninja 11 points and no bomb, Snake 6 apples |

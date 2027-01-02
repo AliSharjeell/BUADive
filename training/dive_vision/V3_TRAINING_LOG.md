@@ -112,6 +112,8 @@ Two development retries used the same Off configuration. These are separate from
 
 On the desktop the model typed a city into the label "To" instead of the field, and Ctrl+A then selected the page. Labels that repeat a field's name are no longer listed, and the grammar lets text go only into edit and combo fields. **Still open:** when the field already holds another value, the model says there is no "To" on the screen. No training example refills a field.
 
+**v6: compact replies (2027-01-02), not used** · Replies were shortened to `e5="text";e7` (`!e9` asks first), and the data gained fields that already hold a value, "Change X to Y" steps and repeat searches. 3,409 steps, 2 epochs. Scored through the app on the same 100 held-out screens as v5 (same generator and seed, each in its own reply format): v6 67 exact against v5's 84; leaving out closing-message wording 80% against 98%; median 555 ms against 574 (p90 701 against 965, from shorter batches). v6 reported no destination field on hotel forms that ask "Where are you going?", marked plain clicks as needing confirmation and missed one confirmation. v5 stays. The change is on branch `experiment/compact-drive-replies`. Format and data changed together, so the cause is not isolated: a retry should change one of them.
+
 ## Entry template
 
 Date and commit · hypothesis · evidence and affected component · dataset revision and held-out families · model and projector hashes · inference settings and hardware · sample counts and error breakdown · latency distribution · decision and next test.
