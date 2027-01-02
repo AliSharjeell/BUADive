@@ -3,9 +3,12 @@ use super::typing::{TextInputEvent, build_text_input_batches};
 use super::*;
 use anyhow::{anyhow, Result};
 use std::time::Duration;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
@@ -30,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
     WM_CLOSE,
 };
+use windows::core::PWSTR;
 pub(super) fn cursor_pos() -> Option<(i32, i32)> {
     let mut saved = POINT::default();
     unsafe { GetCursorPos(&mut saved).ok().map(|()| (saved.x, saved.y)) }
@@ -938,11 +942,49 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     Ok(())
 }
 
+fn is_foreground_notepad() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(process);
+        if !ok {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        path.ends_with("\\notepad.exe")
+    }
+}
+
 /// Sends each Unicode character through SendInput in order; actual application readback remains the
 /// caller's check.
 pub fn type_unicode_text(text: &str) -> Result<()> {
     let char_count = text.chars().count();
-    let pace_ms = if char_count <= 32 { 2 } else { 1 };
+    let pace_ms = if is_foreground_notepad() {
+        25
+    } else if char_count <= 32 {
+        2
+    } else {
+        1
+    };
     for batch in build_text_input_batches(text) {
         let inputs: Vec<INPUT> = batch
             .into_iter()
