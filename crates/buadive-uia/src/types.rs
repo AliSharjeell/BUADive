@@ -344,7 +344,7 @@ impl UiSnapshot {
                 break;
             }
             let (cx, cy) = node.center();
-            let mut line = node_line(node);
+            let mut line = node_line(node, 2);
             line.push_str(&format!(" @({},{})", cx, cy));
             if !node.actions.is_empty() {
                 let tags: Vec<&str> = node.actions.iter().map(|a| a.short_tag()).collect();
@@ -382,7 +382,8 @@ impl UiSnapshot {
         );
         let shown = self.driver_nodes();
         for node in shown.iter().take(max_nodes) {
-            out.push_str(&node_line(node));
+            // The driver was trained without hints on named controls.
+            out.push_str(&node_line(node, 0));
             out.push('\n');
         }
         if shown.len() > max_nodes {
@@ -399,7 +400,9 @@ impl UiSnapshot {
 
     /// The nodes [`Self::to_driver_prompt`] lists, in its order.
     pub fn driver_nodes(&self) -> Vec<&UiNode> {
-        let mut shown: Vec<&UiNode> = self.nodes.iter().filter(|n| shows_to_driver(n)).collect();
+        let all: Vec<&UiNode> = self.nodes.iter().filter(|n| shows_to_driver(n)).collect();
+        let mut shown: Vec<&UiNode> =
+            (0..all.len()).filter(|&i| !is_label(&all, i)).map(|i| all[i]).collect();
         shown.sort_by_key(|n| layer_rank(n.layer));
         shown
     }
@@ -590,8 +593,24 @@ fn shows_to_driver(node: &UiNode) -> bool {
     }
 }
 
-/// One control as a model reads it, up to its focus mark.
-fn node_line(node: &UiNode) -> String {
+/// Text that only repeats the name of the field or box beside it. It adds nothing, and a model
+/// can take it for the field.
+fn is_label(nodes: &[&UiNode], at: usize) -> bool {
+    let plain = |s: &str| s.trim().trim_end_matches([':', '*']).trim().to_lowercase();
+    if nodes[at].role != "text" {
+        return false;
+    }
+    let name = plain(&nodes[at].name);
+    let names = |other: Option<&&UiNode>, roles: &[&str]| {
+        other.is_some_and(|n| roles.contains(&n.role.as_str()) && plain(&n.name) == name)
+    };
+    names(nodes.get(at + 1), &["edit", "combo", "chk", "rad"])
+        || names(at.checked_sub(1).and_then(|i| nodes.get(i)), &["chk", "rad"])
+}
+
+/// One control as a model reads it, up to its focus mark. Names no longer than `short` get the
+/// help text and surrounding region too.
+fn node_line(node: &UiNode, short: usize) -> String {
     let mut line = if let Some(layer) = node.layer {
         format!("[{}] {} {} ", layer.tag(), node.id, node.role)
     } else {
@@ -609,7 +628,7 @@ fn node_line(node: &UiNode) -> String {
     } else {
         line.push_str("\"\"");
     }
-    if node.name.is_empty() || node.name.chars().count() <= 2 {
+    if node.name.chars().count() <= short {
         if let Some(help) = &node.help {
             if !help.is_empty() && !help.eq_ignore_ascii_case(&node.name) {
                 line.push_str(&format!(" help=\"{}\"", truncate_str(help, 48)));
@@ -730,6 +749,28 @@ e6 combo \"Passengers\" val=\"1\" (collapsed)\n\
 e7 chk \"Direct flights only\" (unchecked)\n\
 e8 btn \"Find flights\"\n");
         assert!(snap.to_driver_prompt(2).ends_with("... (+5 more)\n"));
+    }
+
+    #[test]
+    fn labels_that_repeat_a_field_are_not_listed() {
+        let node = |id: &str, role: &str, name: &str| UiNode {
+            id: id.into(),
+            role: role.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let snap = UiSnapshot {
+            nodes: vec![
+                node("e1", "text", "To:"),
+                node("e2", "edit", "To"),
+                node("e3", "chk", "Direct flights only"),
+                node("e4", "text", "Direct flights only"),
+                node("e5", "text", "3 results"),
+            ],
+            ..Default::default()
+        };
+        let ids: Vec<&str> = snap.driver_nodes().iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["e2", "e3", "e5"]);
     }
 
     #[test]
