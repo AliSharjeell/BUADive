@@ -62,6 +62,30 @@ const MAX_EXPAND_LINES: usize = 7;
 
 
 static LENS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Last screen coordinate captured for a pointing question ("what's this thing?") or Dive Lens pin.
+static LAST_POINTER_ANCHOR: parking_lot::Mutex<Option<(i32, i32, Instant)>> =
+    parking_lot::Mutex::new(None);
+
+/// Records where the user was pointing so the next reply can open a contextual popup beside it.
+pub fn remember_pointer_question(x: i32, y: i32) {
+    *LAST_POINTER_ANCHOR.lock() = Some((x, y, Instant::now()));
+}
+
+fn take_fresh_pointer_anchor(max_age: Duration) -> Option<(i32, i32)> {
+    let mut slot = LAST_POINTER_ANCHOR.lock();
+    let (x, y, at) = (*slot)?;
+    *slot = None;
+    (at.elapsed() <= max_age).then_some((x, y))
+}
+
+#[test]
+fn pointer_anchor_is_consumed_once_and_expires_when_stale() {
+    remember_pointer_question(640, 420);
+    assert_eq!(take_fresh_pointer_anchor(Duration::from_secs(10)), Some((640, 420)));
+    assert_eq!(take_fresh_pointer_anchor(Duration::from_secs(10)), None);
+    *LAST_POINTER_ANCHOR.lock() = Some((100, 100, Instant::now() - Duration::from_secs(120)));
+    assert_eq!(take_fresh_pointer_anchor(Duration::from_secs(90)), None);
+}
 /// Whether the tray icon is up. Without it, a window hidden to the tray could not be reopened.
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
 
@@ -294,6 +318,7 @@ struct NotchWindowState {
     #[cfg(unix)]
     caption: Option<Instant>,
     bubble: Option<Instant>,
+    pointer_popup: Option<Instant>,
     /// How much of an unfinished answer has been sent to the screen.
     #[cfg(unix)]
     drafted: usize,
@@ -449,6 +474,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         #[cfg(unix)]
         caption: None,
         bubble: None,
+        pointer_popup: None,
         #[cfg(unix)]
         drafted: 0,
     });
@@ -486,6 +512,7 @@ fn toggle_mic(hwnd: Window) {
 
 fn trigger_dive_lens_point(hwnd: Window) {
     let Some((x, y)) = buadive_cursor::cursor_pos() else { return };
+    remember_pointer_question(x, y);
     if let Some(st) = state_slot().lock().as_mut() {
         let rev = LENS_REV.fetch_add(1, Ordering::Relaxed);
         let sel = st.shared.harness.lens.append_gesture(
@@ -532,6 +559,7 @@ pub fn dismiss_output() {
         st.hovered_hide = false;
         st.expanded_row = None;
     }
+    buadive_cursor::desktop_notes::dismiss_popups();
 }
 
 fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, output_fresh: bool, cli_booting: bool) -> bool {
@@ -614,6 +642,7 @@ pub fn clear_reply_history() {
         st.draft.clear();
         st.reply_lines.clear();
     }
+    buadive_cursor::desktop_notes::dismiss_popups();
     wake();
 }
 
@@ -1221,6 +1250,22 @@ fn tick_notch_animation(hwnd: Window) {
         #[cfg(unix)]
         update_caption(st);
         let status = st.shared.harness.status();
+        if let Some(at) = status.output_updated_at {
+            if st.pointer_popup != Some(at)
+                && !status.output_quiet
+                && is_compact_output_visible(&status.output_text, Some(at), None)
+            {
+                st.pointer_popup = Some(at);
+                if let Some((ax, ay)) = take_fresh_pointer_anchor(Duration::from_secs(90)) {
+                    buadive_cursor::desktop_notes::show_pointer_popup(
+                        ax,
+                        ay,
+                        &status.output_text,
+                        overlay,
+                    );
+                }
+            }
+        }
         if st.shared.config.read().reply_bubbles {
             if let Some(at) = status.output_updated_at {
                 if st.bubble != Some(at) && !status.output_quiet {

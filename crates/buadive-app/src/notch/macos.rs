@@ -26,9 +26,11 @@ const IDLE_CHECK: Duration = Duration::from_millis(1500);
 #[derive(Clone, Copy)]
 pub(super) struct Window;
 
-// Notch placement items in the menu bar menu. 1 and 2 belong to `TrayCommand`.
+// Notch placement & desktop text items in the menu bar menu. 1 and 2 belong to `TrayCommand`.
 const TRAY_LOCK_ID: usize = 3;
 const TRAY_RESET_ID: usize = 4;
+const TRAY_PLACE_TEXT_ID: usize = 5;
+const TRAY_CLEAR_TEXT_ID: usize = 6;
 
 enum Input {
     Wake,
@@ -38,6 +40,8 @@ enum Input {
     ToggleMode,
     ToggleLock,
     ResetPosition,
+    PlaceDesktopText,
+    ClearDesktopText,
     Hover(f64, f64),
     Leave,
     Down(f64, f64, Option<(i32, i32)>, (f32, f32)),
@@ -237,6 +241,8 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
         .tooltip(tr(lang, "BUA Dive · Click to toggle the mic · Right-click to open or quit"))
         .menu(vec![
             TrayItem::action(TrayCommand::Open.id().to_string(), tr(lang, "Open BUA Dive")),
+            TrayItem::action(TRAY_PLACE_TEXT_ID.to_string(), tr(lang, "Place desktop text")),
+            TrayItem::action(TRAY_CLEAR_TEXT_ID.to_string(), tr(lang, "Clear desktop text")),
             TrayItem::action(TRAY_LOCK_ID.to_string(), tr(lang, "Lock notch position")),
             TrayItem::action(TRAY_RESET_ID.to_string(), tr(lang, "Reset notch position")),
             TrayItem::action(TrayCommand::Quit.id().to_string(), tr(lang, "Quit BUA Dive")),
@@ -244,6 +250,8 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => send(Input::Toggle),
         TrayEvent::Menu(id) => match id.parse::<usize>().ok() {
+            Some(TRAY_PLACE_TEXT_ID) => send(Input::PlaceDesktopText),
+            Some(TRAY_CLEAR_TEXT_ID) => send(Input::ClearDesktopText),
             Some(TRAY_LOCK_ID) => send(Input::ToggleLock),
             Some(TRAY_RESET_ID) => send(Input::ResetPosition),
             Some(cmd_id) => {
@@ -354,6 +362,16 @@ fn handle(input: Input) {
         }
         Input::ResetPosition => {
             update_notch_config(Window, |cfg| cfg.notch_anchor = None);
+        }
+        Input::PlaceDesktopText => {
+            let scale = state_slot()
+                .lock()
+                .as_ref()
+                .map_or_else(Default::default, |st| st.shared.config.read().overlay_scale);
+            buadive_cursor::desktop_notes::start_place_text(scale);
+        }
+        Input::ClearDesktopText => {
+            buadive_cursor::desktop_notes::clear_all();
         }
         Input::Wake => {
             if let Some(st) = state_slot().lock().as_mut() {

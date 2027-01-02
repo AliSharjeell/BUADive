@@ -22,6 +22,7 @@ fn overlay_slider(k: &Kit, lang: UiLanguage, key: &'static str, label: &'static 
                     let scale = s.cfg_snapshot.overlay_scale;
                     deps.config.write().overlay_scale = scale;
                     buadive_cursor::bubbles::resize(scale);
+                    buadive_cursor::desktop_notes::resize(scale);
                     crate::notch::wake();
                     if done {
                         s.toast = deps.config.read().save().err().map(|e| i18n::save_error(s.lang(), e));
@@ -187,6 +188,50 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     crate::notch::wake();
                 }, k,
             ))
+            .child(
+                line()
+                    .child(
+                        label_column()
+                            .gap(2.0)
+                            .child(
+                                text(tr(lang, "Place desktop text"))
+                                    .font(ui_style(lang, 13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text(tr(lang, "Click anywhere on your desktop to pin draggable text with color and size controls."))
+                                    .font(ui_style(lang, 11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .items_center()
+                            .child(
+                                Button::new(tr(lang, "Place text"))
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut CompanionState| {
+                                        let scale = s.cfg_snapshot.overlay_scale;
+                                        buadive_cursor::desktop_notes::start_place_text(scale);
+                                    })
+                                    .build(k)
+                                    .key("btn-place-desktop-text"),
+                            )
+                            .child(
+                                Button::new(tr(lang, "Clear"))
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|_: &mut CompanionState| {
+                                        buadive_cursor::desktop_notes::clear_all();
+                                    })
+                                    .build(k)
+                                    .key("btn-clear-desktop-text"),
+                            ),
+                    ),
+            )
             .children(cfg!(unix).then(|| toggle_row(
                 tr(lang, "Answers on screen"),
                 tr(lang, "Show replies on the display with your pointer instead of in the notch. Replies follow the pointer between displays. Skip confirmations of visible actions. Esc hides the reply."),

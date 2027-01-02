@@ -242,6 +242,8 @@ fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> 
         AppCommand::StopSpeaking => "Stopped reading aloud.",
         AppCommand::ShowNotch => "The notch is visible.",
         AppCommand::OpenWindow => "Opened the BUA Dive window.",
+        AppCommand::PlaceDesktopText => "Started desktop text placement. Click anywhere to pin text.",
+        AppCommand::ClearDesktopText => "Cleared desktop text and popups.",
     })
 }
 
