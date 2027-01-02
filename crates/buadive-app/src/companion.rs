@@ -3235,6 +3235,15 @@ mod tests {
         rt.frame(0.1);
         rt.try_click("language-picker-trigger").expect("Controls language picker trigger");
         rt.frame(0.1);
+        // Every offered interface language is in the dropdown, English included.
+        for (code, name) in [("en", "English"), ("zh-CN", "简体中文"), ("bn", "বাংলা"), ("tr", "Türkçe")] {
+            assert!(
+                rt.find_all_by_role("option", name).len() == 1,
+                "expected exactly one {code} ({name}) option in the language picker"
+            );
+            assert_eq!(UiLanguage::from_code(code).map(|l| l.native_name()), Some(name));
+        }
+        assert_eq!(UiLanguage::ALL.len(), 4);
         rt.try_click_by_role("option", "বাংলা")
             .expect("Bengali option in Controls language picker");
         rt.frame(0.1);
