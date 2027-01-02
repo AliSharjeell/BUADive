@@ -3201,7 +3201,7 @@ mod tests {
             s.settings_page = 2;
         });
         rt.frame(0.1);
-        assert!(rt.find("seg-ui-language").is_some());
+        assert!(rt.find("language-picker-trigger").is_some());
         assert!(rt.find_by_role("button", "新建会话").is_ok());
         assert!(rt.find_by_role("button", "时间线").is_ok());
         assert!(rt.find_by_role("button", "设置").is_ok());
@@ -3228,24 +3228,30 @@ mod tests {
             s.settings_page = 2;
         });
         rt.frame(0.1);
-        rt.try_click_by_role_in("seg-ui-language", "radio", "বাংলা")
-            .expect("Bengali option in Controls language toggle");
+        rt.try_click("language-picker-trigger").expect("Controls language picker trigger");
+        rt.frame(0.1);
+        rt.try_click_by_role("option", "বাংলা")
+            .expect("Bengali option in Controls language picker");
         rt.frame(0.1);
         assert_eq!(rt.state.cfg_snapshot.ui_language, UiLanguage::Bengali);
         assert!(rt.find_by_role("button", "নতুন সেশন").is_ok());
         assert!(rt.find_by_role("button", "টাইমলাইন").is_ok());
         assert!(rt.find_by_role("button", "সেটিংস").is_ok());
 
-        rt.try_click_by_role_in("seg-ui-language", "radio", "Türkçe")
-            .expect("Turkish option in Controls language toggle");
+        rt.try_click("language-picker-trigger").expect("Controls language picker trigger");
+        rt.frame(0.1);
+        rt.try_click_by_role("option", "Türkçe")
+            .expect("Turkish option in Controls language picker");
         rt.frame(0.1);
         assert_eq!(rt.state.cfg_snapshot.ui_language, UiLanguage::Turkish);
         assert!(rt.find_by_role("button", "Yeni oturum").is_ok());
         assert!(rt.find_by_role("button", "Zaman çizelgesi").is_ok());
         assert!(rt.find_by_role("button", "Ayarlar").is_ok());
 
-        rt.try_click_by_role_in("seg-ui-language", "radio", "English")
-            .expect("English option in Controls language toggle");
+        rt.try_click("language-picker-trigger").expect("Controls language picker trigger");
+        rt.frame(0.1);
+        rt.try_click_by_role("option", "English")
+            .expect("English option in Controls language picker");
         rt.frame(0.1);
         assert_eq!(rt.state.cfg_snapshot.ui_language, UiLanguage::English);
         assert!(rt.find_by_role("button", "New session").is_ok());
