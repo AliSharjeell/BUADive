@@ -730,6 +730,10 @@ mod tests {
         s.chars().any(|c| matches!(c as u32, 0x0980..=0x09FF))
     }
 
+    fn has_hangul(s: &str) -> bool {
+        s.chars().any(|c| matches!(c as u32, 0xAC00..=0xD7A3))
+    }
+
     #[test]
     fn english_returns_input_verbatim() {
         for key in [
@@ -872,8 +876,57 @@ mod tests {
         for key in keys {
             assert!(has_han(tr(UiLanguage::ChineseSimplified, key)), "missing Chinese translation for {key:?}");
             assert!(has_bengali(tr(UiLanguage::Bengali, key)), "missing Bengali translation for {key:?}");
+            assert!(has_hangul(tr(UiLanguage::Korean, key)), "missing Korean translation for {key:?}");
             assert_ne!(tr(UiLanguage::Turkish, key), key, "missing Turkish translation for {key:?}");
         }
+    }
+
+    #[test]
+    fn korean_translates_core_ui_strings_with_hangul_characters() {
+        let keys = [
+            "New session",
+            "Timeline",
+            "Settings",
+            "Recent activity",
+            "Ultra-fast",
+            "Voice",
+            "Feedback / Complaints",
+            "Get started",
+            "Set up voice input",
+            "Skip setup",
+            "Open BUA Dive",
+            "Language",
+            "Model",
+            "Controls",
+            "Providers",
+            "Updates",
+            "Permissions",
+            "Window and startup",
+            "Notch style",
+            "Task execution",
+            "Permissions and network",
+            "Voice and memory",
+            "Confirm action",
+            "Bypass all",
+            "Allow",
+            "Deny",
+            "Hide",
+            "Stop",
+            "Planning the next step",
+            "What can I do for you?",
+            "Describe a task…",
+        ];
+        for key in keys {
+            let translated = tr(UiLanguage::Korean, key);
+            assert!(!translated.is_empty(), "empty translation for {key:?}");
+            assert_ne!(translated, key, "missing Korean translation for {key:?}");
+            assert!(
+                has_hangul(translated),
+                "expected Hangul characters in translation for {key:?}: {translated:?}"
+            );
+        }
+        assert_eq!(tr(UiLanguage::Korean, "Handoff"), "핸드오프");
+        assert_eq!(tr(UiLanguage::Korean, "Bypass all"), "모두 건너뛰기");
     }
 
     #[test]
@@ -894,6 +947,7 @@ mod tests {
         assert_eq!(commands_count(UiLanguage::English, 3), "3 commands");
         assert_eq!(commands_count(UiLanguage::ChineseSimplified, 3), "3 条指令");
         assert_eq!(commands_count(UiLanguage::Bengali, 3), "3 টি কমান্ড");
+        assert_eq!(commands_count(UiLanguage::Korean, 3), "명령 3개");
 
         assert_eq!(
             restored_run_note(UiLanguage::English, 1),

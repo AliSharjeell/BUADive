@@ -210,6 +210,9 @@ pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
     if let Some(cmds) = crate::chinese::app_commands(raw) {
         return Some(cmds);
     }
+    if let Some(cmds) = crate::korean::app_commands(raw) {
+        return Some(cmds);
+    }
     if let Some(cmds) = crate::russian::app_commands(raw) {
         return Some(cmds);
     }
@@ -220,7 +223,10 @@ pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
 /// Whether unfinished speech could still turn out to be only app commands. Until that is settled
 /// it must not start a task, and "stop listening" must not act before "... to music" is heard.
 pub fn may_become(raw: &str) -> bool {
-    if crate::chinese::may_become_app_command(raw) || crate::russian::may_become_app_command(raw) {
+    if crate::chinese::may_become_app_command(raw)
+        || crate::korean::may_become_app_command(raw)
+        || crate::russian::may_become_app_command(raw)
+    {
         return true;
     }
     let scan = scan(raw);

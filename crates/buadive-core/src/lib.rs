@@ -18,7 +18,7 @@ pub use config::{
     ProviderKind, ReasoningEffort, SpeechModel, SpeechOutput, SttBackend, UiLanguage, VoiceConfig,
     VoiceFeedbackMode,
 };
-pub use languages::{arabic, bengali, chinese, french, hebrew, indonesian, romanian, russian, turkish};
+pub use languages::{arabic, bengali, chinese, french, hebrew, indonesian, korean, romanian, russian, turkish};
 pub use memory::{MemoryHit, MemoryStore, RecentVisit};
 pub use network::{
     detect_quota_or_rate_limit, diagnose_provider_error, diagnose_slow_turn, FailureDiagnosis,
@@ -45,6 +45,7 @@ pub fn to_english(raw: &str) -> Option<String> {
         .or_else(|| indonesian::command(raw).map(Into::into))
         .or_else(|| romanian::interpret(raw))
         .or_else(|| french::interpret(raw))
+        .or_else(|| korean::interpret(raw))
 }
 
 #[cfg(target_os = "linux")]

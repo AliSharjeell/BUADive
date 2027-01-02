@@ -1975,10 +1975,91 @@ fn load_system_bengali_font() -> Option<Vec<u8>> {
     None
 }
 
+fn load_system_korean_font() -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            for rel in [
+                "Library/Fonts/PretendardVariable.ttf",
+                "Library/Fonts/Pretendard-Regular.otf",
+                "Library/Fonts/Pretendard-Regular.ttf",
+            ] {
+                let path = std::path::Path::new(&home).join(rel);
+                if let Ok(bytes) = std::fs::read(path) {
+                    if !bytes.is_empty() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            for rel in [
+                r"Microsoft\Windows\Fonts\PretendardVariable.ttf",
+                r"Microsoft\Windows\Fonts\Pretendard-Regular.otf",
+                r"Microsoft\Windows\Fonts\Pretendard-Regular.ttf",
+                r"Microsoft\Windows\Fonts\Pretendard-Medium.otf",
+                r"Microsoft\Windows\Fonts\Pretendard-Medium.ttf",
+            ] {
+                let path = std::path::Path::new(&local_app_data).join(rel);
+                if let Ok(bytes) = std::fs::read(path) {
+                    if !bytes.is_empty() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/Library/Fonts/PretendardVariable.ttf",
+        "/Library/Fonts/Pretendard-Regular.otf",
+        "/Library/Fonts/Pretendard-Regular.ttf",
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/Library/Fonts/NanumGothic.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ];
+    #[cfg(windows)]
+    let candidates: &[&str] = &[
+        r"C:\Windows\Fonts\PretendardVariable.ttf",
+        r"C:\Windows\Fonts\Pretendard-Regular.otf",
+        r"C:\Windows\Fonts\Pretendard-Regular.ttf",
+        r"C:\Windows\Fonts\Pretendard-Medium.otf",
+        r"C:\Windows\Fonts\Pretendard-Medium.ttf",
+        r"C:\Windows\Fonts\malgun.ttf",
+        r"C:\Windows\Fonts\malgunbd.ttf",
+        r"C:\Windows\Fonts\gulim.ttc",
+    ];
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let candidates: &[&str] = &[
+        "/usr/share/fonts/opentype/pretendard/PretendardVariable.ttf",
+        "/usr/share/fonts/truetype/pretendard/PretendardVariable.ttf",
+        "/usr/share/fonts/opentype/pretendard/Pretendard-Regular.otf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansKR-Regular.otf",
+        "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
 fn companion_fonts() -> &'static [&'static [u8]] {
     static LOADED: std::sync::OnceLock<&'static [&'static [u8]]> = std::sync::OnceLock::new();
     LOADED.get_or_init(|| {
         let mut list: Vec<&'static [u8]> = vec![rune_theme_opencode::FONTS[0]];
+        if let Some(bytes) = load_system_korean_font() {
+            list.push(Box::leak(bytes.into_boxed_slice()));
+        }
         if let Some(bytes) = load_system_cjk_font() {
             list.push(Box::leak(bytes.into_boxed_slice()));
         }
@@ -4087,6 +4168,14 @@ mod tests {
         assert!(rt.find_by_role("button", "Yeni oturum").is_ok());
         assert!(rt.find_by_role("button", "Zaman çizelgesi").is_ok());
         assert!(rt.find_by_role("button", "Ayarlar").is_ok());
+
+        rt.try_click_by_role_in("seg-ui-language", "radio", "한국어")
+            .expect("Korean option in Controls language toggle");
+        rt.frame(0.1);
+        assert_eq!(rt.state.cfg_snapshot.ui_language, UiLanguage::Korean);
+        assert!(rt.find_by_role("button", "새 세션").is_ok());
+        assert!(rt.find_by_role("button", "타임라인").is_ok());
+        assert!(rt.find_by_role("button", "설정").is_ok());
 
         rt.try_click_by_role_in("seg-ui-language", "radio", "English")
             .expect("English option in Controls language toggle");
