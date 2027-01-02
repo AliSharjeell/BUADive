@@ -79,6 +79,22 @@ pub struct WarmCodexClient {
     contexts: Arc<std::sync::Mutex<HashMap<String, ContextFill>>>,
     /// Models that refused reasoning effort "none".
     refused_none: std::sync::Mutex<HashSet<String>>,
+    /// Backoff before a single retry on transient 429/burst rate limits.
+    rate_limit_retry_delay: Duration,
+}
+
+fn disable_builtin_coding_tools(config: &mut Value) {
+    for key in [
+        "features.shell_tool",
+        "features.unified_exec",
+        "features.multi_agent",
+        "features.multi_agent_v2",
+        "features.js_repl",
+        "features.apply_patch_freeform",
+    ] {
+        config[key] = json!(false);
+    }
+    config["web_search"] = json!("disabled");
 }
 
 fn isolated_thread_config(config: &Value, skills: &Value) -> Result<Value> {
@@ -424,6 +440,7 @@ impl WarmCodexClient {
             thread_models,
             contexts,
             refused_none: Default::default(),
+            rate_limit_retry_delay: Duration::from_millis(1500),
         };
 
         client
@@ -550,17 +567,28 @@ impl WarmCodexClient {
             params["config"] = isolated_thread_config(&config, &skills)?;
             if self.answer_only {
                 params["baseInstructions"] = json!(system_prompt);
-                for key in ["features.shell_tool", "features.unified_exec", "features.multi_agent",
-                    "features.multi_agent_v2", "features.js_repl", "features.apply_patch_freeform"] {
-                    params["config"][key] = json!(false);
-                }
-                params["config"]["web_search"] = json!("disabled");
             }
         }
-        let resp = self
-            .request("thread/start", params, Duration::from_secs(20))
+        disable_builtin_coding_tools(&mut params["config"]);
+        let resp = match self
+            .request("thread/start", params.clone(), Duration::from_secs(20))
             .await
-            .context("Codex thread/start failed")?;
+        {
+            Ok(resp) => resp,
+            Err(first_err) if !self.isolated => {
+                tracing::debug!(
+                    "Codex thread/start with disabled coding tools failed ({first_err:#}); retrying minimal config"
+                );
+                params["config"] = json!({
+                    "notify": [],
+                    "mcp_servers": {}
+                });
+                self.request("thread/start", params, Duration::from_secs(20))
+                    .await
+                    .context("Codex thread/start failed")?
+            }
+            Err(err) => return Err(err).context("Codex thread/start failed"),
+        };
         let tid = resp
             .pointer("/thread/id")
             .and_then(|v| v.as_str())
@@ -651,6 +679,8 @@ impl WarmCodexClient {
         }
 
         let mut attempts = 0usize;
+        let mut drop_fast_tier = false;
+        let mut rate_limit_retried = false;
         loop {
             attempts += 1;
             let model_changed = {
@@ -706,7 +736,8 @@ impl WarmCodexClient {
 
             // Ask the same account's app-server, not a global or cached discovery result.
             // Older servers may not implement model/list; keep ordinary Fast in that case.
-            let ultrafast = req.codex_fast
+            let effective_fast = req.codex_fast && !drop_fast_tier;
+            let ultrafast = effective_fast
                 && self.prefer_ultrafast
                 && self
                     .request(
@@ -762,7 +793,7 @@ impl WarmCodexClient {
             if !clean_model.is_empty() && clean_model != "default" {
                 turn_params["model"] = json!(clean_model);
             }
-            apply_codex_fast(&mut turn_params, req.codex_fast, ultrafast);
+            apply_codex_fast(&mut turn_params, effective_fast, ultrafast);
 
             let start_res = self
                 .request("turn/start", turn_params, Duration::from_secs(15))
@@ -783,10 +814,23 @@ impl WarmCodexClient {
                     self.active_turn.lock().await.take();
                     self.turn_done_notify.notify_waiters();
                     let _ = collector.await;
-                    self.note_refused_none(&clean_model, effort, &format!("{err:#}"));
-                    if attempts < 2 {
+                    let err_str = format!("{err:#}");
+                    let refused = self.note_refused_none(&clean_model, effort, &err_str);
+                    if !rate_limit_retried && is_transient_codex_rate_limit(&err_str) {
+                        rate_limit_retried = true;
+                        if effective_fast {
+                            drop_fast_tier = true;
+                        }
+                        force_new_thread = false;
                         tracing::warn!(
-                            "Codex turn/start failed on attempt 1 ({err:#}); rotating to fresh thread"
+                            "Codex turn/start hit transient rate limit ({err_str}); retrying once on same thread (drop_fast={drop_fast_tier})"
+                        );
+                        tokio::time::sleep(self.rate_limit_retry_delay).await;
+                        continue;
+                    }
+                    if attempts < 2 && (refused || is_retryable_thread_error(&err_str)) {
+                        tracing::warn!(
+                            "Codex turn/start failed on attempt 1 ({err_str}); rotating to fresh thread"
                         );
                         force_new_thread = true;
                         continue;
@@ -795,12 +839,17 @@ impl WarmCodexClient {
                 }
             }
 
+            let complex_prompt = req.prompt.contains("BLENDER WORKSPACE")
+                || req.prompt.contains("[APP GUIDE: BLENDER]")
+                || req.prompt.contains("[APP GUIDE: MS PAINT]")
+                || req.prompt.contains("draw_strokes");
             let turn_timeout = if matches!(req.effort, ReasoningEffort::None | ReasoningEffort::Low)
                 && req.images.is_empty()
+                && !complex_prompt
             {
-                Duration::from_secs(24)
-            } else {
                 Duration::from_secs(45)
+            } else {
+                Duration::from_secs(90)
             };
             let wait_res = tokio::time::timeout(turn_timeout, done_rx).await;
             let done = match wait_res {
@@ -841,6 +890,18 @@ impl WarmCodexClient {
                     .error
                     .unwrap_or_else(|| "Codex turn failed without output".into());
                 let refused = self.note_refused_none(&clean_model, effort, &emsg);
+                if !rate_limit_retried && is_transient_codex_rate_limit(&emsg) {
+                    rate_limit_retried = true;
+                    if effective_fast {
+                        drop_fast_tier = true;
+                    }
+                    force_new_thread = false;
+                    tracing::warn!(
+                        "Codex turn hit transient rate limit ({emsg}); retrying once on same thread (drop_fast={drop_fast_tier})"
+                    );
+                    tokio::time::sleep(self.rate_limit_retry_delay).await;
+                    continue;
+                }
                 if attempts < 2 && (refused || is_retryable_thread_error(&emsg)) {
                     force_new_thread = true;
                     continue;
@@ -857,11 +918,19 @@ impl WarmCodexClient {
         }
     }
 
-    /// GPT-6.2 Sol has no "none" level and fails the turn instead of using its lowest, so
+    /// Some Codex models have no "none" level and fail the turn instead of using their lowest, so
     /// remember the refusal and send that model "low" from then on.
     fn note_refused_none(&self, model: &str, effort: ReasoningEffort, error: &str) -> bool {
+        let low = error.to_ascii_lowercase();
         let refused = effort == ReasoningEffort::None
-            && (error.contains("'none' is not supported") || error.contains("reasoning.effort"));
+            && (low.contains("'none' is not supported")
+                || low.contains("\"none\" is not supported")
+                || low.contains("reasoning.effort")
+                || (low.contains("effort")
+                    && low.contains("none")
+                    && (low.contains("unsupported")
+                        || low.contains("not supported")
+                        || low.contains("invalid"))));
         if refused {
             if let Ok(mut models) = self.refused_none.lock() {
                 models.insert(model.to_string());
@@ -999,6 +1068,39 @@ fn is_retryable_thread_error(msg: &str) -> bool {
         || low.contains("busy")
         || low.contains("interrupted")
         || low.contains("thread not found")
+}
+
+fn is_transient_codex_rate_limit(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    let hard_quota = [
+        "usage limit",
+        "hit your usage",
+        "quota reached",
+        "quota exceeded",
+        "quota exhausted",
+        "insufficient_quota",
+        "daily limit",
+        "weekly limit",
+        "billing hard limit",
+        "out of credits",
+        "credit balance",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+    if hard_quota {
+        return false;
+    }
+    [
+        "429",
+        "too many requests",
+        "rate limit",
+        "rate_limit_exceeded",
+        "overloaded",
+        "service unavailable",
+        "server_error",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
 }
 
 #[cfg(test)]
@@ -1196,6 +1298,127 @@ for line in sys.stdin:
         let reply = build_server_request_reply(&json!(7), "item/commandExecution/requestApproval");
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["result"]["decision"], "decline");
+    }
+
+    #[tokio::test]
+    async fn codex_disables_builtin_coding_tools_and_keeps_same_thread_across_followups() -> Result<()> {
+        let server = r#"
+import json, sys
+threads = 0
+thread_cfg = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params = msg['method'], msg.get('params', {})
+    reply = {'id': msg['id'], 'result': {}}
+    if method == 'thread/start':
+        threads += 1
+        thread_cfg = params.get('config', {})
+        reply['result'] = {'thread': {'id': f't{threads}'}}
+    elif method == 'turn/start':
+        turn = {'id': str(msg['id']), 'status': 'completed'}
+        reply['result'] = {'turn': turn}
+        print(json.dumps(reply), flush=True)
+        print(json.dumps({'method': 'turn/started', 'params': {'threadId': params['threadId'], 'turn': {'id': turn['id']}}}))
+        item = {'type': 'agentMessage', 'text': json.dumps({
+            'thread': params['threadId'],
+            'shell': thread_cfg.get('features.shell_tool'),
+            'web': thread_cfg.get('web_search'),
+        })}
+        print(json.dumps({'method': 'item/completed', 'params': {'threadId': params['threadId'], 'turnId': turn['id'], 'item': item}}))
+        print(json.dumps({'method': 'turn/completed', 'params': {'threadId': params['threadId'], 'turn': turn}}), flush=True)
+        continue
+    print(json.dumps(reply), flush=True)
+"#;
+        let child = tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .args(["-I", "-c", server])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let client = WarmCodexClient::connect_child(child, std::env::temp_dir()).await?;
+        let make_req = |prompt: &str, new_session: bool| TurnRequest {
+            system_prompt: "SYS".into(),
+            prompt: prompt.into(),
+            images: vec![],
+            model: "gpt-5.6-luna".into(),
+            effort: ReasoningEffort::Low,
+            codex_fast: false,
+            new_session,
+        };
+        let first: Value = serde_json::from_str(&client.send_turn(&make_req("open blender", true), None).await?.raw_text)?;
+        assert_eq!(first["thread"], "t1");
+        assert_eq!(first["shell"], false);
+        assert_eq!(first["web"], "disabled");
+
+        let second: Value = serde_json::from_str(&client.send_turn(&make_req("now build a house", false), None).await?.raw_text)?;
+        assert_eq!(second["thread"], "t1", "follow-up turn must continue the existing Codex thread");
+        client.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_rate_limit_retries_without_fast_tier_on_same_thread_and_hard_quota_fails_fast() -> Result<()> {
+        let server = r#"
+import json, sys
+threads = 0
+turns = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params = msg['method'], msg.get('params', {})
+    reply = {'id': msg['id'], 'result': {}}
+    if method == 'thread/start':
+        threads += 1
+        reply['result'] = {'thread': {'id': f't{threads}'}}
+    elif method == 'turn/start':
+        turns += 1
+        turn = {'id': str(msg['id']), 'status': 'completed'}
+        prompt = params['input'][-1]['text']
+        if prompt == 'quota':
+            turn = {'id': turn['id'], 'status': 'failed', 'error': {'message': 'You have hit your usage limit. Resets in 3h.'}}
+        elif turns == 1 and params.get('serviceTierForTurn') == 'priority':
+            turn = {'id': turn['id'], 'status': 'failed', 'error': {'message': 'HTTP 429 Too Many Requests: rate limit exceeded'}}
+        reply['result'] = {'turn': turn}
+        print(json.dumps(reply), flush=True)
+        print(json.dumps({'method': 'turn/started', 'params': {'threadId': params['threadId'], 'turn': {'id': turn['id']}}}))
+        if turn['status'] == 'completed':
+            item = {'type': 'agentMessage', 'text': json.dumps({
+                'turns': turns,
+                'thread': params['threadId'],
+                'tier': params.get('serviceTierForTurn'),
+            })}
+            print(json.dumps({'method': 'item/completed', 'params': {'threadId': params['threadId'], 'turnId': turn['id'], 'item': item}}))
+        print(json.dumps({'method': 'turn/completed', 'params': {'threadId': params['threadId'], 'turn': turn}}), flush=True)
+        continue
+    print(json.dumps(reply), flush=True)
+"#;
+        let child = tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .args(["-I", "-c", server])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut client = WarmCodexClient::connect_child(child, std::env::temp_dir()).await?;
+        client.rate_limit_retry_delay = Duration::from_millis(10);
+
+        let fast_req = TurnRequest {
+            system_prompt: "SYS".into(),
+            prompt: "click submit".into(),
+            images: vec![],
+            model: "gpt-5.6-luna".into(),
+            effort: ReasoningEffort::Low,
+            codex_fast: true,
+            new_session: true,
+        };
+        let res: Value = serde_json::from_str(&client.send_turn(&fast_req, None).await?.raw_text)?;
+        assert_eq!(res["turns"], 2);
+        assert_eq!(res["thread"], "t1", "transient 429 retry must keep the same thread");
+        assert!(res["tier"].is_null(), "transient 429 retry must drop priority tier");
+
+        let quota_req = TurnRequest { prompt: "quota".into(), new_session: false, ..fast_req };
+        let err = client.send_turn(&quota_req, None).await.unwrap_err().to_string();
+        assert!(err.contains("usage limit"), "{err}");
+        client.shutdown().await;
+        Ok(())
     }
 }
 

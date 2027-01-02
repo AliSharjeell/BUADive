@@ -72,12 +72,13 @@ pub async fn check_version(kind: &ProviderKind, path: &Path) -> CliVersion {
 async fn read_version(kind: &ProviderKind, path: &Path) -> Option<(String, Version)> {
     let mut cmd = spawn_cli_command(path, &["--version"]);
     cmd.current_dir(std::env::temp_dir()).env_clear().envs(account_env(kind, None).ok()?)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output()).await.ok()?.ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(12), cmd.output()).await.ok()?.ok()?;
     if !out.status.success() { return None; }
     parse_version(&String::from_utf8_lossy(&out.stdout))
+        .or_else(|| parse_version(&String::from_utf8_lossy(&out.stderr)))
 }
 
 /// The command that updates this copy, based on where it was installed from.

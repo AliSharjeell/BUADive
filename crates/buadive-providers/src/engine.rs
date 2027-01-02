@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, Notify};
 
 /// How long a readiness check may take.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(18);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Unified multi-subscription BYOS + BYOK provider engine with persistent warm sessions across
 /// Antigravity/Cursor/Grok/Kiro/OpenCode (ACP), Codex (`app-server`), Claude (`stream-json`),
@@ -564,6 +564,12 @@ impl ProviderEngine {
                     Err(first_err) => {
                         if !client.is_alive().await {
                             self.warm_codex.lock().await.remove(&self.account);
+                            // An expired prompt already consumed its time budget; replaying it on a
+                            // fresh thread burns extra rate-limit quota and drops session context.
+                            let err_str = first_err.to_string();
+                            if err_str.contains("took more than") || err_str.contains("timed out") {
+                                return Err(first_err);
+                            }
                             if let Ok(fresh) = self.get_or_connect_codex().await {
                                 let mut retry_req = req.clone();
                                 retry_req.new_session = true;

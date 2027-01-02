@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use buadive_core::ProviderKind;
 use buadive_cursor::AppCatalog;
 use buadive_providers::{
-    discovery::{account_env, command_for_provider, login_command_for_provider, signed_in},
+    discovery::{account_env, command_for_provider, login_command_for_provider, login_env, signed_in},
     CliVersion, check_version, resolve_executable,
 };
 
@@ -213,28 +213,47 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
     }
     // The vendor owns the interactive OAuth browser/device flow. Never put
     // tokens in the UI, command line, trace, or the parent process environment.
-    let standalone = args.contains(&"--standalone");
-    let env = account_env(kind, id)?;
-    #[cfg(windows)]
-    let needs_console = matches!(kind, ProviderKind::OpenCode | ProviderKind::Antigravity);
-    let login_path = path.clone();
-    let mut window = tokio::spawn(async move {
-        #[cfg(windows)]
-        if needs_console {
-            return tokio::task::spawn_blocking(move || interactive_console(login_path, args, env)).await?;
-        }
-        account_window(login_path, args, env).await
-    });
-    // OAuth may have completed while the CLI is still waiting for its terminal to close.
-    let exit = loop {
-        tokio::select! {
-            exit = &mut window => break exit??,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if *kind == ProviderKind::Antigravity => {
-                if signed_in(kind, &path, id).await == Some(!logout) {
-                    return Ok(if logout {"Signed out."} else {"Signed in."}.into());
-                }
+    if is_quiet_logout(kind, logout) {
+        let env = account_env(kind, id)?;
+        let (exit, detail) = run_quiet_logout(&path, &args, env).await?;
+        let confirmed = signed_in(kind, &path, id).await;
+        if confirmed == Some(true) {
+            if *kind == ProviderKind::Codex
+                && id.is_none()
+                && (std::env::var_os("OPENAI_API_KEY").is_some()
+                    || std::env::var_os("CODEX_API_KEY").is_some())
+            {
+                anyhow::bail!(
+                    "Codex cleared saved credentials, but OPENAI_API_KEY or CODEX_API_KEY is still set in your environment."
+                );
             }
+            anyhow::bail!(unfinished_with_detail(kind, true, exit, &detail));
         }
+        ensure!(
+            confirmed == Some(false) || exit == Some(0),
+            unfinished_with_detail(kind, true, exit, &detail)
+        );
+        return Ok(format!("{} signed out.", kind.short_name()));
+    }
+    let standalone = args.contains(&"--standalone");
+    let env = if logout {
+        account_env(kind, id)?
+    } else {
+        login_env(kind, id)?
+    };
+    let started = std::time::Instant::now();
+    let exit = run_auth_terminal(kind, &path, id, logout, args, env.clone()).await?;
+    let exit = if *kind == ProviderKind::Antigravity
+        && !logout
+        && exit.is_some_and(|code| code != 0)
+        && started.elapsed() < std::time::Duration::from_secs(5)
+        && signed_in(kind, &path, id).await != Some(true)
+    {
+        // Browser auto-open or localhost callback failed immediately; fall back to the
+        // interactive code-paste flow so sign-in works for both default and named accounts.
+        run_auth_terminal(kind, &path, id, false, vec!["login", "--no-browser"], env).await?
+    } else {
+        exit
     };
     if standalone && exit == Some(1) {
         RETRY_SHARED.store(true, Ordering::Relaxed);
@@ -248,6 +267,90 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
         _ => "signed in.",
     };
     Ok(format!("{} {label}", kind.short_name()))
+}
+
+fn is_quiet_logout(kind: &ProviderKind, logout: bool) -> bool {
+    logout && *kind != ProviderKind::Pi
+}
+
+async fn run_quiet_logout(
+    path: &std::path::Path,
+    args: &[&str],
+    env: std::collections::HashMap<String, String>,
+) -> Result<(Option<i32>, String)> {
+    let mut cmd = buadive_providers::discovery::spawn_cli_command(path, args);
+    cmd.current_dir(std::env::temp_dir())
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    match tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await {
+        Ok(Ok(out)) => Ok((
+            out.status.code(),
+            extract_cli_detail(&out.stdout, &out.stderr),
+        )),
+        Ok(Err(err)) => Err(err).context("Could not run provider sign-out command"),
+        Err(_) => Ok((None, String::new())),
+    }
+}
+
+fn extract_cli_detail(stdout: &[u8], stderr: &[u8]) -> String {
+    let pick = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                !line.is_empty()
+                    && !line.starts_with("WARNING: proceeding, even though we could not create PATH aliases")
+            })
+            .next_back()
+            .map(|line| line.chars().take(180).collect::<String>())
+    };
+    pick(stderr).or_else(|| pick(stdout)).unwrap_or_default()
+}
+
+async fn run_auth_terminal(
+    kind: &ProviderKind,
+    path: &std::path::Path,
+    id: Option<buadive_core::Uuid>,
+    logout: bool,
+    args: Vec<&'static str>,
+    env: std::collections::HashMap<String, String>,
+) -> Result<Option<i32>> {
+    let login_path = path.to_path_buf();
+    let mut window = tokio::spawn(async move {
+        #[cfg(windows)]
+        {
+            return tokio::task::spawn_blocking(move || interactive_console(login_path, args, env))
+                .await?;
+        }
+        #[cfg(not(windows))]
+        account_window(login_path, args, env).await
+    });
+    // OAuth may have completed while the CLI is still waiting for its terminal to close.
+    loop {
+        tokio::select! {
+            exit = &mut window => return exit?,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)), if *kind == ProviderKind::Antigravity => {
+                if signed_in(kind, path, id).await == Some(!logout) {
+                    return Ok(Some(0));
+                }
+            }
+        }
+    }
+}
+
+fn unfinished_with_detail(kind: &ProviderKind, logout: bool, exit: Option<i32>, detail: &str) -> String {
+    let base = unfinished(kind, logout, exit);
+    if detail.trim().is_empty() {
+        base
+    } else {
+        format!("{base} ({detail})")
+    }
 }
 
 /// The vendor's own error is only visible in its window, so say what failed and where to look.
@@ -300,7 +403,16 @@ fn interactive_console(
 ) -> Result<Option<i32>> {
     use std::os::windows::{ffi::OsStrExt, io::{FromRawHandle, OwnedHandle}};
     use windows::{core::{PCWSTR, PWSTR}, Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*}};
-    ensure!(matches!(args.as_slice(), ["auth", "login" | "logout"] | ["auth", "login", "--standalone"] | ["login" | "logout"]), "Invalid account command");
+    ensure!(
+        matches!(
+            args.as_slice(),
+            [] | ["auth", "login" | "logout"]
+                | ["auth", "login", "--standalone"]
+                | ["login" | "logout"]
+                | ["login", "--no-browser"]
+        ),
+        "Invalid account command"
+    );
     // Fixed shell script for npm .cmd launchers. Expand the quoted path once.
     env.retain(|name, _| !name.eq_ignore_ascii_case("BUA_AUTH_CLI"));
     env.insert("BUA_AUTH_CLI".into(), path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("Invalid CLI path"))?);
@@ -312,7 +424,12 @@ fn interactive_console(
     }
     block.push(0);
     let cwd: Vec<_> = std::env::temp_dir().as_os_str().encode_wide().chain([0]).collect();
-    let mut line: Vec<_> = format!("cmd.exe /D /V:OFF /S /C \"\"%BUA_AUTH_CLI%\" {}\"\0", args.join(" "))
+    let suffix = if args.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", args.join(" "))
+    };
+    let mut line: Vec<_> = format!("cmd.exe /D /V:OFF /S /C \"\"%BUA_AUTH_CLI%\"{suffix}\"\0")
         .encode_utf16().collect();
     let startup = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
     let mut info = PROCESS_INFORMATION::default();
@@ -345,18 +462,6 @@ fn opencode_picker_gets_interactive_handles() {
     std::fs::remove_file(script).unwrap();
     std::fs::remove_dir(dir).unwrap();
     assert_eq!(result.unwrap(), Some(42));
-}
-
-/// Runs the vendor's command in its own console and returns its exit code.
-#[cfg(windows)]
-async fn account_window(
-    path: std::path::PathBuf, args: Vec<&'static str>, env: std::collections::HashMap<String, String>,
-) -> Result<Option<i32>> {
-    let mut cmd = buadive_providers::discovery::spawn_cli_command(&path, &args);
-    cmd.current_dir(std::env::temp_dir()).env_clear().envs(env)
-        .creation_flags(0x00000010); // CREATE_NEW_CONSOLE
-    let mut child = cmd.spawn().context("Could not open the provider window")?;
-    Ok(child.wait().await?.code())
 }
 
 /// Runs the vendor's command in a terminal and returns its exit code, or `None` after 15 minutes.
@@ -412,15 +517,45 @@ async fn account_window(
 }
 
 /// Starts from an empty environment like the other provider calls. Only values this app changed
-/// are written out, so inherited secrets never reach the file.
+/// plus desktop/browser/proxy session variables are written out, so inherited secrets never reach the file.
 #[cfg(unix)]
 fn account_script(path: &Path, args: &[&str], env: &HashMap<String, String>, status: &Path) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let mut changed: Vec<_> = env.iter()
-        .filter(|(k, v)| std::env::var(k).ok().as_ref() != Some(v) || *k == "PATH"
-            || cfg!(target_os = "linux") && matches!(k.as_str(), "DISPLAY" | "WAYLAND_DISPLAY"
-                | "XDG_RUNTIME_DIR" | "DBUS_SESSION_BUS_ADDRESS" | "XDG_CONFIG_HOME"
-                | "XDG_DATA_HOME" | "XDG_CACHE_HOME" | "XAUTHORITY"))
+        .filter(|(k, v)| std::env::var(k).ok().as_ref() != Some(v)
+            || matches!(
+                k.as_str(),
+                "PATH"
+                    | "BROWSER"
+                    | "SSH_AUTH_SOCK"
+                    | "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "ALL_PROXY"
+                    | "NO_PROXY"
+                    | "http_proxy"
+                    | "https_proxy"
+                    | "all_proxy"
+                    | "no_proxy"
+                    | "SSL_CERT_FILE"
+                    | "SSL_CERT_DIR"
+            )
+            || cfg!(target_os = "macos")
+                && matches!(k.as_str(), "__CF_USER_TEXT_ENCODING" | "XPC_SERVICE_NAME" | "XPC_FLAGS")
+            || cfg!(target_os = "linux")
+                && matches!(
+                    k.as_str(),
+                    "DISPLAY"
+                        | "WAYLAND_DISPLAY"
+                        | "XDG_RUNTIME_DIR"
+                        | "DBUS_SESSION_BUS_ADDRESS"
+                        | "XDG_CONFIG_HOME"
+                        | "XDG_DATA_HOME"
+                        | "XDG_CACHE_HOME"
+                        | "XAUTHORITY"
+                        | "XDG_CURRENT_DESKTOP"
+                        | "DESKTOP_SESSION"
+                        | "GNOME_KEYRING_CONTROL"
+                ))
         .map(|(k, v)| quote(&format!("{k}={v}")))
         .collect();
     changed.sort();
@@ -523,6 +658,13 @@ fn unfinished_sign_in_says_what_failed() {
     assert!(failed.starts_with("Antigravity sign-in failed (exit code 2)."), "{failed}");
     assert!(unfinished(&ProviderKind::Codex, true, Some(0)).contains("sign-out did not go through"));
     assert!(unfinished(&ProviderKind::Codex, false, None).contains("timed out"));
+    assert!(is_quiet_logout(&ProviderKind::Codex, true));
+    assert!(is_quiet_logout(&ProviderKind::Antigravity, true));
+    assert!(!is_quiet_logout(&ProviderKind::Codex, false));
+    assert!(!is_quiet_logout(&ProviderKind::Pi, true));
+    let noisy = b"WARNING: proceeding, even though we could not create PATH aliases: ...\nKeyring locked\n";
+    assert_eq!(extract_cli_detail(b"", noisy), "Keyring locked");
+    assert!(unfinished_with_detail(&ProviderKind::Codex, true, Some(1), "Keyring locked").contains("(Keyring locked)"));
 }
 
 #[cfg(windows)]
