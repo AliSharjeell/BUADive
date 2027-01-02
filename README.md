@@ -125,7 +125,7 @@ Keys are stored in Windows Credential Manager, macOS Keychain or a Linux Secret 
 
 ### Three words at a time
 
-The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn.
+The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn. To send completed utterances to an OpenAI-compatible transcription endpoint instead of running a local speech model, see the [Custom STT API guide](docs/custom-stt-api.md).
 
 ### Ask about something under your pointer
 

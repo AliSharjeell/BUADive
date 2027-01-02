@@ -80,7 +80,18 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
         s.choose_speech_model(picked);
     })
     .build(k, overlays);
-    let voice_card = section_card(tr(lang, "Speech recognition"), col().w_full().gap(12.)
+    let custom_api = s.cfg_snapshot.voice.stt_backend == SttBackend::CustomApi;
+    let mut voice_body = col().w_full().gap(12.);
+    if custom_api {
+        let model = s.cfg_snapshot.voice.custom_stt_api.model.trim();
+        let summary = if model.is_empty() {
+            "Speech recognition uses Custom STT API. Audio is sent in batches after pauses; live partial steering is disabled.".to_string()
+        } else {
+            format!("Speech recognition uses Custom STT API ({model}). Audio is sent in batches after pauses; live partial steering is disabled.")
+        };
+        voice_body = voice_body.child(field_label(&summary));
+    } else {
+        voice_body = voice_body
             .child(legacy_speech)
             .child(super::super::welcome::speech_options(s, k, "seg-speech-model", stack))
             .child(field_label(tr(lang, "Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer.")))
@@ -116,8 +127,9 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     },
                     k,
                 )
-            }))
-            .child(toggle_row(
+            }));
+    }
+    voice_body = voice_body.child(toggle_row(
                 tr(lang, "Listen on startup"),
                 tr(lang, "The shortcut toggles listening. Stop cancels the task."),
                 s.cfg_snapshot.voice.always_listening,
@@ -143,8 +155,9 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     s.commit_config(true);
                 },
                 k,
-            ))
-            .child(
+            ));
+    if !custom_api {
+        voice_body = voice_body.child(
                 line()
                     .child(
                         label_column()
@@ -179,8 +192,9 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                             })
                             .build(k)
                     }),
-            ),
-    );
+            );
+    }
+    let voice_card = section_card(tr(lang, "Speech recognition"), voice_body);
 
     #[cfg(target_os = "linux")]
     let voice_card = voice_card.child(toggle_row(
@@ -287,8 +301,126 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
         }
         page.child(section_card(tr(lang, "Voice Output"), mac_output))
     };
-    page.child(voice_card)
-        .child(super::custom_speech::custom_speech_card(s, k, stack, overlays))
+    let backend_card = custom_stt_api_card(s, k, stack);
+    let page = page.child(voice_card).child(backend_card);
+    if custom_api {
+        page
+    } else {
+        page.child(super::custom_speech::custom_speech_card(s, k, stack, overlays))
+    }
+}
+
+fn custom_stt_api_card(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    let lang = s.lang();
+    let custom_api = s.cfg_snapshot.voice.stt_backend == SttBackend::CustomApi;
+    let picker = SegmentedControl::new(&["Local", "Custom API"], Some(usize::from(custom_api)))
+        .key("seg-stt-backend")
+        .fit()
+        .on_pick(|s: &mut CompanionState, idx: usize, _| {
+            s.cfg_snapshot.voice.stt_backend = if idx == 1 {
+                SttBackend::CustomApi
+            } else {
+                SttBackend::Local
+            };
+            s.custom_stt_test_status = None;
+            s.commit_config(true);
+            if let Some(deps) = &s.deps {
+                deps.voice.reload(s.cfg_snapshot.voice.clone());
+            }
+        })
+        .build(k);
+
+    let mut body = col().w_full().gap(12.).child(
+        (if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) })
+            .child(
+                (if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) })
+                    .gap(2.)
+                    .child(
+                        text("Speech recognition backend")
+                            .font(ui_style(lang, 13., 500.).lh(16.))
+                            .color(text_primary()),
+                    )
+                    .child(
+                        text("Use local on-device models or an OpenAI-compatible /audio/transcriptions API.")
+                            .font(ui_style(lang, 11.5, 400.).lh(15.))
+                            .color(text_dim())
+                            .wrap(),
+                    ),
+            )
+            .child(picker),
+    );
+
+    if custom_api {
+        body = body
+            .child(
+                TextInput::new(&s.custom_stt_endpoint_edit)
+                    .width(None)
+                    .placeholder("https://api.openai.com/v1/audio/transcriptions")
+                    .on_edit(|s: &mut CompanionState| &mut s.custom_stt_endpoint_edit)
+                    .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                    .label("Endpoint URL")
+                    .build(k)
+                    .key("custom-stt-endpoint"),
+            )
+            .child(
+                TextInput::new(&s.custom_stt_model_edit)
+                    .width(None)
+                    .placeholder("whisper-1")
+                    .on_edit(|s: &mut CompanionState| &mut s.custom_stt_model_edit)
+                    .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                    .label("Model")
+                    .build(k)
+                    .key("custom-stt-model"),
+            )
+            .child(
+                TextInput::new(&s.custom_stt_language_edit)
+                    .width(None)
+                    .placeholder("Auto (optional, e.g. en, es, ja)")
+                    .on_edit(|s: &mut CompanionState| &mut s.custom_stt_language_edit)
+                    .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                    .label("Language (optional)")
+                    .build(k)
+                    .key("custom-stt-language"),
+            )
+            .child(
+                TextInput::new(&s.custom_stt_key_env_edit)
+                    .width(None)
+                    .placeholder("BUADIVE_STT_API_KEY")
+                    .on_edit(|s: &mut CompanionState| &mut s.custom_stt_key_env_edit)
+                    .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                    .label("API key environment variable")
+                    .build(k)
+                    .key("custom-stt-key-env"),
+            )
+            .child(field_label(
+                "The API key is read from this environment variable at request time and is never saved to config.json.",
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(12.)
+                    .child(
+                        Button::new("Test connection")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|s: &mut CompanionState| s.test_custom_stt_connection())
+                            .build(k)
+                            .key("btn-test-custom-stt"),
+                    )
+                    .children(s.custom_stt_test_status.as_ref().map(|(ok, msg)| {
+                        text(msg.clone())
+                            .grow(1.)
+                            .shrink()
+                            .min_w(0.)
+                            .wrap()
+                            .font(ui_style(lang, 12., 440.).lh(16.))
+                            .color(if *ok { success_color() } else { warning_color() })
+                    })),
+            );
+    }
+
+    section_card("Custom STT API", body)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]

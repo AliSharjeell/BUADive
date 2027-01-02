@@ -364,6 +364,15 @@ pub(super) fn startup_notice(lang: UiLanguage, provider: &ProviderKind, (width, 
 pub(super) fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let lang = s.lang();
     let mut panel = col().w_full().gap(12.).items_center();
+    if s.cfg_snapshot.voice.stt_backend == SttBackend::CustomApi {
+        let model = s.cfg_snapshot.voice.custom_stt_api.model.trim();
+        let label = if model.is_empty() {
+            "Custom STT API ready".to_string()
+        } else {
+            format!("Custom STT API ready ({model})")
+        };
+        return panel.child(field_label(&label));
+    }
     let model = s.speech_model.label();
     if let Some(p) = s.installing {
         return panel.child(field_label(&i18n::installing_progress_wide(lang, model, p)))
