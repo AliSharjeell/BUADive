@@ -94,13 +94,13 @@ async fn macos_echo_probe() -> Result<()> {
             tracing::info!(target: "buadive_echo_probe", %trial, text = REPLY, "starting system playback");
             let result = if trial == "guarded" {
                 ensure!(guard.begin_utterance(REPLY, 0).is_some(), "Speech guard is disabled");
-                let result = speak_on_mac(REPLY, interrupted(guard, || true)).await;
+                let result = speak_on_mac(REPLY, None, interrupted(guard, || true)).await;
                 tracing::info!(target: "buadive_echo_probe", cancelled = !guard.is_speaking(), "existing guard ended playback");
                 guard.finish_utterance();
                 result
             } else {
                 // Expose the echo-reduced mic to the normal ASR path in this isolated trial.
-                speak_on_mac(REPLY, std::future::pending()).await
+                speak_on_mac(REPLY, None, std::future::pending()).await
             };
             result?;
             tracing::info!(target: "buadive_echo_probe", %trial, "system playback ended");
