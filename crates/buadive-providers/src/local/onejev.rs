@@ -791,8 +791,9 @@ impl OneJevClient {
     }
 
     /// Mode A (`Dive-Vision-0.8B`): zero-image UIA DOM -> RIL v2 desktop reflex on the shared server.
-    /// The commands for the planner's steps on this screen, from the driver adapter. Names only `ids`.
-    pub async fn infer_driver(&self, request: &str, ids: &[&str]) -> Result<crate::local::driver::DriverReply> {
+    /// The commands for the planner's steps on this screen, from the driver adapter. Names only
+    /// `ids` and types only into `fields`.
+    pub async fn infer_driver(&self, request: &str, ids: &[&str], fields: &[&str]) -> Result<crate::local::driver::DriverReply> {
         let _fg = self.acquire_foreground();
         let (port, _, _) = self.ensure_running().await?;
         let started = Instant::now();
@@ -804,7 +805,7 @@ impl OneJevClient {
             "top_k": 1,
             "cache_prompt": true,
             "id_slot": 0,
-            "grammar": crate::local::driver::driver_grammar(ids),
+            "grammar": crate::local::driver::driver_grammar(ids, fields),
             "stop": ["»", "<|im_end|>"],
             "lora": [{"id": 0, "scale": 1.0}]
         });

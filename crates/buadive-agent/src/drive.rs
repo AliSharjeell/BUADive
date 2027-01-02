@@ -129,13 +129,13 @@ pub(crate) async fn run(
             break Ended::HandedBack(format!("{} came to the front", snap.window.process_name));
         }
         let screen = snap.to_driver_prompt(60);
-        let ids = shown_ids(&screen);
+        let (ids, fields) = shown_ids(&screen);
         let request = driver_request(goal, steps, &done, &screen);
         let model = buadive_providers::shared_onejev();
         if let Err(e) = model.ready().await {
             break Ended::HandedBack(format!("the local model didn't start: {e:#}"));
         }
-        let reply = match tokio::time::timeout(Duration::from_secs(6), model.infer_driver(&request, &ids)).await {
+        let reply = match tokio::time::timeout(Duration::from_secs(6), model.infer_driver(&request, &ids, &fields)).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(e)) => break Ended::HandedBack(format!("the local model failed: {e:#}")),
             Err(_) => break Ended::HandedBack("the local model took too long".into()),
@@ -462,19 +462,23 @@ fn said(text: &str, goal: &str, steps: &[String]) -> bool {
     !wanted.is_empty() && (flat(goal).contains(&wanted) || steps.iter().any(|s| flat(s).contains(&wanted)))
 }
 
-/// The ids the model was shown.
-fn shown_ids(screen: &str) -> Vec<&str> {
-    screen
+/// The ids the model was shown, and those among them that take text.
+fn shown_ids(screen: &str) -> (Vec<&str>, Vec<&str>) {
+    let shown: Vec<(&str, &str)> = screen
         .lines()
         .filter_map(|line| {
             let line = match line.strip_prefix('[') {
                 Some(rest) => rest.split_once("] ")?.1,
                 None => line,
             };
-            let id = line.split(' ').next()?;
-            (id.len() > 1 && id.starts_with('e') && id[1..].bytes().all(|b| b.is_ascii_digit())).then_some(id)
+            let mut words = line.split(' ');
+            let id = words.next()?;
+            (id.len() > 1 && id.starts_with('e') && id[1..].bytes().all(|b| b.is_ascii_digit()))
+                .then(|| (id, words.next().unwrap_or_default()))
         })
-        .collect()
+        .collect();
+    let fields = shown.iter().filter(|(_, role)| matches!(*role, "edit" | "combo")).map(|(id, _)| *id).collect();
+    (shown.into_iter().map(|(id, _)| id).collect(), fields)
 }
 
 /// A label or value as the training history wrote it.
@@ -610,9 +614,9 @@ mod tests {
         let (mut right, mut times, mut kinds) = (0, Vec::new(), std::collections::BTreeMap::new());
         for row in &rows {
             let request = row["user"].as_str().unwrap();
-            let screen = request.split_once("SCREEN:\n").unwrap().1;
+            let (ids, fields) = shown_ids(request.split_once("SCREEN:\n").unwrap().1);
             let started = Instant::now();
-            let got = model.infer_driver(request, &shown_ids(screen)).await;
+            let got = model.infer_driver(request, &ids, &fields).await;
             times.push(started.elapsed().as_millis() as u64);
             let got = got.map(|reply| reply.raw_ril).unwrap_or_else(|e| format!("error: {e:#}"));
             let target = row["target"].as_str().unwrap();
@@ -661,7 +665,7 @@ mod tests {
     #[test]
     fn ids_come_from_the_screen_text() {
         let screen = "WIN: \"e9 e10\" (chrome.exe)\n[dialog] e12 btn \"OK\"\ne3 edit \"e4\"\n... (+5 more)\n";
-        assert_eq!(shown_ids(screen), ["e12", "e3"]);
+        assert_eq!(shown_ids(screen), (vec!["e12", "e3"], vec!["e3"]));
         assert_eq!(short(&"x".repeat(50)).chars().count(), 40);
     }
 }

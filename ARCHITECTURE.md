@@ -148,7 +148,8 @@ is its local eyes:
      `Type London into To`, `Tick Direct only`), it is done as written with no model, waiting
      up to a second for a screen that is still loading.
   2. From the first step that needs looking, Dive-Vision reads the control tree
-     (`to_driver_prompt`) and answers with every command that screen allows, joined by ";":
+     (`to_driver_prompt`, which leaves out labels that repeat a field's name) and answers with
+     every command that screen allows, joined by ";":
      field edits, then at most one click, since a click may change the screen. Before each
      later command the harness re-finds its control and looks afresh if a menu or dialog came
      up.
@@ -160,7 +161,8 @@ is its local eyes:
 
   The adapter is a LoRA used only for driver requests; the server switches it off after
   starting, since it otherwise applies it to every request. The grammar lets it name only
-  controls on screen, it may type only words from the request or the steps, each action goes
+  controls on screen, it may type only words from the request or the steps and only into edit
+  and combo fields, each action goes
   through the same approval as the planner's, and it hands back on a missing control, a
   changed window, a repeated reply or a change of mind. It is trained on generated practice
   apps (`training/dive_vision/driver_data.py`, `train_driver.py`), never on user screens.

@@ -72,18 +72,23 @@ pub fn driver_prompt(request: &str) -> String {
 }
 
 /// Up to eight actions for this screen joined by ";", or one reply that stands alone, naming
-/// only controls that are on the screen.
-pub fn driver_grammar(ids: &[&str]) -> String {
+/// only controls that are on the screen and typing only into `fields`, so a field's label is
+/// never typed into.
+pub fn driver_grammar(ids: &[&str], fields: &[&str]) -> String {
     let mut actions = vec![r#"type-act"#, "key-act"];
     let mut eid = String::new();
     if !ids.is_empty() {
         actions.splice(0..0, ["click", "toggle", "select", "confirm"]);
-        let choices: Vec<String> = ids.iter().map(|id| format!("\"{id}\"")).collect();
+        let choices = |ids: &[&str]| ids.iter().map(|id| format!("\"{id}\"")).collect::<Vec<_>>().join(" | ");
+        let click = if fields.is_empty() { "eid" } else { "(eid | fid \">\" type-act)" };
         eid = format!(
-            "click ::= \"click!\" eid (\">\" type-act)?\ntoggle ::= \"toggle!\" eid\nselect ::= \"select!\" eid\n\
+            "click ::= \"click!\" {click}\ntoggle ::= \"toggle!\" eid\nselect ::= \"select!\" eid\n\
              confirm ::= \"confirm!click,\" eid\neid ::= {}\n",
-            choices.join(" | ")
+            choices(ids)
         );
+        if !fields.is_empty() {
+            eid.push_str(&format!("fid ::= {}\n", choices(fields)));
+        }
     }
     format!(
         "root ::= (action (\";\" action){{0,7}} | solo) \"»\"\naction ::= {}\n\
@@ -123,11 +128,13 @@ mod tests {
 
     #[test]
     fn the_grammar_names_only_controls_on_screen() {
-        let grammar = driver_grammar(&["e3", "e12"]);
-        assert!(grammar.contains("eid ::= \"e3\" | \"e12\"\n"), "{grammar}");
+        let grammar = driver_grammar(&["e3", "e12"], &["e12"]);
+        assert!(grammar.contains("eid ::= \"e3\" | \"e12\"\nfid ::= \"e12\"\n"), "{grammar}");
+        assert!(grammar.contains(r#"click ::= "click!" (eid | fid ">" type-act)"#), "{grammar}");
         assert!(grammar.contains(r#"qstr ::= "\"" ( [^"\\»\n\r] | "\\" ["\\nt»] ){0,240} "\"""#), "{grammar}");
         assert!(grammar.contains("action ::= click | toggle | select | confirm | type-act"));
-        let empty = driver_grammar(&[]);
+        assert!(driver_grammar(&["e3"], &[]).contains("click ::= \"click!\" eid\n"));
+        let empty = driver_grammar(&[], &[]);
         assert!(!empty.contains("eid") && !empty.contains("click"), "{empty}");
     }
 
