@@ -82,6 +82,36 @@ Two development retries used the same Off configuration. These are separate from
 - Pickup used both bounded visual checks. It issued four route alerts across 50 steps, finished after 104 s and received a confirmation number. The evaluator rejected the replacement despite correct cancellation and preservation of the other booking. A confirmation alone does not establish the requested constraints. The next experiment should capture and compare the source requirement, selected values and receipt before reporting success. Never infer the intended values from the grader.
 - The comparison is one attempt per build. Timings differ with UI state, model output and system load. Keep regressions for unseen click targets, document hit testing, missing controls between routes, explicit effort and independent final verification.
 
+## Experiment 02 · Let Dive-Vision carry out the planner's routine steps
+
+**Date** · 2026-12-31 to 2027-01-02, branch `perf/dive-v3`.
+
+**Hypothesis** · A LoRA on Dive-Vision 0.8B that reads the control tree can carry out routine planner steps without a planner call per screen. One reply holding every action a screen allows needs fewer looks.
+
+**Affected component** · The planner calls `drive {"steps": [...]}`. Steps that name one control outright run with no model. From the first step that needs looking, the model answers with commands joined by `;`: field edits, then at most one click.
+
+**Data** · `driver_data.py`, generated practice apps only. 11,000 episodes (48,068 examples) from 14 app families. Validation is 400 examples from the same families and 400 from three held-out families (hotel, ticket, course). On a 600-episode sample, batching needs 26% fewer looks and 19% of examples hold more than one action.
+
+**Training** · Base `alisharjeell/dive-vision-0.8b`, LoRA rank 32, 2 epochs, learning rate 2e-4, batches of 48 capped at 6,000 tokens. 1,284 steps in 26 minutes on a Colab L4.
+
+**Files** (first 16 of SHA-256) · adapter F16 `12cf7ca1b8eba6b2`, base Q4_K_M `8c5473ac40cb8e18`.
+
+**Inference** · llama.cpp b13132, Vulkan on Intel Iris Xe (i7-12700H, 15.7 GB), grammar-constrained, up to 192 tokens a reply. With the adapter on, a prompt token takes 1.83 ms and an output token 22.8 ms (1.54 and 20.4 with it off).
+
+**Accuracy on the training GPU** · Same families 400/400. Held-out families 318/400 (79.5%). The misses are 53 closing messages, 28 multi-command replies and 1 scroll. In 16 of them it handed back where it should have clicked.
+
+**Accuracy and latency through the app** · 150 examples each. Same families 150/150, median 666 ms, p90 1,087 ms. Held-out 116/150 exact (77.3%), median 680 ms, p90 1,228 ms. Of the 34 misses, 27 differ only in the closing message, 6 handed back and 1 acted wrongly.
+
+**Speed options** · A Q4_0 copy of the base wrote at 18.6 ms a token with the adapter off. Not adopted, since changing the quantization would also change Live Eyes and the other modes. Speculative decoding (`ngram-simple`) ran but slowed output (23 to 24 ms a token against about 19). Multi-token prediction heads and mixture-of-experts were not tried.
+
+**Desktop runs without a planner** (Chrome, server already loaded) · A three-screen setup wizard finished correctly twice, in 7.0 s and 7.7 s, with four model calls of 0.55 to 1.0 s. Two flight searches took 2.0 s for six actions and no model call. These runs turned up faults in the harness, now fixed: a field reported as filled while empty, a look at a half-loaded page, and a request sent before the server had loaded the model.
+
+**Known gap** · Given "Select the Pro plan", the model clicks the right button and then says there is no Pro plan on the next screen. "Click Choose on the Pro row" works.
+
+**Follow-up (2027-01-02): planner phrasing and longer runs** · The data now also says steps the way planners do ("Select the Pro plan", "Go with Pro", "Tick the Direct checkbox"), and row buttons read Select, Choose or Book. Building it twice now gives identical files (a set of labels was unordered). A first retrain stopped at 826 steps (v4) because the pace was measured during warm-up; it is now measured from step 101. The second (v5) ran 2,763 steps, about 1.33 epochs: 99.5% on the same families and 85.25% held out on the training GPU (97.4% leaving out closing-message wording, against 83.4% for v4 on the same file). Through the app, on the same 100 held-out examples: v3 78, v4 80, v5 85; same families 100/100, median 672 ms. A planner-free run of the planner's own six wizard steps was correct twice, in 6.8 s.
+
+On the desktop the model typed a city into the label "To" instead of the field, and Ctrl+A then selected the page. Labels that repeat a field's name are no longer listed, and the grammar lets text go only into edit and combo fields. **Still open:** when the field already holds another value, the model says there is no "To" on the screen. No training example refills a field.
+
 ## Entry template
 
 Date and commit · hypothesis · evidence and affected component · dataset revision and held-out families · model and projector hashes · inference settings and hardware · sample counts and error breakdown · latency distribution · decision and next test.

@@ -27,6 +27,7 @@ SYSTEM = "RIL driver: «...» commands for the PLAN steps this screen allows."
 MAX_NODES = 60
 HISTORY = 6
 MAX_BATCH = 8
+PICKS = ("Select", "Choose", "Book", "Enrol")  # row buttons that pick the row they are on
 
 # ---------------------------------------------------------------- screen rendering
 
@@ -174,23 +175,36 @@ class Episode:
 
 
 def plan_line(rng: random.Random, step: Step, value: str) -> str:
+    """The step as a planner might write it, often without having seen the screen it is for."""
     name = step.alias or step.label
     bare = name.removeprefix("the ")
     if step.kind == "type":
         return rng.choice([f"Type {value} into {name}", f"Enter {value} in the {bare} field",
-                           f"Fill {name} with {value}", f'Put "{value}" in {name}', f"{name}: {value}"])
+                           f"Type {value} into the {bare} field", f"Fill {name} with {value}",
+                           f'Put "{value}" in {name}', f"{name}: {value}"])
     if step.kind == "toggle":
         on = value == "on"
-        return rng.choice([f"Tick {name}", f"Turn on {name}", f"Check {name}", f"Enable {name}"] if on
-                          else [f"Untick {name}", f"Turn off {name}", f"Uncheck {name}", f"Disable {name}"])
+        return rng.choice([f"Tick {name}", f"Turn on {name}", f"Check {name}", f"Enable {name}",
+                           f"Tick the {bare} checkbox"] if on
+                          else [f"Untick {name}", f"Turn off {name}", f"Uncheck {name}", f"Disable {name}",
+                                f"Untick the {bare} checkbox"])
     if step.kind == "choose":
         return rng.choice([f"Set {name} to {value}", f"Choose {value} for {name}", f"Pick {value} in {name}"])
     if step.kind == "radio":
         return rng.choice([f"Choose {name}", f"Select {name}"])
     if step.row:
-        return rng.choice([f"Click {name} on the {step.row} row", f"{name} the {step.row} one",
-                           f"For {step.row}, press {name}"])
-    return rng.choice([f"Click {name}", f"Press {name}", f"Hit {name}", f"Click the {bare} button", name])
+        lines = [f"Click {name} on the {step.row} row", f"{name} the {step.row} one", f"For {step.row}, press {name}"]
+        if step.label in PICKS:  # the thing picked is named, not the button that picks it
+            noun = rng.choice(["option", "plan", "one"])
+            lines += [f"Select the {step.row} {noun}", f"Pick the {step.row} {noun}", f"Choose {step.row}",
+                      f"Go with {step.row}"]
+        return rng.choice(lines)
+    lines = [f"Click {name}", f"Press {name}", f"Hit {name}", f"Click the {bare} button", name]
+    if step.advance:  # a button on a later screen is guessed at
+        lines.append(f"Click {name} (or {rng.choice(['Next', 'OK', 'Submit', 'Done'])})")
+        if " " in bare:
+            lines.append(f"Click {bare.split()[0]}")
+    return rng.choice(lines)
 
 
 # ---------------------------------------------------------------- families
@@ -225,13 +239,14 @@ def flights(rng):
         goal += ", direct only"
     steps.append(Step("click", "search", button, "", advance=True))
     rows, keys = [], []
+    picker = rng.choice(["Select", "Choose", "Book"])
     for i, name in enumerate(airline):
         rows += [W("text", f"{name} · {frm} → {to} · {rng.randint(3, 14)}h {rng.randint(0, 59)}m · {money(rng, 180, 900)}"),
-                 W("btn", "Select", f"select{i}")]
+                 W("btn", picker, f"select{i}")]
     result_steps = []
     if rng.random() < 0.4:
         pick = rng.randrange(3)
-        result_steps = [Step("click", f"select{pick}", "Select", "Select", row=airline[pick], advance=True)]
+        result_steps = [Step("click", f"select{pick}", picker, picker, row=airline[pick], advance=True)]
         goal += f", and pick the {airline[pick]} one"
     pages = [Page([W("text", "Flight search")] + fields, steps, loading_text="Searching flights…"),
              Page([W("text", f"{len(airline)} flights from {frm} to {to}")] + rows, result_steps)]
@@ -512,7 +527,8 @@ KINDS = ("name number ID date type status owner budget notes title priority code
 
 
 def form(rng):
-    labels = list({f"{rng.choice(WORDS)} {rng.choice(KINDS)}" for _ in range(rng.randint(5, 8))})
+    # A set would order them differently in every run, and the data with it.
+    labels = list(dict.fromkeys(f"{rng.choice(WORDS)} {rng.choice(KINDS)}" for _ in range(rng.randint(5, 8))))
     chosen = rng.sample(labels, rng.randint(1, min(4, len(labels))))
     widgets, steps, goal = [W("text", rng.choice(["New record", "Details", "Edit entry", "Application"]))], [], []
     for i, label in enumerate(labels):

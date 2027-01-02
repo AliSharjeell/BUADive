@@ -320,12 +320,12 @@ def main() -> None:
         if step == 1:
             mark = time.time()
             print(f"[driver] first step took {mark - started:.0f}s, loss {running:.4f}", flush=True)
-        if step == 11:
+        if step == 101:
             settled = time.time()
-        # The first steps are slow while memory settles, so the rate is taken after them.
-        # The schedule reads `steps`, so it ends when training does.
-        if step == 51 and args.minutes:
-            rate = (time.time() - settled) / 40
+        # Early steps run far below the settled pace (2.1 against 1.3 s on an L4), so the rate is
+        # taken after them. The schedule reads `steps`, so it ends when training does.
+        if step == 201 and args.minutes:
+            rate = (time.time() - settled) / 100
             left = args.minutes * 60 - (time.time() - started)
             steps = min(steps, step + max(0, int(left / rate)))
             warmup = min(warmup, steps // 10)
