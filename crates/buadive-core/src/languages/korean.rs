@@ -386,7 +386,7 @@ const CONSEQUENTIAL_LABELS: &[&str] = &[
     "보내기", "전송", "발송", "게시", "발행", "올리기", "등록", "댓글", "답장", "제출",
     "결제", "결제하기", "지금 결제", "구매", "구매하기", "지금 구매", "주문", "주문하기",
     "송금", "이체", "충전", "출금", "삭제", "삭제하기", "영구 삭제", "지우기", "제거",
-    "비우기", "제거하기", "탈퇴", "계정 삭제", "로그아웃", "전송 확인", "삭제 확인",
+    "비우기", "제거하기", "프로그램 제거", "앱 제거", "탈퇴", "계정 삭제", "로그아웃", "전송 확인", "삭제 확인",
 ];
 
 /// Whether a Korean UI control label sends, publishes, buys, transfers money, or deletes.
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn consequential_labels_are_detected() {
-        for label in ["보내기", "전송", "게시", "결제하기", "구매", "송금", "삭제", "영구 삭제", "계정 삭제"] {
+        for label in ["보내기", "전송", "게시", "결제하기", "구매", "송금", "삭제", "영구 삭제", "계정 삭제", "프로그램 제거", "앱 제거"] {
             assert!(is_consequential_label(label), "{label}");
         }
         for safe in ["저장", "취소", "검색", "Send", "열기"] {
