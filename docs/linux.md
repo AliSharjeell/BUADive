@@ -48,6 +48,12 @@ For spoken acknowledgments and mid-task questions, select Codex and separately e
 
 For example, while making a poster, type “What color is the headline?” or say “Hey Dive, what color is the headline?” Address Dive explicitly so the microphone filter can distinguish the question from nearby conversation. BUA Dive records the question and answer in the current chat and includes the exchange in the session history. Recent activity keeps up to 40 dialogue messages per run. “Can you open Writer?” goes to the desktop controller as a new instruction. This prototype uses English phrasing to distinguish the two, so mixed questions and commands can be misclassified.
 
+**Optional parallel analysis**
+
+With **Answer during tasks with Codex** enabled, turn on **Allow parallel analysis** before starting a task. The reply model can answer directly or send a complex question to one of two read-only Codex workers at medium or high reasoning effort. Each worker uses extra tokens on the same account and model. It receives the question, goal, recent activity and previous exchange as text. Only the original reply connection can receive a screenshot.
+
+For example, ask “Which of these quotes is cheaper for 48 guests, including delivery, with an itemized breakdown?” While the calculation runs, ask “What is the project name?” The chat shows the analysis number and the written result. A question such as “What would analysis 1 look like with 56 guests instead?” can revise a pending calculation. Stop still stops the whole task. The existing question filter applies, so use a single question without an attached desktop instruction. When the desktop task ends, the app stops accepting follow-ups for it and waits for outstanding answers. Each analysis has a 55-second time limit.
+
 This development build runs Kokoro locally on a background thread. The eSpeak NG shared library (`libespeak-ng.so.1` with English data) converts text to phonemes. Kokoro generates the audio. No separate speech service is needed.
 
 The installer does not yet include the voice pack. Put these trusted files in `$XDG_DATA_HOME/BUADive-Computer/models/kokoro/` (by default `~/.local/share/BUADive-Computer/models/kokoro/`).

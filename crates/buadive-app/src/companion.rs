@@ -1291,6 +1291,7 @@ impl CompanionState {
         #[cfg(target_os = "linux")]
         if !enabled {
             self.cfg_snapshot.voice.codex_task_replies = false;
+            self.cfg_snapshot.voice.codex_background_thinking = false;
         }
         if let Some(deps) = &self.deps {
             deps.voice.speech_guard().set_mode(self.cfg_snapshot.voice.speech_guard_mode());
@@ -3615,10 +3616,15 @@ mod tests {
                 rt.frame(0.3);
                 rt.click("sw-codex-task-replies");
                 assert!(rt.state.cfg_snapshot.voice.codex_task_replies);
+                assert!(!rt.state.cfg_snapshot.voice.codex_background_thinking);
+                rt.frame(0.3);
+                rt.click("sw-codex-analysis");
+                assert!(rt.state.cfg_snapshot.voice.codex_background_thinking);
                 rt.frame(0.3);
                 rt.click("sw-read-replies");
                 assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
                 assert!(!rt.state.cfg_snapshot.voice.codex_task_replies);
+                assert!(!rt.state.cfg_snapshot.voice.codex_background_thinking);
             }
         }
     }
