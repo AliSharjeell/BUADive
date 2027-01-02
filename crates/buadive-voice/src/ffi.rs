@@ -275,6 +275,12 @@ impl SttModelFamily {
         }
     }
 
+    /// [`Self::language`], or Korean when Cohere 2 is pinned to it and not to Vietnamese.
+    fn pinned_language(self, cohere_vietnamese: bool, cohere_korean: bool, romanian: bool) -> Option<&'static CStr> {
+        self.language(cohere_vietnamese, romanian)
+            .or((cohere_korean && self == Self::CohereTranscribe2).then_some(c"ko"))
+    }
+
     /// When output starts looping, the engine drops the repeats and keeps the text before them.
     /// Qwen3 does this now and then on real speech, and losing the whole window would be worse.
     /// Custom models get the same salvage path because a lost window is worse than a trimmed one.
@@ -535,6 +541,7 @@ pub struct TranscribeEngine {
     backend: Backend,
     model_family: SttModelFamily,
     cohere_vietnamese: bool,
+    cohere_korean: bool,
     romanian_speech: bool,
     model_label: String,
     stream_active: bool,
@@ -668,6 +675,7 @@ impl TranscribeEngine {
             Self::load(Path::new(&cfg.transcribe_dll_path), model, cfg.n_threads, cfg.use_vulkan)?
         };
         engine.cohere_vietnamese = cfg.cohere_vietnamese;
+        engine.cohere_korean = cfg.cohere_korean;
         engine.romanian_speech = cfg.romanian_speech;
         Ok(engine)
     }
@@ -718,6 +726,7 @@ impl TranscribeEngine {
             backend,
             model_family,
             cohere_vietnamese: false,
+            cohere_korean: false,
             romanian_speech: false,
             model_label,
             stream_active: false,
@@ -984,15 +993,19 @@ impl TranscribeEngine {
         if self.model_family == SttModelFamily::Custom {
             None
         } else {
-            self.model_family.language(self.cohere_vietnamese, self.romanian_speech).map(|l| l.to_string_lossy().into_owned())
+            self.pinned_language().map(|l| l.to_string_lossy().into_owned())
         }
+    }
+
+    fn pinned_language(&self) -> Option<&'static CStr> {
+        self.model_family.pinned_language(self.cohere_vietnamese, self.cohere_korean, self.romanian_speech)
     }
 
     fn run_language_ptr(&self) -> Option<*const c_char> {
         if self.model_family == SttModelFamily::Custom {
             self.custom_language.as_ref().map(|l| l.as_ptr())
         } else {
-            self.model_family.language(self.cohere_vietnamese, self.romanian_speech).map(|l| l.as_ptr())
+            self.pinned_language().map(|l| l.as_ptr())
         }
     }
 
@@ -1560,6 +1573,21 @@ mod tests {
             SttModelFamily::Generic,
         ] {
             assert_eq!(family.language(true, false), family.language(false, false));
+        }
+    }
+
+    #[test]
+    fn korean_only_changes_cohere_source_language() {
+        let cohere = SttModelFamily::CohereTranscribe2;
+        assert_eq!(cohere.pinned_language(false, true, false), Some(c"ko"));
+        assert_eq!(cohere.pinned_language(false, false, false), None);
+        assert_eq!(cohere.pinned_language(true, true, false), Some(c"vi"));
+        for family in [
+            SttModelFamily::MoonshineStreaming, SttModelFamily::GigaAm, SttModelFamily::GigaAmMultilingual,
+            SttModelFamily::ParakeetUltra, SttModelFamily::Qwen3Asr, SttModelFamily::WhisperBengali,
+            SttModelFamily::ParakeetNemotron, SttModelFamily::Generic, SttModelFamily::Custom,
+        ] {
+            assert_eq!(family.pinned_language(false, true, false), family.language(false, false), "{family:?}");
         }
     }
 
