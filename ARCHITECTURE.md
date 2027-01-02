@@ -138,18 +138,33 @@ is its local eyes:
 - Local reflex and stream reflex (the latter in shadow mode only, via
   `BUADIVE_STREAM_SHADOW`).
 - The driver: with `dive-vision-0.8b-driver-lora-f16.gguf` in the pack, the planner gets a
-  `drive {"steps": [...]}` tool (`drive.rs`) and Dive-Vision does the steps itself from the
-  control tree (`to_driver_prompt`), one command per look. The adapter is a LoRA used only
-  for driver requests; the server switches it off after starting, since it otherwise applies
-  it to every request. The grammar lets it name only controls on screen, it may type only
-  words from the request or the steps, each action goes through the same approval as the
-  planner's, and it hands back on a missing control, a changed window, a repeated command or
-  a change of mind. It is trained on generated practice apps
-  (`training/dive_vision/driver_data.py`, `train_driver.py`), never on user screens.
+  `drive {"steps": [...]}` tool (`drive.rs`) for routine steps that cross screens. Two ways
+  carry them out:
+  1. While a step names one control on screen outright (`Click Submit ticket`,
+     `Type London into To`, `Tick Direct only`), it is done as written with no model, waiting
+     up to a second for a screen that is still loading.
+  2. From the first step that needs looking, Dive-Vision reads the control tree
+     (`to_driver_prompt`) and answers with every command that screen allows, joined by ";":
+     field edits, then at most one click, since a click may change the screen. Before each
+     later command the harness re-finds its control and looks afresh if a menu or dialog came
+     up.
+
+  Either way, after a click the harness waits for the screen to change and then hold still for
+  250 ms (focus moving doesn't count; 1.5 s at most), since a browser fills its tree bit by
+  bit. A field whose text was replaced is read back and typed once more if the text isn't
+  there; if it still isn't, the planner gets the task back.
+
+  The adapter is a LoRA used only for driver requests; the server switches it off after
+  starting, since it otherwise applies it to every request. The grammar lets it name only
+  controls on screen, it may type only words from the request or the steps, each action goes
+  through the same approval as the planner's, and it hands back on a missing control, a
+  changed window, a repeated reply or a change of mind. It is trained on generated practice
+  apps (`training/dive_vision/driver_data.py`, `train_driver.py`), never on user screens.
 
   llama.cpp cannot reuse part of a prompt for this model (half its layers are recurrent), so
-  each step re-reads the whole prompt: about 2 ms a token on Iris Xe, which is why the
-  driver's system prompt is one line.
+  each look re-reads the whole prompt: on Iris Xe about 1.8 ms a token with the adapter, then
+  23 ms for each token it writes, which is why the system prompt is one line and why one
+  look gives many commands. Speculative (drafted) decoding runs but made replies slower.
 
 ## Memory and the session
 

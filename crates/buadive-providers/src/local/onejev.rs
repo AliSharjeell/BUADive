@@ -791,14 +791,15 @@ impl OneJevClient {
     }
 
     /// Mode A (`Dive-Vision-0.8B`): zero-image UIA DOM -> RIL v2 desktop reflex on the shared server.
-    /// The next command for the planner's steps, from the driver adapter. Names only `ids`.
-    pub async fn infer_driver(&self, request: &str, ids: &[&str]) -> Result<crate::local_reflex::LocalReflexReply> {
+    /// The commands for the planner's steps on this screen, from the driver adapter. Names only `ids`.
+    pub async fn infer_driver(&self, request: &str, ids: &[&str]) -> Result<crate::local::driver::DriverReply> {
         let _fg = self.acquire_foreground();
         let (port, _, _) = self.ensure_running().await?;
         let started = Instant::now();
         let body = json!({
             "prompt": crate::local::driver::driver_prompt(request),
-            "n_predict": 96,
+            // Eight actions with their text fit well within this.
+            "n_predict": 192,
             "temperature": 0.0,
             "top_k": 1,
             "cache_prompt": true,
@@ -807,7 +808,10 @@ impl OneJevClient {
             "stop": ["»", "<|im_end|>"],
             "lora": [{"id": 0, "scale": 1.0}]
         });
-        self.post_ril_completion(port, body, started, None).await
+        let raw_ril = self.complete_ril(port, body).await?;
+        let commands =
+            crate::local::driver::driver_commands(&raw_ril).map_err(|e| anyhow!("invalid Dive-Vision RIL: {e}"))?;
+        Ok(crate::local::driver::DriverReply { commands, raw_ril, elapsed_ms: started.elapsed().as_millis() as u64 })
     }
 
     pub async fn infer_dom_ril(
@@ -1035,13 +1039,8 @@ impl OneJevClient {
         Ok(())
     }
 
-    async fn post_ril_completion(
-        &self,
-        port: u16,
-        body: Value,
-        started: Instant,
-        scale_rect: Option<(i32, i32, i32, i32)>,
-    ) -> Result<crate::local_reflex::LocalReflexReply> {
+    /// The reply to a completion request, as one `«…»` command line.
+    async fn complete_ril(&self, port: u16, body: Value) -> Result<String> {
         let resp = self
             .http
             .post(format!("http://127.0.0.1:{port}/completion"))
@@ -1060,11 +1059,17 @@ impl OneJevClient {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        let raw_ril = if content.ends_with('»') {
-            format!("«{content}")
-        } else {
-            format!("«{content}»")
-        };
+        Ok(if content.ends_with('»') { format!("«{content}") } else { format!("«{content}»") })
+    }
+
+    async fn post_ril_completion(
+        &self,
+        port: u16,
+        body: Value,
+        started: Instant,
+        scale_rect: Option<(i32, i32, i32, i32)>,
+    ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let raw_ril = self.complete_ril(port, body).await?;
         let mut decision =
             crate::ril::parse_reflex_ril(&raw_ril).map_err(|e| anyhow!("invalid Dive-Vision RIL: {e}"))?;
         if let Some(rect) = scale_rect {

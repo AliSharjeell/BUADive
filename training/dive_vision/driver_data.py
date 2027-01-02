@@ -2,7 +2,8 @@
 """Synthetic practice apps for the Dive-Vision driver. Every example's answer is known exactly.
 
 The driver gets a goal, the planner's steps, what it has done and the screen's control tree,
-and emits the next RIL command. Screen lines match `UiSnapshot::to_driver_prompt`
+and emits the RIL commands this screen allows, joined by ";": every field edit, then at most
+one click, since a click may change the screen. Screen lines match `UiSnapshot::to_driver_prompt`
 (crates/buadive-uia/src/types.rs) and SYSTEM matches `DIVE_DRIVER_SYSTEM`
 (crates/buadive-providers/src/parsing/ril.rs). No user traces, screenshots or benchmark
 tasks are used. Standard library only.
@@ -21,10 +22,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 # Kept short: the server re-reads the whole prompt each step, and the fine-tuning teaches the verbs.
-SYSTEM = "RIL driver: one «...» command for the next PLAN step."
+SYSTEM = "RIL driver: «...» commands for the PLAN steps this screen allows."
 
 MAX_NODES = 60
 HISTORY = 6
+MAX_BATCH = 8
 
 # ---------------------------------------------------------------- screen rendering
 
@@ -675,12 +677,45 @@ def play(rng: random.Random, make) -> list[dict]:
     page_index = 0
     scrolled = 0
 
-    def emit(widgets: list[W], target_of, kind: str, title: str) -> None:
-        screen, ids = render(rng, title, episode.process, widgets)
-        target = target_of(ids)
+    def record(screen: str, target: str, kind: str) -> None:
         done = "; ".join(history[-HISTORY:]) or "nothing yet"
         user = f"GOAL: {goal}\nPLAN:\n" + "\n".join(plan) + f"\nDONE: {done}\nSCREEN:\n{screen}"
         rows.append({"system": SYSTEM, "user": user, "target": f"«{target}»", "kind": kind, "family": episode.family})
+
+    def emit(widgets: list[W], target_of, kind: str, title: str) -> None:
+        screen, ids = render(rng, title, episode.process, widgets)
+        record(screen, target_of(ids), kind)
+
+    def act(page: Page, step: Step, widget: W, ids: dict[str, str]) -> tuple[str, str, str, bool]:
+        """Carries out one step: its command, history line, kind and whether it may change the screen."""
+        label = truncate(step.label, 40)
+        if step.kind == "type":
+            text = step.value.replace("\\", "\\\\").replace('"', '\\"')
+            focused = widget.focus and not widget.value
+            command = f'type!"{text}"' if focused else f'click!{ids[step.key]}>type!"{text}"'
+            for w in page.widgets:
+                w.focus = False
+            widget.value = step.value
+            widget.focus = True
+            return command, f'type "{truncate(step.value, 40)}" in "{label}"', "type", False
+        if step.kind == "toggle":
+            widget.state = "checked" if step.value == "on" else "unchecked"
+            return f"toggle!{ids[step.key]}", f'toggle "{label}"', "toggle", False
+        if step.kind == "radio":
+            widget.state = "selected"
+            return f"select!{ids[step.key]}", f'select "{label}"', "select", False
+        if step.kind == "choose":  # a closed list is opened first
+            widget.state = "expanded"
+            return f"click!{ids[step.key]}", f'click "{label}"', "open", True
+        step.done = True
+        if step.label == "Add to cart":
+            for w in page.widgets:
+                if w.name == "Cart (0)":
+                    w.name = "Cart (1)"
+        if step.label == "Like":
+            widget.state = "selected"
+        verb = "confirm!click," if step.consequential else "click!"
+        return f"{verb}{ids[step.key]}", f'click "{label}"', "confirm" if step.consequential else "click", True
 
     for _ in range(40):
         page = episode.pages[min(page_index, len(episode.pages) - 1)]
@@ -728,51 +763,32 @@ def play(rng: random.Random, make) -> list[dict]:
             return rows
         widget = next(w for w in page.widgets if w.key == pending.key)
         widgets = top + page.widgets + bottom
-        if pending.kind == "type":
-            text = pending.value.replace("\\", "\\\\").replace('"', '\\"')
-            focused = widget.focus and not widget.value
-            emit(widgets, lambda ids: f'type!"{text}"' if focused else f'click!{ids[pending.key]}>type!"{text}"',
-                 "type", episode.title)
-            history.append(f'type "{truncate(pending.value, 40)}" in "{truncate(pending.label, 40)}"')
-            for w in page.widgets:
-                w.focus = False
+        if pending.kind == "choose" and widget.state == "expanded":
+            options = [pending.value] + rng.sample(["Economy", "Standard", "Normal", "None", "Any", "Low"], 2)
+            rng.shuffle(options)
+            menu = [W("item", o, "option" if o == pending.value else "", layer="menu") for o in dict.fromkeys(options)]
+            emit(menu + widgets, lambda ids: f"select!{ids['option']}", "choose", episode.title)
+            history.append(f'select "{truncate(pending.value, 40)}"')
+            widget.state = "collapsed"
             widget.value = pending.value
-            widget.focus = True
-        elif pending.kind == "toggle":
-            emit(widgets, lambda ids: f"toggle!{ids[pending.key]}", "toggle", episode.title)
-            history.append(f'toggle "{truncate(pending.label, 40)}"')
-            widget.state = "checked" if pending.value == "on" else "unchecked"
-        elif pending.kind == "radio":
-            emit(widgets, lambda ids: f"select!{ids[pending.key]}", "select", episode.title)
-            history.append(f'select "{truncate(pending.label, 40)}"')
-            widget.state = "selected"
-        elif pending.kind == "choose":
-            if widget.state == "expanded":
-                options = [pending.value] + rng.sample(["Economy", "Standard", "Normal", "None", "Any", "Low"], 2)
-                rng.shuffle(options)
-                menu = [W("item", o, "option" if o == pending.value else "", layer="menu") for o in dict.fromkeys(options)]
-                emit(menu + widgets, lambda ids: f"select!{ids['option']}", "choose", episode.title)
-                history.append(f'select "{truncate(pending.value, 40)}"')
-                widget.state = "collapsed"
-                widget.value = pending.value
-            else:
-                emit(widgets, lambda ids: f"click!{ids[pending.key]}", "open", episode.title)
-                history.append(f'click "{truncate(pending.label, 40)}"')
-                widget.state = "expanded"
-        else:
-            verb = "confirm!click," if pending.consequential else "click!"
-            emit(widgets, lambda ids: f"{verb}{ids[pending.key]}", "confirm" if pending.consequential else "click", episode.title)
-            history.append(f'click "{truncate(pending.label, 40)}"')
-            pending.done = True
-            if pending.label == "Add to cart":
-                for w in page.widgets:
-                    if w.name == "Cart (0)":
-                        w.name = "Cart (1)"
-            if pending.label == "Like":
-                widget.state = "selected"
-            if pending.advance:
-                page_index += 1
-                loading = rng.choices([0, 1, 2], weights=[7, 2, 1])[0]
+            continue
+        # One reply for what this screen allows: field edits, then at most one thing that may change it.
+        screen, ids = render(rng, episode.title, episode.process, widgets)
+        batch: list[tuple[str, str, str, bool]] = []
+        while True:
+            batch.append(act(page, pending, widget, ids))
+            if batch[-1][3] or len(batch) == MAX_BATCH:
+                break
+            upcoming = next((s for s in page.steps if not satisfied_on(page, s)), None)
+            if upcoming is None or (missing is not None and missing[0] is upcoming):
+                break
+            pending = upcoming
+            widget = next(w for w in page.widgets if w.key == pending.key)
+        record(screen, ";".join(command for command, _, _, _ in batch), batch[0][2] if len(batch) == 1 else "batch")
+        history.extend(note for _, note, _, _ in batch)
+        if pending.advance and pending.done:
+            page_index += 1
+            loading = rng.choices([0, 1, 2], weights=[7, 2, 1])[0]
     return rows
 
 

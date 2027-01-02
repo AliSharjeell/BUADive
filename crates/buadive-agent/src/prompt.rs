@@ -299,7 +299,7 @@ pub fn core_system_prompt() -> &'static str {
 }
 
 /// Listed just before `play` when the local driver can be used.
-const DRIVE_TOOL: &str = "- drive {steps:[\"...\"]} (a local model does routine steps itself from the control list, about 10x faster than you: fill fields, tick boxes, press buttons, pick options. Give each step with the exact text to type, e.g. [\"Type London into To\",\"Tick Direct flights only\",\"Click Search flights\"]. It hands back when a step is unclear or its control is missing; check the screen after. Not for reading, games or drawing.)\n";
+const DRIVE_TOOL: &str = "- drive {steps:[\"...\"]} (a local model carries out routine steps from the control list across several screens without waiting on you in between: fill fields, tick boxes, press buttons, pick options. Give each step with the control's name and the exact text to type, e.g. [\"Click New ticket\",\"Type VPN keeps dropping into Subject\",\"Click Submit ticket\"]. Use it when the steps cross screens; act on a single screen yourself. It hands back when a step is unclear or its control is missing; check the screen after. Not for reading, games or drawing.)\n";
 
 /// The planner's instructions, with `drive` listed when it can be used.
 pub fn planner_prompt(drive: bool) -> &'static str {

@@ -3,7 +3,37 @@
 
 use std::path::PathBuf;
 
-use crate::ril::DIVE_DRIVER_SYSTEM;
+use crate::ril::{parse_reflex_ril, ReflexDecision, DIVE_DRIVER_SYSTEM};
+
+/// One reply from the driver.
+pub struct DriverReply {
+    /// Its commands, in the order to carry them out.
+    pub commands: Vec<ReflexDecision>,
+    pub raw_ril: String,
+    pub elapsed_ms: u64,
+}
+
+/// The commands of one reply, `«a;b;c»`: each is an ordinary RIL command.
+pub fn driver_commands(raw: &str) -> Result<Vec<ReflexDecision>, String> {
+    let body = raw.trim();
+    let body = body.strip_prefix('«').unwrap_or(body);
+    let body = body.strip_suffix('»').unwrap_or(body);
+    let (mut commands, mut start, mut quoted, mut escaped) = (Vec::new(), 0, false, false);
+    for (at, ch) in body.char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                commands.push(&body[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    commands.push(&body[start..]);
+    commands.into_iter().map(|command| parse_reflex_ril(&format!("«{command}»"))).collect()
+}
 
 /// The driver adapter's name in the vision pack.
 pub const DRIVER_ADAPTER_FILE: &str = "dive-vision-0.8b-driver-lora-f16.gguf";
@@ -41,9 +71,10 @@ pub fn driver_prompt(request: &str) -> String {
     )
 }
 
-/// One command (or a click then typing), naming only controls that are on this screen.
+/// Up to eight actions for this screen joined by ";", or one reply that stands alone, naming
+/// only controls that are on the screen.
 pub fn driver_grammar(ids: &[&str]) -> String {
-    let mut actions = vec![r#"type-act"#, "key-act", "scroll", "noop", "done-act", "escalate"];
+    let mut actions = vec![r#"type-act"#, "key-act"];
     let mut eid = String::new();
     if !ids.is_empty() {
         actions.splice(0..0, ["click", "toggle", "select", "confirm"]);
@@ -55,7 +86,8 @@ pub fn driver_grammar(ids: &[&str]) -> String {
         );
     }
     format!(
-        "root ::= action \"»\"\naction ::= {}\n{eid}\
+        "root ::= (action (\";\" action){{0,7}} | solo) \"»\"\naction ::= {}\n\
+         solo ::= scroll | noop | done-act | escalate\n{eid}\
          type-act ::= \"type!\" qstr\n\
          key-act ::= \"key!\" [a-z0-9+_]{{1,32}}\n\
          scroll ::= \"scroll!\" (\"up\" | \"down\" | \"left\" | \"right\") \",\" [0-9]{{1,2}}\n\
@@ -97,5 +129,16 @@ mod tests {
         assert!(grammar.contains("action ::= click | toggle | select | confirm | type-act"));
         let empty = driver_grammar(&[]);
         assert!(!empty.contains("eid") && !empty.contains("click"), "{empty}");
+    }
+
+    #[test]
+    fn a_reply_holds_several_commands_in_order() {
+        let commands = driver_commands(r#"«click!e3>type!"a; b \"c\"";toggle!e5;confirm!click,e9»"#).unwrap();
+        assert_eq!(commands.len(), 3);
+        let ReflexDecision::Actions { steps, .. } = &commands[0] else { panic!("{:?}", commands[0]) };
+        assert_eq!(steps[1].step.args["text"], r#"a; b "c""#);
+        assert!(matches!(commands[2], ReflexDecision::Confirm(_)));
+        assert_eq!(driver_commands("«noop!»").unwrap(), [ReflexDecision::Noop]);
+        assert!(driver_commands("«click!e3;»").is_err());
     }
 }

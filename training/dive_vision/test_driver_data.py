@@ -40,15 +40,22 @@ class DriverData(unittest.TestCase):
 
     def test_every_answer_names_a_control_on_its_screen(self):
         for families in (TRAIN_FAMILIES, VAL_FAMILIES):
-            for row in generate(random.Random(3), families, 200):
+            rows = generate(random.Random(3), families, 200)
+            self.assertTrue(any(row["kind"] == "batch" for row in rows))
+            for row in rows:
                 screen = row["user"].split("SCREEN:\n", 1)[1]
                 ids = {part.split()[0] for part in screen.replace("[menu] ", "").replace("[dialog] ", "").splitlines()[1:]}
-                for atom in row["target"].strip("«»").split(">"):
-                    verb, _, arg = atom.partition("!")
-                    if verb in ("click", "toggle", "select"):
-                        self.assertIn(arg, ids, row["target"])
-                    if verb == "confirm":
-                        self.assertIn(arg.split(",", 1)[1], ids, row["target"])
+                commands = re.findall(r'(?:"(?:\\.|[^"\\])*"|[^;"])+', row["target"].strip("«»"))
+                for position, command in enumerate(commands):
+                    for atom in command.split(">"):
+                        verb, _, arg = atom.partition("!")
+                        if verb in ("click", "toggle", "select"):
+                            self.assertIn(arg, ids, row["target"])
+                        if verb == "confirm":
+                            self.assertIn(arg.split(",", 1)[1], ids, row["target"])
+                    # Only a last command may change the screen: a button or list, not a field edit.
+                    if command.startswith(("confirm!", "click!")) and ">type!" not in command:
+                        self.assertEqual(position, len(commands) - 1, row["target"])
 
 
 if __name__ == "__main__":

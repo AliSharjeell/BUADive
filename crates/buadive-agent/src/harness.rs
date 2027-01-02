@@ -911,6 +911,11 @@ impl AgentHarness {
             &input.text,
         );
         let _observer_guard = ObserverGuard(self.observer.clone());
+        if crate::drive::offered(&cfg) {
+            // Loading the model takes seconds: do it while the planner thinks, not on the
+            // first `drive` step.
+            tokio::spawn(async { buadive_providers::shared_onejev().warm_up().await });
+        }
 
         let mut account = cfg.account_id(&cfg.provider);
         let mut providers = self.providers.for_account(account).with_cli_isolation(cfg.cli_isolation_enabled());
