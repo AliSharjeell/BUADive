@@ -3645,7 +3645,7 @@ mod tests {
         assert_eq!(rt.state.cfg_snapshot.overlay_scale.size_percent, 125);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn notch_lock_and_reset_change_only_the_notch_position() {
         let mut state = CompanionState::preview_demo();

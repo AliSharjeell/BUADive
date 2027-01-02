@@ -126,7 +126,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             )))
-            .children(cfg!(windows).then(|| toggle_row(
+            .children(cfg!(any(windows, target_os = "macos")).then(|| toggle_row(
                 tr(lang, "Lock notch position"),
                 tr(lang, "Turn off to drag the notch anywhere on screen. It stays where you leave it."),
                 s.cfg_snapshot.notch_locked,
@@ -136,7 +136,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             )))
-            .children((cfg!(windows) && s.cfg_snapshot.notch_anchor.is_some()).then(|| line()
+            .children((cfg!(any(windows, target_os = "macos")) && s.cfg_snapshot.notch_anchor.is_some()).then(|| line()
                 .child(label_column().gap(2.0)
                     .child(text(tr(lang, "Moved notch")).font(ui_style(lang, 13.0, 500.0).lh(16.0)).color(text_primary()))
                     .child(text(tr(lang, "Put the notch back on the screen edge chosen above."))

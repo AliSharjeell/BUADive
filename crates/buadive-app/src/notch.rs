@@ -267,7 +267,7 @@ struct NotchWindowState {
     hovered_stop: bool,
     hovered_hide: bool,
     tracking_mouse: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     drag: Option<NotchDrag>,
     output_page: usize,
     page_timestamp: Option<Instant>,
@@ -300,10 +300,10 @@ struct NotchWindowState {
 }
 
 /// A press on the notch body. It moves the notch once the pointer travels past a small threshold.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Clone, Copy, Debug)]
 struct NotchDrag {
-    /// Physical desktop point at button down and the point grabbed inside the panel.
+    /// Desktop point at button down (physical pixels on Windows, top-down points on macOS) and the point grabbed inside the panel.
     pointer: (i32, i32),
     grab: (f32, f32),
     /// Idle centre that reproduces the dragged window. Valid once `moving` is set.
@@ -311,7 +311,7 @@ struct NotchDrag {
     moving: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl NotchDrag {
     fn past_threshold(self, pointer: (i32, i32), dpi: f32) -> bool {
         let dx = pointer.0.abs_diff(self.pointer.0);
@@ -329,7 +329,7 @@ impl NotchDrag {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn notch_drag_tolerates_click_jitter_and_tracks_the_grab_across_dpi_changes() {
     let drag = NotchDrag { pointer: (300, 15), grab: (0.25, 0.5), moving: false, anchor: (0, 0) };
@@ -344,14 +344,14 @@ fn notch_drag_tolerates_click_jitter_and_tracks_the_grab_across_dpi_changes() {
 
 /// Where the user left the idle notch, or None for the edge chosen in settings.
 fn notch_anchor(st: &NotchWindowState) -> Option<(i32, i32)> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         if let Some(drag) = st.drag.filter(|d| d.moving) {
             return Some(drag.anchor);
         }
         st.shared.config.read().notch_anchor
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = st;
         None
@@ -359,7 +359,7 @@ fn notch_anchor(st: &NotchWindowState) -> Option<(i32, i32)> {
 }
 
 /// Whether a press here may move the notch instead of operating one of its buttons.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn draggable(st: &NotchWindowState, x: i32, y: i32) -> bool {
     !st.shared.config.read().notch_locked
         && inside_notch(st, x, y)
@@ -371,7 +371,7 @@ fn draggable(st: &NotchWindowState, x: i32, y: i32) -> bool {
 }
 
 /// Changes a notch placement preference from the notch itself and saves it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn update_notch_config(hwnd: Window, change: impl FnOnce(&mut AppConfig)) {
     if let Some(st) = state_slot().lock().as_mut() {
         {
@@ -425,7 +425,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         hovered_stop: false,
         hovered_hide: false,
         tracking_mouse: false,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         drag: None,
         output_page: 0,
         page_timestamp: None,
@@ -1505,6 +1505,12 @@ fn render_and_present(hwnd: Window) {
         if let Some(anchor) = anchor {
             let idle_h = (IDLE_H as f32 * st.scale).round() as i32;
             platform::present_anchored(hwnd, &frame, anchor, idle_h);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(anchor) = anchor {
+            let idle_h = (IDLE_H as f32 * st.scale / st.backing_scale.max(1.0)).round() as i32;
+            platform::present_anchored(hwnd, &frame, st.backing_scale, anchor, idle_h);
             return;
         }
         present(hwnd, &frame, st.backing_scale, st.motion.lift.value, bottom);
@@ -3355,7 +3361,7 @@ fn panel_origin(bounds: (i32, i32, i32, i32), width: i32, inset: i32) -> (i32, i
 
 /// Idle centre that reproduces `rect`. The notch grows away from the nearer horizontal edge
 /// of `work`, so one left near the bottom of the screen expands upward.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn rect_anchor(work: (i32, i32, i32, i32), rect: (i32, i32, i32, i32), idle_h: i32) -> (i32, i32) {
     let (left, top, right, bottom) = rect;
     let half = idle_h.div_euclid(2);
@@ -3364,7 +3370,7 @@ fn rect_anchor(work: (i32, i32, i32, i32), rect: (i32, i32, i32, i32), idle_h: i
 }
 
 /// Top-left corner of a notch of `size` whose idle centre is `anchor`, kept inside `work`.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn anchored_origin(
     work: (i32, i32, i32, i32),
     anchor: (i32, i32),
