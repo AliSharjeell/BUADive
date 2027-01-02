@@ -61,7 +61,7 @@ just that region, and caps waits at 3 seconds, because a game does not wait for 
 A model call per move is far too slow for a moving or timed game, so the planner writes a
 short [Rhai](https://rhai.rs) script once and `play` (`play.rs`) runs it on the game
 picture about 60 times a second. It reads pixels (colour patches, board cells, what moved)
-and presses game keys or the mouse, in the coordinates of the newest screenshot. It cannot
+and the things a small detector finds, and presses game keys or the mouse, in the coordinates of the newest screenshot. It cannot
 press Ctrl, Alt, Windows or Escape, or click a send, buy or delete button. It ends on Stop,
 when the window loses focus, when the picture stops changing or at its time limit, and
 returns its report with the final picture. Dive-Vision's background reads pause meanwhile:
@@ -76,6 +76,16 @@ short swipe waits until one of the clicked spots changes (a spot that never chan
 game up) and learns the delay as it goes; otherwise a script hits the same target again. Clicks and drags on points that
 another window or the taskbar covers are not sent. There are no per-game solvers: the
 script is the model's.
+
+Where colour cannot separate things from a busy background, a script calls `objects()`.
+`detect.rs` runs a network of 224,000 weights (`crates/buadive-agent/models/play_detector.onnx`,
+built into the program) on the CPU through ONNX Runtime. It says where the things in the picture
+are, not what they are. Things that look alike share a `kind` (by their colours), and each keeps
+an `id` and a speed from one frame to the next. `training/play_detector` trains it only on scenes
+drawn in code, so the benchmark games test it honestly. ONNX Runtime comes with the voice pack;
+without it `objects()` says so and the other functions work as before. A process may have one
+ONNX Runtime environment, so voice detection and the detector share
+`buadive_voice::onnx_environment`.
 
 Placing windows is also one call: `window_control` snaps, tiles and moves them between
 monitors natively (`buadive-cursor/src/window_layout.rs`, Windows only), so the model never

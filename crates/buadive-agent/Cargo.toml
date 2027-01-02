@@ -13,6 +13,7 @@ buadive-uia.workspace = true
 buadive-voice.workspace = true
 chrono.workspace = true
 cozy-chess = "0.3.4"
+ort.workspace = true
 parking_lot.workspace = true
 rhai.workspace = true
 serde.workspace = true

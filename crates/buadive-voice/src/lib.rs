@@ -26,7 +26,7 @@ pub use echo::{microphone_access, show_microphone_modes};
 pub use ffi::TranscribeEngine;
 pub use resampler::Resampler16k;
 pub use ring::{AudioRingBuffer, TimestampedFrame};
-pub use silero::{SileroVad, VadEngine};
+pub use silero::{onnx_environment, SileroVad, VadEngine};
 pub use speaker::{extract_voice_embedding, SpeakerProfile, SpeakerVerdict, SpeakerVerifier};
 pub use speech_out::SpeechFeedbackGuard;
 pub use steerer::{

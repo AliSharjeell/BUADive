@@ -4,6 +4,7 @@
 //! reactions once and this runs them. The script sees only the play area, presses only
 //! game keys, and ends on Stop, a lost window, a still picture or its time limit.
 
+use crate::detect;
 use crate::executor::ShotTransform;
 use anyhow::{anyhow, Result};
 use buadive_core::SteeringHub;
@@ -154,6 +155,8 @@ struct Session {
     still_spots: u8,
     /// Whether the game reacts to where the pointer is, so every click waits for it to see.
     pointer_matters: bool,
+    /// What `objects()` has seen.
+    tracker: detect::Tracker,
     report: PlayReport,
 }
 
@@ -367,6 +370,31 @@ impl Session {
             .collect()
     }
 
+    /// The detector's things in `area` of the last look, as the script gets them.
+    fn objects(&mut self, (x0, y0, x1, y1): (i64, i64, i64, i64)) -> Result<Array, Fail> {
+        self.check()?;
+        if x1 - x0 < 8 || y1 - y0 < 8 || self.frame.is_empty() {
+            return Ok(Array::new());
+        }
+        let (width, area) = (self.width as usize, (x0 as usize, y0 as usize, x1 as usize, y1 as usize));
+        let found = detect::find(&self.frame, width, area).map_err(|e| fail(format!("objects(): {e}")))?;
+        let things = self.tracker.follow(&found, &self.frame, width, self.looked);
+        Ok(things
+            .into_iter()
+            .map(|t| {
+                let mut map = Map::new();
+                for (key, value) in [("x", t.x), ("y", t.y), ("w", t.w), ("h", t.h), ("vx", t.vx), ("vy", t.vy)] {
+                    map.insert(key.into(), (value.round() as i64).into());
+                }
+                for (key, value) in [("color", t.colour), ("kind", t.kind), ("id", t.id)] {
+                    map.insert(key.into(), value.into());
+                }
+                map.insert("score".into(), (f64::from(t.score * 100.0).round() / 100.0).into());
+                map.into()
+            })
+            .collect())
+    }
+
     fn input(&mut self) -> Result<(), Fail> {
         self.check()?;
         self.inputs += 1;
@@ -551,6 +579,15 @@ fn register(engine: &mut Engine, session: &Rc<RefCell<Session>>) {
         Ok(s.grid(area, num(&cols)?, num(&rows)?))
     });
 
+    on!("objects", |s| -> Array {
+        let all = (0, 0, s.width, s.height);
+        s.objects(all)
+    });
+    on!("objects", |s, x: Dynamic, y: Dynamic, w: Dynamic, h: Dynamic| -> Array {
+        let area = s.clip(num(&x)?, num(&y)?, num(&w)?, num(&h)?);
+        s.objects(area)
+    });
+
     on!("press", |s, key: ImmutableString| -> () { s.press(&key) });
     on!("release", |s, key: ImmutableString| -> () { s.release(&key) });
     on!("tap", |s, key: ImmutableString| -> () {
@@ -645,6 +682,7 @@ pub fn run(script: &str, io: Box<dyn PlayIo>, (width, height): (i32, i32), limit
         latency: CLICK_SHOWS,
         still_spots: 0,
         pointer_matters: false,
+        tracker: detect::Tracker::default(),
         report: PlayReport::default(),
     }));
     let mut engine = Engine::new();
@@ -673,6 +711,9 @@ pub fn run(script: &str, io: Box<dyn PlayIo>, (width, height): (i32, i32), limit
     });
 
     let ast = engine.compile(script).map_err(|e| anyhow!("the play script does not compile: {e}"))?;
+    if script.contains("objects(") {
+        detect::warm_up(); // loading it mid-game would cost frames
+    }
     let first = session.borrow_mut().look();
     let outcome = first.and_then(|()| engine.run_ast(&ast));
 
