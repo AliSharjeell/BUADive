@@ -740,6 +740,8 @@ impl AgentHarness {
         let mut streamed_actions_count = 0usize;
         let mut started_before_speech_end = false;
         let mut verification_state = VerificationState::Executed;
+        let mut typed_text_mismatch: Option<String> = None;
+        let mut typed_text_unavailable = false;
         let mut full_uia_count = 0usize;
         let mut targeted_uia_count = 0usize;
         let mut local_cv_checks = 0usize;
@@ -2250,6 +2252,24 @@ impl AgentHarness {
                                 self.record_snapshot_visit(s);
                                 exec_gate.note_dom_refreshed();
                             }
+                            if tool == "type_text" {
+                                verification_state = if action.observed_effect {
+                                    VerificationState::Verified
+                                } else {
+                                    VerificationState::Executed
+                                };
+                                self.record_type_text_verification(
+                                    tool,
+                                    &args,
+                                    action.new_snapshot.as_ref(),
+                                    &run_id,
+                                    step,
+                                    &mut verification_state,
+                                    &mut typed_text_mismatch,
+                                    &mut typed_text_unavailable,
+                                    &mut recovery_note,
+                                );
+                            }
                             last_snap = action.new_snapshot;
                             if self.hub.is_cancelled() || action.aborted_by_user {
                                 let _ = emergency_release_all_inputs();
@@ -2367,9 +2387,19 @@ impl AgentHarness {
                                 }
                                 continue;
                             }
+                            if let Some(mismatch) = &typed_text_mismatch {
+                                final_summary = format!("Unable to verify typed text: {mismatch}");
+                                final_success = false;
+                                break 'planning;
+                            }
                             final_success = true;
-                            verification_state = if action.observed_effect { VerificationState::Verified }
-                                else { VerificationState::Executed };
+                            if tool != "type_text" {
+                                verification_state = if action.observed_effect {
+                                    VerificationState::Verified
+                                } else {
+                                    VerificationState::Executed
+                                };
+                            }
                             // Opening, switching and highlighting are visible.
                             final_quiet = true;
                             final_summary = std::mem::take(&mut last_action_report);
@@ -4050,6 +4080,17 @@ impl AgentHarness {
                                         else { VerificationState::Executed };
                                     model_executed_actions += 1;
                                 }
+                                self.record_type_text_verification(
+                                    &exec.tool,
+                                    &s_act.step.args,
+                                    exec.new_snapshot.as_ref(),
+                                    &run_id,
+                                    step,
+                                    &mut verification_state,
+                                    &mut typed_text_mismatch,
+                                    &mut typed_text_unavailable,
+                                    &mut recovery_note,
+                                );
                                 if is_non_nav_interaction_tool(&exec.tool) {
                                     non_nav_actions_executed += 1;
                                 }
@@ -4950,6 +4991,11 @@ impl AgentHarness {
                             continue;
                         }
                     }
+                    if let Some(mismatch) = &typed_text_mismatch {
+                        final_summary = format!("Unable to verify typed text: {mismatch}");
+                        final_success = false;
+                        break 'planning;
+                    }
                     final_success = completion_supported(&input.text, &summary);
                     final_quiet = quiet;
                     final_summary = summary;
@@ -5588,6 +5634,12 @@ impl AgentHarness {
                             {
                                 premature_done_rejects += 1;
                                 recovery_note = "[VERIFY END STATE] This batch reports an intermediate result. Recheck the relevant state against the requested outcome. Do not repeat completed actions.".into();
+                                break;
+                            }
+                            if let Some(mismatch) = &typed_text_mismatch {
+                                final_summary =
+                                    format!("Unable to verify typed text: {mismatch}");
+                                final_success = false;
                                 break;
                             }
                             final_success = completion_supported(&input.text, &final_summary);
@@ -6251,6 +6303,17 @@ impl AgentHarness {
                                     }
                                     (_, fresh) => fresh,
                                 };
+                                self.record_type_text_verification(
+                                    &planned.tool,
+                                    &planned.args,
+                                    observed.as_ref(),
+                                    &run_id,
+                                    step,
+                                    &mut verification_state,
+                                    &mut typed_text_mismatch,
+                                    &mut typed_text_unavailable,
+                                    &mut recovery_note,
+                                );
                                 if let Some(new_snap) = observed {
                                     self.record_snapshot_visit(&new_snap);
                                     // D4.2: Observe live browser URL/tab/window so switching tabs or
@@ -6413,6 +6476,13 @@ impl AgentHarness {
         }
         if !silent && final_summary.is_empty() {
             final_summary = format!("Reached max steps ({}).", cfg.max_steps);
+        }
+        if let Some(mismatch) = typed_text_mismatch {
+            final_summary = format!("Unable to verify typed text: {mismatch}");
+            final_success = false;
+            verification_state = VerificationState::Uncertain;
+        } else if typed_text_unavailable && verification_state == VerificationState::Verified {
+            verification_state = VerificationState::Uncertain;
         }
 
         // The action cue fades independently, even for tasks shorter than one frame.
@@ -6651,6 +6721,90 @@ impl AgentHarness {
                 }
             }
             sync(&snap.window.title, labels);
+        }
+    }
+
+    fn record_type_text_verification(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        snapshot: Option<&UiSnapshot>,
+        run_id: &str,
+        step: usize,
+        verification_state: &mut VerificationState,
+        typed_text_mismatch: &mut Option<String>,
+        typed_text_unavailable: &mut bool,
+        recovery_note: &mut String,
+    ) {
+        if tool != "type_text" {
+            return;
+        }
+        let readback = if args
+            .get("press_enter")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            crate::verify::TextReadback::Unavailable {
+                reason: "Enter may submit or transform the field value before readback.".into(),
+            }
+        } else {
+            snapshot
+                .map(|snap| {
+                    crate::verify::verify_typed_text(
+                        snap,
+                        args.get("id").and_then(|v| v.as_str()),
+                        args.get("name").and_then(|v| v.as_str()),
+                        args.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                        args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false),
+                    )
+                })
+                .unwrap_or_else(|| crate::verify::TextReadback::Unavailable {
+                    reason: "No post-action UIA snapshot was available.".into(),
+                })
+        };
+        match readback {
+            crate::verify::TextReadback::Match { .. } => {
+                *typed_text_mismatch = None;
+                *typed_text_unavailable = false;
+                *verification_state = VerificationState::Verified;
+            }
+            crate::verify::TextReadback::Mismatch {
+                control,
+                expected,
+                actual,
+            } => {
+                let evidence = format!(
+                    "Typed text mismatch in '{control}': expected {expected:?}, observed {actual:?}."
+                );
+                *typed_text_mismatch = Some(evidence.clone());
+                *typed_text_unavailable = false;
+                *verification_state = VerificationState::Uncertain;
+                *recovery_note = format!(
+                    "[TYPED TEXT MISMATCH] {evidence} Re-focus the intended field, correct it, and verify the actual value before reporting completion."
+                );
+                self.traces.push_event(
+                    run_id,
+                    TraceEvent::new(
+                        step,
+                        TraceEventKind::Error,
+                        "Typed text mismatch",
+                        &evidence,
+                    ),
+                );
+            }
+            crate::verify::TextReadback::Unavailable { reason } => {
+                *typed_text_unavailable = true;
+                *verification_state = VerificationState::Uncertain;
+                self.traces.push_event(
+                    run_id,
+                    TraceEvent::new(
+                        step,
+                        TraceEventKind::StatusUpdate,
+                        "Typed text readback unavailable",
+                        &reason,
+                    ),
+                );
+            }
         }
     }
 
