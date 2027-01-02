@@ -427,7 +427,15 @@ const APP_CMD_PHRASES: &[(&str, AppCommand)] = &[
     ("창열어", AppCommand::OpenWindow),
     ("답변숨겨", AppCommand::HideOutput),
     ("답변닫아", AppCommand::HideOutput),
+    ("팝업닫아", AppCommand::HideOutput),
+    ("팝업숨겨", AppCommand::HideOutput),
     ("다봤어", AppCommand::HideOutput),
+    ("바탕화면텍스트배치", AppCommand::PlaceDesktopText),
+    ("화면텍스트배치", AppCommand::PlaceDesktopText),
+    ("텍스트배치", AppCommand::PlaceDesktopText),
+    ("바탕화면텍스트지워", AppCommand::ClearDesktopText),
+    ("바탕화면텍스트닫아", AppCommand::ClearDesktopText),
+    ("텍스트지워", AppCommand::ClearDesktopText),
     ("읽기중지", AppCommand::StopSpeaking),
     ("읽기멈춰", AppCommand::StopSpeaking),
     ("그만읽어", AppCommand::StopSpeaking),
@@ -662,6 +670,9 @@ mod tests {
         assert_eq!(app_commands("노치 숨겨"), Some(vec![AppCommand::HideNotch]));
         assert_eq!(app_commands("노치 보여줘"), Some(vec![AppCommand::ShowNotch]));
         assert_eq!(app_commands("답변 숨겨"), Some(vec![AppCommand::HideOutput]));
+        assert_eq!(app_commands("팝업 닫아"), Some(vec![AppCommand::HideOutput]));
+        assert_eq!(app_commands("바탕화면 텍스트 배치"), Some(vec![AppCommand::PlaceDesktopText]));
+        assert_eq!(app_commands("바탕화면 텍스트 지워"), Some(vec![AppCommand::ClearDesktopText]));
         assert_eq!(app_commands("조용히 해"), Some(vec![AppCommand::StopSpeaking]));
         assert_eq!(
             app_commands("마이크 꺼 그리고 노치 숨겨"),

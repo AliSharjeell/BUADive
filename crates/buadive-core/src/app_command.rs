@@ -13,6 +13,8 @@ pub enum AppCommand {
     HideNotch,
     ShowNotch,
     OpenWindow,
+    PlaceDesktopText,
+    ClearDesktopText,
 }
 use AppCommand::*;
 
@@ -21,9 +23,12 @@ impl AppCommand {
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             "stop_listening" => Some(StopListening),
+            "hide_output" => Some(HideOutput),
             "hide_notch" => Some(HideNotch),
             "show_notch" => Some(ShowNotch),
             "open_window" => Some(OpenWindow),
+            "place_desktop_text" => Some(PlaceDesktopText),
+            "clear_desktop_text" => Some(ClearDesktopText),
             _ => None,
         }
     }
@@ -112,7 +117,17 @@ static PHRASES: LazyLock<Vec<(String, AppCommand)>> = LazyLock::new(|| {
     add(OpenWindow, &["ouvre", "ouvrir", "montre", "affiche", "afficher"],
         &["bua dive", "buadive", "ta fenetre", "tes parametres", "tes reglages", "la fenetre de bua dive"], "");
     add(HideOutput, &["hide", "dismiss", "close"], &[
-        "output", "the output", "the notch output", "notch output", "the reply", "reply", "the answer",
+        "output", "the output", "the notch output", "notch output", "the reply", "reply",
+        "the answer", "answer", "popup", "the popup", "pop up", "the pop up", "that popup",
+        "this popup", "the explanation",
+    ], "");
+    add(PlaceDesktopText, &["place", "pin", "add"], &[
+        "text on desktop", "text on the desktop", "desktop text", "a desktop note",
+        "a desktop label", "text on screen", "text on the screen",
+    ], "");
+    add(ClearDesktopText, &["clear", "close", "hide", "remove", "dismiss"], &[
+        "desktop text", "the desktop text", "all desktop text", "placed text",
+        "the placed text", "desktop labels", "all popups", "the popups", "popups",
     ], "");
     for phrase in ["done reading", "im done reading", "finished reading"] {
         out.push((phrase.into(), HideOutput));
@@ -247,7 +262,12 @@ mod tests {
     fn natural_variations_map_to_app_commands() {
         for (text, want) in [
             ("Hide the output, please.", vec![HideOutput]),
+            ("Close the popup, please.", vec![HideOutput]),
+            ("Dismiss popup.", vec![HideOutput]),
             ("Done reading.", vec![HideOutput]),
+            ("Place text on the desktop.", vec![PlaceDesktopText]),
+            ("Clear desktop text.", vec![ClearDesktopText]),
+            ("Close all popups.", vec![ClearDesktopText]),
             ("Quiet!", vec![StopSpeaking]),
             ("Shush and hide the reply.", vec![StopSpeaking, HideOutput]),
             ("Stop listening.", vec![StopListening]),

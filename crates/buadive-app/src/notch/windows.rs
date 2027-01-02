@@ -60,11 +60,15 @@ const TRAY_ICON_ID: u32 = 0xBD02;
 // Notch placement items in the tray menu. 1 and 2 belong to `TrayCommand`.
 const TRAY_LOCK_ID: usize = 3;
 const TRAY_RESET_ID: usize = 4;
+const TRAY_PLACE_TEXT_ID: usize = 5;
+const TRAY_CLEAR_TEXT_ID: usize = 6;
 
 enum TrayPick {
     Command(TrayCommand),
     ToggleLock,
     ResetPosition,
+    PlaceDesktopText,
+    ClearDesktopText,
 }
 const WM_TRAY_ICON: u32 = WM_APP + 17;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -318,7 +322,17 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayPick> {
         let quit_w = wide("Quit BUA Dive");
         let lock_w = wide("Lock notch position");
         let reset_w = wide("Reset notch position");
+        let place_w = wide("Place desktop text");
+        let clear_w = wide("Clear desktop text");
         let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), PCWSTR(open_w.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_PLACE_TEXT_ID, PCWSTR(place_w.as_ptr()));
+        let clear_flags = if buadive_cursor::desktop_notes::active_count() > 0 {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let _ = AppendMenuW(menu, clear_flags, TRAY_CLEAR_TEXT_ID, PCWSTR(clear_w.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let lock = if locked { MF_STRING | MF_CHECKED } else { MF_STRING };
         let _ = AppendMenuW(menu, lock, TRAY_LOCK_ID, PCWSTR(lock_w.as_ptr()));
@@ -344,6 +358,8 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayPick> {
         match picked.0 as usize {
             TRAY_LOCK_ID => Some(TrayPick::ToggleLock),
             TRAY_RESET_ID => Some(TrayPick::ResetPosition),
+            TRAY_PLACE_TEXT_ID => Some(TrayPick::PlaceDesktopText),
+            TRAY_CLEAR_TEXT_ID => Some(TrayPick::ClearDesktopText),
             id => TrayCommand::from_id(id).map(TrayPick::Command),
         }
     }
@@ -444,6 +460,16 @@ unsafe extern "system" fn notch_wnd_proc(
                     }
                     Some(TrayPick::ResetPosition) => {
                         update_notch_config(hwnd, |cfg| cfg.notch_anchor = None);
+                    }
+                    Some(TrayPick::PlaceDesktopText) => {
+                        let scale = state_slot()
+                            .lock()
+                            .as_ref()
+                            .map_or_else(Default::default, |st| st.shared.config.read().overlay_scale);
+                        buadive_cursor::desktop_notes::start_place_text(scale);
+                    }
+                    Some(TrayPick::ClearDesktopText) => {
+                        buadive_cursor::desktop_notes::clear_all();
                     }
                     None => {}
                 }
