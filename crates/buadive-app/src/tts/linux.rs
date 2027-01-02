@@ -3,7 +3,10 @@ use anyhow::{Context, Result};
 use buadive_agent::{AgentHarness, AgentRunOutcome};
 use buadive_core::{AppConfig, SteeringHub, VoiceFeedbackMode};
 use buadive_voice::{
-    SpeechFeedbackGuard, VoiceEngine, kokoro::Kokoro, play_kokoro, speech_out::SpeechRequest,
+    SpeechFeedbackGuard, VoiceEngine,
+    kokoro::{self, Kokoro},
+    play_kokoro,
+    speech_out::SpeechRequest,
 };
 use parking_lot::RwLock;
 use std::{
@@ -14,6 +17,19 @@ use tokio::sync::{mpsc, oneshot};
 
 fn pack() -> Result<std::path::PathBuf> {
     Ok(crate::install::models_folder()?.join("kokoro"))
+}
+
+pub fn available_voices() -> Vec<(String, String)> {
+    let Ok(root) = pack() else {
+        return Vec::new();
+    };
+    kokoro::available_voices(&root)
+        .into_iter()
+        .map(|stem| {
+            let label = kokoro::voice_label(&stem);
+            (stem, label)
+        })
+        .collect()
 }
 
 pub fn installed() -> bool {
@@ -126,14 +142,21 @@ impl Speaker {
                     if stale() {
                         continue;
                     }
-                    let (rate, gain) = {
+                    let (rate, gain, preferred_voice) = {
                         let config = settings.read();
-                        (config.voice.speech_rate(), config.voice.speech_gain())
+                        (
+                            config.voice.speech_rate(),
+                            config.voice.speech_gain(),
+                            config.voice.selected_speech_voice().map(str::to_owned),
+                        )
                     };
                     // Keep the microphone available during model load and inference.
                     let synthesized = (|| -> Result<Option<Vec<i16>>> {
+                        let root = pack()?;
                         if model.is_none() {
-                            model = Some(Kokoro::load(&pack()?)?);
+                            model = Some(Kokoro::load_with_voice(&root, preferred_voice.as_deref())?);
+                        } else if let Some(kokoro) = model.as_mut() {
+                            kokoro.set_voice(&root, preferred_voice.as_deref())?;
                         }
                         if stale() {
                             return Ok(None);

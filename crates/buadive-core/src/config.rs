@@ -446,6 +446,9 @@ pub struct VoiceConfig {
     /// Loudness of spoken replies, in percent.
     #[serde(default = "default_speech_percent")]
     pub speech_volume: u16,
+    /// Preferred on-device spoken-reply voice (`None` = automatic default).
+    #[serde(default)]
+    pub speech_voice: Option<String>,
     /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
     #[serde(default = "default_voice_idle_unload_secs")]
     pub idle_unload_secs: u64,
@@ -580,6 +583,7 @@ impl Default for VoiceConfig {
             elevenlabs_voice_id: String::new(),
             speech_speed: default_speech_percent(),
             speech_volume: default_speech_percent(),
+            speech_voice: None,
             idle_unload_secs: default_voice_idle_unload_secs(),
             custom_speech_models: Vec::new(),
         }
@@ -595,6 +599,14 @@ impl VoiceConfig {
     /// Playback gain for spoken replies.
     pub fn speech_gain(&self) -> f32 {
         f32::from(self.speech_volume.min(100)) / 100.
+    }
+
+    /// Preferred on-device spoken-reply voice, if a non-empty voice was chosen.
+    pub fn selected_speech_voice(&self) -> Option<&str> {
+        self.speech_voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
     }
 
     pub fn narrates_task_execution(&self) -> bool {
@@ -1543,9 +1555,14 @@ mod tests {
     fn speech_speed_and_volume_default_to_normal_and_stay_in_range() {
         // A config saved before these settings existed.
         let mut saved = serde_json::to_value(VoiceConfig::default()).unwrap();
-        saved.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "speech_speed" | "speech_volume"));
+        saved.as_object_mut().unwrap().retain(|key, _| !matches!(key.as_str(), "speech_speed" | "speech_volume" | "speech_voice"));
         let mut voice: VoiceConfig = serde_json::from_value(saved).unwrap();
         assert_eq!((voice.speech_rate(), voice.speech_gain()), (1.0, 1.0));
+        assert_eq!(voice.selected_speech_voice(), None);
+        voice.speech_voice = Some("   ".into());
+        assert_eq!(voice.selected_speech_voice(), None);
+        voice.speech_voice = Some("Microsoft Zira".into());
+        assert_eq!(voice.selected_speech_voice(), Some("Microsoft Zira"));
         (voice.speech_speed, voice.speech_volume) = (10, 400);
         assert_eq!((voice.speech_rate(), voice.speech_gain()), (0.5, 1.0));
         (voice.speech_speed, voice.speech_volume) = (1000, 25);

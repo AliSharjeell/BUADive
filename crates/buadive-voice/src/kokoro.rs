@@ -16,22 +16,101 @@ use std::{
 
 const MAX_TOKENS: usize = 510;
 const STYLE_WIDTH: usize = 256;
+const VOICE_BYTES: usize = MAX_TOKENS * STYLE_WIDTH * size_of::<f32>();
+
+pub const DEFAULT_VOICE: &str = "am_michael";
 
 #[derive(Deserialize)]
 struct Config {
     vocab: HashMap<char, i64>,
 }
 
-/// In-process Kokoro-82M with an American English voice. Output is mono PCM at 24 kHz.
+fn valid_voice_stem(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Kokoro voice files (`*.f32`) available in `root`, with the default voice first.
+pub fn available_voices(root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut voices: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("f32") {
+                return None;
+            }
+            if entry.metadata().ok()?.len() != VOICE_BYTES as u64 {
+                return None;
+            }
+            let stem = path.file_stem()?.to_str()?;
+            valid_voice_stem(stem).then(|| stem.to_owned())
+        })
+        .collect();
+    voices.sort_by(|a, b| (a != DEFAULT_VOICE, a.as_str()).cmp(&(b != DEFAULT_VOICE, b.as_str())));
+    voices
+}
+
+/// Human-readable label for a Kokoro voice stem (e.g. `am_michael` → `Michael (US)`).
+pub fn voice_label(stem: &str) -> String {
+    if let Some((prefix, rest)) = stem.split_once('_')
+        && !rest.is_empty()
+    {
+        let accent = match prefix.as_bytes().first().copied() {
+            Some(b'a') => Some("US"),
+            Some(b'b') => Some("UK"),
+            _ => None,
+        };
+        let mut chars = rest.chars();
+        if let Some(first) = chars.next() {
+            let name = format!("{}{}", first.to_uppercase(), chars.as_str());
+            if let Some(accent) = accent {
+                return format!("{name} ({accent}, {stem})");
+            }
+            return format!("{name} ({stem})");
+        }
+    }
+    stem.to_owned()
+}
+
+fn resolve_voice_name(root: &Path, preferred: Option<&str>) -> String {
+    if let Some(name) = preferred.map(str::trim).filter(|name| valid_voice_stem(name))
+        && root.join(format!("{name}.f32")).is_file()
+    {
+        return name.to_owned();
+    }
+    DEFAULT_VOICE.to_owned()
+}
+
+fn load_voice_data(root: &Path, preferred: Option<&str>) -> Result<(String, Vec<f32>)> {
+    let voice_name = resolve_voice_name(root, preferred);
+    let voice = root.join(format!("{voice_name}.f32"));
+    let voice = decode_voice(
+        &fs::read(&voice).with_context(|| format!("reading {}", voice.display()))?,
+    )
+    .with_context(|| format!("parsing {}", voice.display()))?;
+    Ok((voice_name, voice))
+}
+
+/// In-process Kokoro-82M. Output is mono PCM at 24 kHz.
 pub struct Kokoro {
     session: Session,
     vocab: HashMap<char, i64>,
+    voice_name: String,
     voice: Vec<f32>,
     phonemizer: &'static Mutex<Espeak>,
 }
 
 impl Kokoro {
     pub fn load(root: &Path) -> Result<Self> {
+        Self::load_with_voice(root, None)
+    }
+
+    pub fn load_with_voice(root: &Path, preferred_voice: Option<&str>) -> Result<Self> {
         let config = root.join("config.json");
         let config: Config = serde_json::from_slice(
             &fs::read(&config).with_context(|| format!("reading {}", config.display()))?,
@@ -42,11 +121,7 @@ impl Kokoro {
             "Kokoro vocabulary lacks a space token"
         );
 
-        let voice = root.join("am_michael.f32");
-        let voice = decode_voice(
-            &fs::read(&voice).with_context(|| format!("reading {}", voice.display()))?,
-        )
-        .with_context(|| format!("parsing {}", voice.display()))?;
+        let (voice_name, voice) = load_voice_data(root, preferred_voice)?;
 
         let model = root.join("kokoro-v1.0.int8.onnx");
         ensure!(
@@ -68,9 +143,22 @@ impl Kokoro {
         Ok(Self {
             session,
             vocab: config.vocab,
+            voice_name,
             voice,
             phonemizer,
         })
+    }
+
+    /// Switches the active voice style table in place when the chosen voice changed.
+    pub fn set_voice(&mut self, root: &Path, preferred_voice: Option<&str>) -> Result<()> {
+        let target = resolve_voice_name(root, preferred_voice);
+        if self.voice_name == target {
+            return Ok(());
+        }
+        let (voice_name, voice) = load_voice_data(root, Some(&target))?;
+        self.voice_name = voice_name;
+        self.voice = voice;
+        Ok(())
     }
 
     /// 24 kHz samples of the text, spoken at `speed` times the voice's pace.
@@ -320,9 +408,32 @@ mod tests {
 
     #[test]
     fn decodes_the_little_endian_voice_table() {
-        let mut bytes = vec![0; MAX_TOKENS * STYLE_WIDTH * size_of::<f32>()];
+        let mut bytes = vec![0; VOICE_BYTES];
         bytes[..4].copy_from_slice(&0.5_f32.to_le_bytes());
         assert_eq!(decode_voice(&bytes).unwrap()[0], 0.5);
         assert!(decode_voice(&bytes[..4]).is_err());
+    }
+
+    #[test]
+    fn lists_valid_kokoro_voices_and_rejects_unsafe_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "buadive-kokoro-voices-{}",
+            buadive_core::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let valid = vec![0u8; VOICE_BYTES];
+        fs::write(dir.join("af_heart.f32"), &valid).unwrap();
+        fs::write(dir.join("am_michael.f32"), &valid).unwrap();
+        fs::write(dir.join("broken.f32"), b"short").unwrap();
+        fs::write(dir.join("notes.txt"), &valid).unwrap();
+
+        assert_eq!(available_voices(&dir), vec!["am_michael", "af_heart"]);
+        assert_eq!(resolve_voice_name(&dir, Some("af_heart")), "af_heart");
+        assert_eq!(resolve_voice_name(&dir, Some("missing")), DEFAULT_VOICE);
+        assert_eq!(resolve_voice_name(&dir, Some("../af_heart")), DEFAULT_VOICE);
+        assert_eq!(voice_label("am_michael"), "Michael (US, am_michael)");
+        assert_eq!(voice_label("bf_emma"), "Emma (UK, bf_emma)");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
