@@ -15,7 +15,7 @@ use buadive_agent::{
 };
 use buadive_core::trace::CompletedRun;
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SpeechOutput,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, ReplyAutoHide, RunTrace, SpeechModel, SpeechOutput,
     SteerEvent, SteeringHub, SttBackend, TraceEventKind, UiLanguage, Uuid,
 };
 use buadive_providers::{
@@ -3735,6 +3735,23 @@ mod tests {
         rt.click("sw-bottom-notch");
         assert_eq!(rt.state.cfg_snapshot.bottom_notch, !bottom);
         assert_eq!(rt.state.cfg_snapshot.notch_anchor, None);
+    }
+
+    #[test]
+    fn reply_auto_hide_can_be_chosen_in_controls() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 2;
+        let mut rt = preview_runtime(state, (1140., 1000.), 1.);
+        rt.frame(0.);
+        assert_eq!(rt.state.cfg_snapshot.reply_auto_hide, ReplyAutoHide::Never);
+        for (label, choice) in [
+            ("Automatic", ReplyAutoHide::Auto), ("10 s", ReplyAutoHide::After(10)), ("Never", ReplyAutoHide::Never),
+        ] {
+            rt.try_click_by_role_in("seg-reply-auto-hide", "radio", label).unwrap();
+            rt.frame(0.3);
+            assert_eq!(rt.state.cfg_snapshot.reply_auto_hide, choice);
+        }
     }
 
     #[test]

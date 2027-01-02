@@ -15,7 +15,7 @@ pub use app_notes::{sanitize_note_line, AppNoteEntry, AppNotesStore};
 pub use config::{
     default_excluded_apps, find_moonshine_medium, is_excluded_app, is_local_url, moonshine_medium_installed,
     AppConfig, ByokConfig, CustomSpeechModel, CustomSttApiConfig, Dive4ExperimentsConfig, HotkeyConfig, NotchMode,
-    ProviderKind, ReasoningEffort, SpeechModel, SpeechOutput, SttBackend, UiLanguage, VoiceConfig,
+    ProviderKind, ReasoningEffort, ReplyAutoHide, SpeechModel, SpeechOutput, SttBackend, UiLanguage, VoiceConfig,
     VoiceFeedbackMode,
 };
 pub use languages::{arabic, bengali, chinese, french, hebrew, indonesian, korean, romanian, russian, turkish};

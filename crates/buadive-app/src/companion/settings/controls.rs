@@ -40,6 +40,12 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
         NotchMode::Compact => 0,
         NotchMode::Detailed => 1,
     };
+    const AUTO_HIDE: [ReplyAutoHide; 6] = [
+        ReplyAutoHide::Never, ReplyAutoHide::Auto, ReplyAutoHide::After(5),
+        ReplyAutoHide::After(10), ReplyAutoHide::After(20), ReplyAutoHide::After(30),
+    ];
+    let auto_hide_labels = AUTO_HIDE.map(|choice| i18n::reply_auto_hide_label(lang, choice));
+    let auto_hide_idx = AUTO_HIDE.iter().position(|choice| *choice == s.cfg_snapshot.reply_auto_hide);
     let appearance = section_card(
         tr(lang, "Window and startup"),
         col()
@@ -91,6 +97,35 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                                 } else {
                                     NotchMode::Detailed
                                 };
+                                s.commit_config(true);
+                                crate::notch::wake();
+                            })
+                            .build(k),
+                    ),
+            )
+            .child(
+                line()
+                    .child(
+                        label_column()
+                            .gap(2.0)
+                            .child(
+                                text(tr(lang, "Hide replies after"))
+                                    .font(ui_style(lang, 13.0, 500.0).lh(16.0))
+                                    .color(text_primary()),
+                            )
+                            .child(
+                                text(tr(lang, "Automatic goes by the length of the reply. Point at a reply to keep it open."))
+                                    .font(ui_style(lang, 11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        SegmentedControl::new(&auto_hide_labels.each_ref().map(String::as_str), auto_hide_idx)
+                            .key("seg-reply-auto-hide")
+                            .fit()
+                            .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                                s.cfg_snapshot.reply_auto_hide = AUTO_HIDE[idx];
                                 s.commit_config(true);
                                 crate::notch::wake();
                             })

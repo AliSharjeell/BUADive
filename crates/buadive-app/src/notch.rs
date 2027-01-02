@@ -1,7 +1,7 @@
 use crate::i18n::{self, tr};
 use anyhow::{anyhow, Result};
 use buadive_agent::{AgentHarness, harness::{Activity, LiveStatus}};
-use buadive_core::{AppConfig, NotchMode, SteeringHub, UiLanguage};
+use buadive_core::{AppConfig, NotchMode, ReplyAutoHide, SteeringHub, UiLanguage};
 use buadive_voice::VoiceEngine;
 use fontdue::Font;
 use buadive_cursor::typography::{inter, char_advance, draw_text};
@@ -299,6 +299,8 @@ struct NotchWindowState {
     page_limit: usize,
     reply_lines: Vec<String>,
     dismissed_output_at: Option<Instant>,
+    /// When the open reply was last pointed at, read aloud or browsed while typing.
+    reply_used_at: Option<Instant>,
     replies: ReplyHistory,
     animation_origin: Instant,
     mic_until: Option<Instant>,
@@ -458,6 +460,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         page_limit: REPLY_PAGE_LINES,
         reply_lines: Vec::new(),
         dismissed_output_at: None,
+        reply_used_at: None,
         replies: ReplyHistory::default(),
         animation_origin: Instant::now(),
         mic_until: None,
@@ -687,8 +690,8 @@ fn update_caption(st: &mut NotchWindowState) {
 }
 
 /// Returns whether the agent's latest output should be shown in the compact output drawer.
-/// Stays visible once emitted until the user clicks Hide (or Stop); any newer output automatically
-/// replaces an unhidden one or re-expands the notch height when previously hidden.
+/// Stays visible once emitted until the user clicks Hide (or Stop) or [`hide_expired_reply`] hides it;
+/// any newer output automatically replaces an unhidden one or re-expands the notch height when previously hidden.
 /// Never pops open for user-triggered cancel notices (`"Cancelled by user."`).
 fn is_compact_output_visible(
     output_text: &str,
@@ -703,6 +706,42 @@ fn is_compact_output_visible(
         return false;
     }
     output_updated_at.is_some_and(|at| dismissed_output_at != Some(at))
+}
+
+const REPLY_OPEN_AFTER_USE: Duration = Duration::from_secs(4);
+
+/// Whether a reply has been open for the chosen time, and a while has passed since it was last in use.
+fn reply_expired(text: &str, auto_hide: ReplyAutoHide, updated_at: Instant, used_at: Option<Instant>, now: Instant) -> bool {
+    let open_for = match auto_hide {
+        ReplyAutoHide::Never => return false,
+        ReplyAutoHide::Auto => buadive_cursor::reading_time(text),
+        ReplyAutoHide::After(secs) => Duration::from_secs(secs.into()),
+    };
+    now >= updated_at + open_for && used_at.is_none_or(|used| now >= used + REPLY_OPEN_AFTER_USE)
+}
+
+/// Hides the open reply once its time is up, as if Hide was clicked. Runs on every frame and idle
+/// check, so it also works while nothing animates.
+fn hide_expired_reply(hwnd: Window, st: &mut NotchWindowState) {
+    let auto_hide = st.shared.config.read().reply_auto_hide;
+    if auto_hide == ReplyAutoHide::Never {
+        return;
+    }
+    let live = live_status(st);
+    let Some(at) = live.output_updated_at else { return };
+    if !is_compact_output_visible(&live.output_text, Some(at), st.dismissed_output_at) {
+        return;
+    }
+    let now = Instant::now();
+    if st.tracking_mouse || st.typing_active || !st.draft.is_empty() || st.expanded_row.is_some()
+        || st.shared.voice.speech_guard().is_speaking()
+    {
+        st.reply_used_at = Some(now);
+    } else if reply_expired(&live.output_text, auto_hide, at, st.reply_used_at, now) {
+        st.dismiss_reply();
+        st.hovered_hide = false;
+        start_animation(hwnd, st);
+    }
 }
 
 fn compact_output_lines(output: &str, font: Option<&Font>, scale: f32, text_scale: f32) -> Vec<String> {
@@ -1440,6 +1479,7 @@ fn render_and_present(hwnd: Window) {
     let mut guard = state_slot().lock();
     let Some(st) = guard.as_mut() else { return };
     let overlay = st.sync_scale();
+    hide_expired_reply(hwnd, st);
     // Presenting would show the window again. The animation tick still runs while hidden,
     // because it is also what watches for Esc during a task.
     let hidden = notch_hidden(st);
@@ -2883,6 +2923,24 @@ fn notch_browses_older_and_newer_replies_and_reopens_hidden_answers() {
     live.output_text = "Third answer".into();
     history.remember(&live);
     assert!(history.selected.is_none());
+}
+
+#[test]
+fn replies_hide_after_the_chosen_time_unless_in_use() {
+    use ReplyAutoHide::{After, Auto, Never};
+    let at = Instant::now();
+    let secs = |s| at + Duration::from_secs(s);
+    let expired = |text, hide, used, now| reply_expired(text, hide, at, used, secs(now));
+    let long = "word ".repeat(60);
+
+    assert!(!expired("Done.", Never, None, 3600));
+    // A fixed time ignores the length. Automatic gives longer replies more time.
+    assert!(!expired(&long, After(5), None, 4) && expired(&long, After(5), None, 5));
+    assert!(!expired("Done.", Auto, None, 7) && expired("Done.", Auto, None, 8));
+    assert!(!expired(&long, Auto, None, 8) && expired(&long, Auto, None, 45));
+    // Using a reply keeps it open for a moment. Using an earlier one doesn't shorten the next.
+    assert!(!expired("Done.", After(5), Some(secs(30)), 33) && expired("Done.", After(5), Some(secs(30)), 34));
+    assert!(!expired("Done.", After(10), Some(at), 9));
 }
 
 #[test]

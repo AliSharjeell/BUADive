@@ -447,6 +447,19 @@ impl Default for CustomSttApiConfig {
     }
 }
 
+/// When the notch hides a reply by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyAutoHide {
+    /// Keep the reply until it is hidden or replaced.
+    #[default]
+    Never,
+    /// Long enough to read, going by the length of the reply.
+    Auto,
+    /// A fixed number of seconds.
+    After(u32),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
     /// Speech recognition backend; defaults to local for existing installations.
@@ -1224,6 +1237,8 @@ pub struct AppConfig {
     pub answers_on_screen: bool,
     #[serde(default)]
     pub reply_bubbles: bool,
+    #[serde(default)]
+    pub reply_auto_hide: ReplyAutoHide,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -1304,6 +1319,7 @@ impl Default for AppConfig {
             pointer_context: true,
             answers_on_screen: false,
             reply_bubbles: false,
+            reply_auto_hide: ReplyAutoHide::Never,
             close_to_tray: true,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
@@ -1915,6 +1931,7 @@ mod tests {
         assert!(fields.remove("notch_locked").is_some());
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("answers_on_screen").is_some());
+        assert!(fields.remove("reply_auto_hide").is_some());
         assert!(fields.remove("close_to_tray").is_some());
         assert!(fields.remove("launch_at_startup").is_some());
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
@@ -1924,6 +1941,7 @@ mod tests {
         assert!(!cfg.notch_locked);
         assert!(!cfg.hide_notch);
         assert!(!cfg.answers_on_screen);
+        assert_eq!(cfg.reply_auto_hide, ReplyAutoHide::Never);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);
@@ -1938,6 +1956,7 @@ mod tests {
         cfg.notch_anchor = Some((-1200, 840));
         cfg.notch_locked = true;
         cfg.hide_notch = true;
+        cfg.reply_auto_hide = ReplyAutoHide::After(10);
         cfg.close_to_tray = false;
         let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(cfg.overlay_scale.size(), 1.4);
@@ -1947,6 +1966,7 @@ mod tests {
         assert_eq!(cfg.notch_anchor, Some((-1200, 840)));
         assert!(cfg.notch_locked);
         assert!(cfg.hide_notch);
+        assert_eq!(cfg.reply_auto_hide, ReplyAutoHide::After(10));
         assert!(!cfg.close_to_tray, "the two settings are independent");
     }
 
