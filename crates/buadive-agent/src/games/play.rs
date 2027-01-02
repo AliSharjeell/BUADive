@@ -24,9 +24,12 @@ use std::time::{Duration, Instant};
 
 const MIN_FRAME: Duration = Duration::from_millis(12);
 const TAP_MS: i64 = 35;
-/// A click shows on this screen about this much later, until play sees how long it takes here:
-/// an emulator or a streamed screen is several times slower.
+/// The fastest a click is ever taken to show.
 const CLICK_SHOWS: Duration = Duration::from_millis(50);
+/// What a click is taken to need until play sees how long it takes here (an emulator or a
+/// streamed screen is several times slower). A browser game takes about this long, and a shorter
+/// guess clicks a target that is still growing in a second time.
+const CLICK_EXPECTED: Duration = Duration::from_millis(100);
 /// The longest wait for a clicked spot to change before play has seen any change, and after.
 const CLICK_UNKNOWN: Duration = Duration::from_millis(450);
 const CLICK_LONGEST: Duration = Duration::from_millis(700);
@@ -679,7 +682,7 @@ pub fn run(script: &str, io: Box<dyn PlayIo>, (width, height): (i32, i32), limit
         inputs: 0,
         clicked: Vec::new(),
         clicked_at: now,
-        latency: CLICK_SHOWS,
+        latency: CLICK_EXPECTED,
         still_spots: 0,
         pointer_matters: false,
         tracker: detect::Tracker::default(),

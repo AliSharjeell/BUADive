@@ -74,8 +74,8 @@ returns its report with the final picture. Dive-Vision's background reads pause 
 on a laptop GPU they slowed the script from 70 frames a second to 11. On Windows `play` reads that picture through Desktop
 Duplication (`buadive-cursor/src/screenshot/duplication.rs`): the GPU copies the game's part of
 the screen and only the pixels of the smaller picture are read, about 1 ms for a whole 4K screen
-where GDI takes about 50. GDI remains the fallback. A click takes about 50 ms to show on a
-desktop (350 ms on an Android emulator). A click first moves the pointer and waits a frame
+where GDI takes about 50. GDI remains the fallback. A click takes about 50-100 ms to show on a
+desktop (350 ms on an Android emulator), and play assumes 100 until it has seen. A click first moves the pointer and waits a frame
 when the spot moves or reacts to it, since some games act on what the pointer was over on their
 last frame; after three still spots clicks go straight through. The look after a click or a
 short swipe waits until one of the clicked spots changes (a spot that never changes, such as an icon, must not hold the
