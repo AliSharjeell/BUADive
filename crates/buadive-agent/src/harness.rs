@@ -7800,7 +7800,8 @@ fn plays_live_game_by_hand(tool: &str, args: &serde_json::Value, snap: &UiSnapsh
     }
     let game_key = |name: &str| {
         args.get(name).and_then(serde_json::Value::as_str).is_some_and(|k| {
-            matches!(k.trim().to_ascii_lowercase().as_str(), "left" | "right" | "up" | "down" | "space")
+            let k = k.trim().to_ascii_lowercase();
+            matches!(k.strip_prefix("arrow").unwrap_or(&k), "left" | "right" | "up" | "down" | "space")
         })
     };
     matches!(tool, "hotkey" | "hold_key")
@@ -7851,6 +7852,7 @@ fn the_first_click_on_a_live_game_is_recognised() {
     assert!(!clicks_live_game(&serde_json::json!({"id": "e2"}), &UiSnapshot { window: WindowInfo { title: "Photos".into(), ..snap.window.clone() }, ..snap.clone() }, "open the picture"));
     let key = |tool: &str, args: serde_json::Value| plays_live_game_by_hand(tool, &args, &snap, "Play the game in this window");
     assert!(key("hotkey", serde_json::json!({"keys": "left"})));
+    assert!(key("hotkey", serde_json::json!({"keys": "ArrowUp"})));
     assert!(key("hold_key", serde_json::json!({"key": "Space"})));
     assert!(!key("hotkey", serde_json::json!({"keys": "ctrl+l"})));
     assert!(!key("type_text", serde_json::json!({"key": "left"})));
