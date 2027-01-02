@@ -5718,13 +5718,13 @@ impl AgentHarness {
                             recovery_note = block_reason;
                             break;
                         }
-                        // A model tends to start a live game with a click and then chase it one reply at a
-                        // time, so the first click on a game picture is held once.
-                        if !game_hinted && planned.tool == "click"
-                            && last_snap.as_ref().is_some_and(|s| clicks_live_game(&planned.args, s, &input.text))
+                        // A model tends to start a live game with a click or a key and then chase it one
+                        // reply at a time, so the first one on a game picture is held once.
+                        if !game_hinted
+                            && last_snap.as_ref().is_some_and(|s| plays_live_game_by_hand(&planned.tool, &planned.args, s, &input.text))
                         {
                             game_hinted = true;
-                            batch_reports.push("- click not sent: this looks like a live game, where one click per reply arrives too late. You have a play tool for this (see the REAL-TIME GAMES guide): take a 480p screenshot if you have none, then call play and start the game from inside the script. If nothing in it moves or times out, click again.".into());
+                            batch_reports.push(format!("- {} not sent: this looks like a live game, where one click or key per reply arrives too late. You have a play tool for this (see the REAL-TIME GAMES guide): take a 480p screenshot if you have none, then call play and start the game from inside the script. If nothing in it moves or times out, send it again.", planned.tool));
                             break;
                         }
                         // Catch empty `click {}` hallucinations cleanly before executor dispatch.
@@ -7785,6 +7785,23 @@ pub(crate) fn media_region(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
         .max_by_key(buadive_uia::Rect::area)
 }
 
+/// Whether the step plays a real-time game one input at a time: a click on its picture, or an
+/// arrow or space press.
+fn plays_live_game_by_hand(tool: &str, args: &serde_json::Value, snap: &UiSnapshot, goal: &str) -> bool {
+    if tool == "click" {
+        return clicks_live_game(args, snap, goal);
+    }
+    let game_key = |name: &str| {
+        args.get(name).and_then(serde_json::Value::as_str).is_some_and(|k| {
+            matches!(k.trim().to_ascii_lowercase().as_str(), "left" | "right" | "up" | "down" | "space")
+        })
+    };
+    matches!(tool, "hotkey" | "hold_key")
+        && (game_key("keys") || game_key("key"))
+        && crate::prompt::lazy_app_addendum(&snap.window.process_name, &snap.window.title, goal).contains("REAL-TIME GAMES")
+        && media_region(snap).is_some()
+}
+
 /// Whether a click lands on the picture of a real-time game.
 fn clicks_live_game(args: &serde_json::Value, snap: &UiSnapshot, goal: &str) -> bool {
     if !crate::prompt::lazy_app_addendum(&snap.window.process_name, &snap.window.title, goal).contains("REAL-TIME GAMES") {
@@ -7825,6 +7842,11 @@ fn the_first_click_on_a_live_game_is_recognised() {
     assert!(click(serde_json::json!({"ix": 10, "iy": 10})));
     assert!(!click(serde_json::json!({"id": "e3"})));
     assert!(!clicks_live_game(&serde_json::json!({"id": "e2"}), &UiSnapshot { window: WindowInfo { title: "Photos".into(), ..snap.window.clone() }, ..snap.clone() }, "open the picture"));
+    let key = |tool: &str, args: serde_json::Value| plays_live_game_by_hand(tool, &args, &snap, "Play the game in this window");
+    assert!(key("hotkey", serde_json::json!({"keys": "left"})));
+    assert!(key("hold_key", serde_json::json!({"key": "Space"})));
+    assert!(!key("hotkey", serde_json::json!({"keys": "ctrl+l"})));
+    assert!(!key("type_text", serde_json::json!({"key": "left"})));
 }
 
 #[test]
