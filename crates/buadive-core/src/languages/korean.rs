@@ -276,10 +276,19 @@ pub fn command(raw: &str) -> Option<String> {
     }
     let stripped = strip_fillers(&clean);
     if let Some(english) = lookup(PHRASES, stripped) {
+        // A leading wait must not dispatch the following action immediately.
+        // Preserve explicit stops and cancellations, even with extra fillers.
+        if !is_control_command(english) && split_lead(&clean).is_some() {
+            return None;
+        }
         return Some(english.into());
     }
     // Korean is SOV: "<target>(을/를) 열어(줘)"
     if let Some(verb) = OPEN_VERBS.iter().find(|v| stripped.ends_with(**v)) {
+        // "잠깐" is also a filler. Do not turn a hold into an immediate open.
+        if split_lead(&clean).is_some() {
+            return None;
+        }
         let head = stripped[..stripped.len() - verb.len()].trim();
         let head = strip_object_particle(head);
         if !head.is_empty() {
@@ -289,21 +298,30 @@ pub fn command(raw: &str) -> Option<String> {
     None
 }
 
+// Check whole openings before removing fillers like 그, 아 or 잠깐.
+// Only skip standalone fillers here, and keep the rest of the sentence intact.
+fn split_lead(mut text: &str) -> Option<(&'static str, &str)> {
+    loop {
+        for &(ko, en) in LEADS {
+            if let Some(rest) = text.strip_prefix(ko).and_then(|s| s.strip_prefix(' ')) {
+                return Some((en, rest));
+            }
+        }
+        let (word, rest) = text.split_once(' ')?;
+        if !LEADING_FILLERS.contains(&word) {
+            return None;
+        }
+        text = rest;
+    }
+}
+
 /// Translate only the opening of a longer Korean sentence.
 pub fn lead(raw: &str) -> Option<String> {
     if !has_korean(raw) {
         return None;
     }
     let clean = normalize(raw);
-    let text = strip_fillers(&clean);
-    let (rest, english) = LEADS.iter().find_map(|(ko, en)| {
-        text.strip_prefix(ko)
-            .filter(|r| r.starts_with(' '))
-            .map(|r| (r.trim(), *en))
-    })?;
-    if rest.is_empty() {
-        return None;
-    }
+    let (english, rest) = split_lead(&clean)?;
     Some(format!("{english} {rest}"))
 }
 
@@ -314,19 +332,15 @@ pub fn interpret(raw: &str) -> Option<String> {
 
 /// Whether the whole text stops, pauses, or drops the current task.
 pub fn is_control(raw: &str) -> bool {
-    command(raw).is_some_and(|c| {
-        matches!(
-            c.as_str(),
-            "stop"
-                | "cancel"
-                | "stop everything"
-                | "wait"
-                | "scratch that"
-                | "never mind"
-                | "cancel previous task"
-                | "cancel first task"
-        )
-    })
+    command(raw).is_some_and(|c| is_control_command(&c))
+}
+
+fn is_control_command(c: &str) -> bool {
+    matches!(
+        c,
+        "stop" | "cancel" | "stop everything" | "wait" | "scratch that" | "never mind"
+            | "cancel previous task" | "cancel first task"
+    )
 }
 
 const REFUSALS: &[&str] = &[
@@ -408,15 +422,19 @@ const APP_CMD_PHRASES: &[(&str, AppCommand)] = &[
     ("그만들어", AppCommand::StopListening),
     ("듣지마", AppCommand::StopListening),
     ("마이크꺼", AppCommand::StopListening),
+    ("마이크끄고", AppCommand::StopListening),
     ("마이크끄기", AppCommand::StopListening),
     ("마이크중지", AppCommand::StopListening),
     ("마이크음소거", AppCommand::StopListening),
     ("음성꺼", AppCommand::StopListening),
+    ("노치숨기고", AppCommand::HideNotch),
     ("노치숨겨", AppCommand::HideNotch),
     ("노치숨기기", AppCommand::HideNotch),
     ("노치감춰", AppCommand::HideNotch),
     ("노치닫아", AppCommand::HideNotch),
     ("노치꺼", AppCommand::HideNotch),
+    ("노치보여주세요", AppCommand::ShowNotch),
+    ("노치보여줘요", AppCommand::ShowNotch),
     ("노치보여줘", AppCommand::ShowNotch),
     ("노치보이기", AppCommand::ShowNotch),
     ("노치열어", AppCommand::ShowNotch),
@@ -425,9 +443,11 @@ const APP_CMD_PHRASES: &[(&str, AppCommand)] = &[
     ("buadive보여줘", AppCommand::OpenWindow),
     ("메인창열어", AppCommand::OpenWindow),
     ("창열어", AppCommand::OpenWindow),
+    ("답변숨기고", AppCommand::HideOutput),
     ("답변숨겨", AppCommand::HideOutput),
     ("답변닫아", AppCommand::HideOutput),
     ("팝업닫아", AppCommand::HideOutput),
+    ("팝업숨기고", AppCommand::HideOutput),
     ("팝업숨겨", AppCommand::HideOutput),
     ("다봤어", AppCommand::HideOutput),
     ("바탕화면텍스트배치", AppCommand::PlaceDesktopText),
@@ -443,10 +463,30 @@ const APP_CMD_PHRASES: &[(&str, AppCommand)] = &[
     ("조용", AppCommand::StopSpeaking),
 ];
 
+const APP_ENDINGS: &[&str] = &["주세요", "해줘", "줘요", "줘", "세요", "요"];
 const APP_JOINERS: &[&str] = &["그리고", "하고", "그다음", "다음", "또"];
+
+enum AppMatch {
+    Complete(Vec<AppCommand>),
+    Pending,
+}
 
 /// Parses standalone Korean app-control utterances ("마이크 끄고 노치 숨겨").
 pub fn app_commands(raw: &str) -> Option<Vec<AppCommand>> {
+    match scan_app_commands(raw)? {
+        AppMatch::Complete(commands) => Some(commands),
+        AppMatch::Pending => None,
+    }
+}
+
+/// Whether an unfinished Korean utterance could still resolve to app commands alone.
+pub fn may_become_app_command(raw: &str) -> bool {
+    scan_app_commands(raw).is_some()
+}
+
+// Use the same grammar while speaking and on finalization. An incomplete
+// command keeps the steerer waiting but must not execute a partial action.
+fn scan_app_commands(raw: &str) -> Option<AppMatch> {
     if !has_korean(raw) {
         return None;
     }
@@ -456,7 +496,7 @@ pub fn app_commands(raw: &str) -> Option<Vec<AppCommand>> {
     if clean.contains("지 마")
         || clean.contains("지마")
         || clean.contains("말고")
-        || raw.contains('?')
+        || raw.contains(['?', '？'])
         || clean.starts_with("어떻게")
         || clean.starts_with("왜")
     {
@@ -464,8 +504,8 @@ pub fn app_commands(raw: &str) -> Option<Vec<AppCommand>> {
     }
     let mut rest: &str = &compact;
     // Strip polite trailing endings commonly attached in speech, unless the phrase already matches verbatim.
-    if !APP_CMD_PHRASES.iter().any(|(p, _)| *p == rest) {
-        for tail in ["주세요", "해줘", "줘요", "줘", "세요", "요"] {
+    if !APP_CMD_PHRASES.iter().any(|(p, _)| rest.ends_with(p)) {
+        for tail in APP_ENDINGS {
             if let Some(stripped) = rest.strip_suffix(tail) {
                 if !stripped.is_empty() {
                     rest = stripped;
@@ -477,6 +517,11 @@ pub fn app_commands(raw: &str) -> Option<Vec<AppCommand>> {
     let mut out = Vec::new();
     let mut dangling = false;
     while !rest.is_empty() {
+        if APP_CMD_PHRASES.iter().any(|(p, _)| p.len() > rest.len() && p.starts_with(rest))
+            && !APP_CMD_PHRASES.iter().any(|(p, _)| *p == rest)
+        {
+            return Some(AppMatch::Pending);
+        }
         if let Some((phrase, cmd)) = APP_CMD_PHRASES
             .iter()
             .filter(|(p, _)| rest.starts_with(p))
@@ -484,7 +529,8 @@ pub fn app_commands(raw: &str) -> Option<Vec<AppCommand>> {
         {
             out.push(*cmd);
             rest = &rest[phrase.len()..];
-            dangling = false;
+            // A connective form is never a complete request on its own.
+            dangling = phrase.ends_with('고');
             continue;
         }
         if let Some(join) = APP_JOINERS.iter().find(|j| rest.starts_with(**j)) {
@@ -495,50 +541,29 @@ pub fn app_commands(raw: &str) -> Option<Vec<AppCommand>> {
             dangling = true;
             continue;
         }
-        // Handle connective "-고" right after an action stem (e.g. "마이크끄고노치숨겨").
+        // Keep existing -고 joins, but never accept a second -고.
         if let Some(stripped) = rest.strip_prefix('고') {
-            if !out.is_empty() {
+            if !out.is_empty() && !dangling {
                 rest = stripped;
                 dangling = true;
                 continue;
             }
         }
+        if !out.is_empty()
+            && (APP_JOINERS.iter().any(|j| j.starts_with(rest))
+                || (!dangling && APP_ENDINGS.iter().any(|t| t.starts_with(rest))))
+        {
+            return Some(AppMatch::Pending);
+        }
         return None;
     }
-    (!out.is_empty() && !dangling).then_some(out)
-}
-
-/// Whether an unfinished Korean utterance could still resolve to app commands alone.
-pub fn may_become_app_command(raw: &str) -> bool {
-    if !has_korean(raw) {
-        return false;
+    if out.is_empty() {
+        None
+    } else if dangling {
+        Some(AppMatch::Pending)
+    } else {
+        Some(AppMatch::Complete(out))
     }
-    if app_commands(raw).is_some() {
-        return true;
-    }
-    let clean = normalize(raw);
-    let compact: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty()
-        || clean.contains("지 마")
-        || clean.contains("지마")
-        || clean.starts_with("어떻게")
-    {
-        return false;
-    }
-    let mut rest: &str = &compact;
-    while let Some((phrase, _)) = APP_CMD_PHRASES
-        .iter()
-        .filter(|(p, _)| rest.starts_with(p))
-        .max_by_key(|(p, _)| p.len())
-    {
-        rest = &rest[phrase.len()..];
-        if let Some(join) = APP_JOINERS.iter().find(|j| rest.starts_with(**j)) {
-            rest = &rest[join.len()..];
-        } else if let Some(stripped) = rest.strip_prefix('고') {
-            rest = stripped;
-        }
-    }
-    !rest.is_empty() && APP_CMD_PHRASES.iter().any(|(p, _)| p.starts_with(rest))
 }
 
 /// Whether a Korean input box sends a message or comment on Enter.
@@ -682,6 +707,57 @@ mod tests {
         assert_eq!(app_commands("노치 숨기는 방법?"), None);
         assert!(may_become_app_command("마이크"));
         assert!(!may_become_app_command("마이크 사줘"));
+    }
+
+    #[test]
+    fn preserve_korean_openings_before_stripping_fillers() {
+        for &(ko, en) in LEADS {
+            let raw = format!("{ko} 계산기 열어");
+            assert_eq!(to_english(&raw), Some(format!("{en} 계산기 열어")), "{raw}");
+        }
+        assert_eq!(to_english("음, 그리고 나서 저장해줘").as_deref(), Some("and then 저장해줘"));
+        assert_eq!(to_english("잠깐만 멈춰").as_deref(), Some("stop"));
+        assert_eq!(to_english("잠깐 기다려").as_deref(), Some("wait"));
+        assert_eq!(to_english("잠깐 탭 닫아").as_deref(), Some("wait 탭 닫아"));
+        assert_eq!(to_english("잠깐 멈춰").as_deref(), Some("stop"));
+        assert_eq!(to_english("잠깐만").as_deref(), Some("wait"));
+        assert_eq!(to_english("아니").as_deref(), Some("no"));
+        assert_eq!(to_english("음 계산기 열어줘").as_deref(), Some("open calculator"));
+        assert_eq!(lead("아니면 계산기 열어"), None);
+        assert_eq!(lead("그다음에는 계산기 열어"), None);
+        assert_eq!(answer("아니 허용"), Some(false));
+    }
+
+    #[test]
+    fn connected_app_commands_need_a_complete_following_action() {
+        use crate::app_command::{may_become, parse};
+        use AppCommand::*;
+        for (text, expected) in [
+            ("마이크 끄고 노치 숨겨", vec![StopListening, HideNotch]),
+            ("마이크 끄고 노치 숨겨주세요", vec![StopListening, HideNotch]),
+            ("마이크 꺼 그리고 또 노치 숨겨", vec![StopListening, HideNotch]),
+            ("마이크끄고노치숨겨", vec![StopListening, HideNotch]),
+            ("답변 숨기고 노치 켜", vec![HideOutput, ShowNotch]),
+            ("마이크 끄고 답변 숨기고 노치 보여주세요", vec![StopListening, HideOutput, ShowNotch]),
+            ("마이크 꺼 그리고 노치 보여줘", vec![StopListening, ShowNotch]),
+            ("노치 보여 주세요", vec![ShowNotch]),
+            ("노치 보여줘요", vec![ShowNotch]),
+        ] {
+            assert_eq!(parse(text), Some(expected), "{text}");
+            for (i, c) in text.char_indices() {
+                let partial = &text[..i + c.len_utf8()];
+                assert!(may_become(partial), "{partial}");
+            }
+        }
+        for text in [
+            "마이크 끄", "마이크 끄고", "답변 숨기고", "마이크 끄고 노치",
+            "마이크 끄고 노치 숨기지 마", "노치 보여주세요?", "마이크 끄고 노치 숨겨？",
+            "마이크 끄고 유튜브 열어", "노치 보여", "마이크 끄고고 노치 켜",
+            "마이크 끄고 노치 숨기는 방법", "노치 보여주세요 말고",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+        assert!(!may_become("마이크 끄고 유튜브 열어"));
     }
 
     #[test]

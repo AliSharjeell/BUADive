@@ -1233,6 +1233,26 @@ mod tests {
     }
 
     #[test]
+    fn korean_app_controls_wait_for_the_full_utterance() {
+        for text in ["마이크 끄고 노치 숨겨", "답변 숨기고 노치 보여 주세요"] {
+            for typed in [false, true] {
+                let mut steerer = IncrementalWordSteerer::new(3);
+                for (i, ch) in text.char_indices() {
+                    let partial = &text[..i + ch.len_utf8()];
+                    for _ in 0..2 {
+                        let (decision, _) = steerer.on_partial_adaptive(partial, typed);
+                        assert_eq!(decision, SteerDecision::None, "{partial}");
+                    }
+                }
+                assert!(!steerer.has_started());
+            }
+        }
+        assert_eq!(classify_speech_signal("잠깐 계산기 열어"), SteerSignal::Hold);
+        assert_eq!(classify_speech_signal("그다음에 계산기 열어"), SteerSignal::AppendDependency);
+        assert_eq!(classify_speech_signal("잠깐만 멈춰"), SteerSignal::Stop);
+    }
+
+    #[test]
     fn wait_for_the_target_before_discarding_a_task() {
         let mut s = IncrementalWordSteerer::new(3);
         for text in ["don't do the ", "don't do the previous task ", "scratch that and "] {
