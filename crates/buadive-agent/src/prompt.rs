@@ -76,10 +76,12 @@ The script is Rhai (Rust-like: let, if, while, loop, for i in 0..n, arrays, #{ma
 - count(c,x,y,w,h[,tol]) pixels of colour c; other(c,x,y,w,h[,tol]) pixels not c, for obstacles on a plain background
 - find(c,x,y,w,h[,tol]) and find_other(...) give patches [#{x,y,w,h,n,color}], largest first, x,y = centre, color = the patch's average (tells a bomb from a fruit better than one pixel)
 - screen colours can differ from what you expect by 40+ (colour profiles): take them from print(color(x,y)) or a patch's color, or search for what differs from the background
+- positions judged by eye from the picture can be tens of pixels off: have the script find things by colour rather than typing their coordinates
 - changed(x,y,w,h): how many pixels changed since the last look(); moved(x,y,w,h): the changed patches, as find() gives them
 - grid(x,y,w,h,cols,rows): rows of cell colours, for boards
 - tap(key[,ms]) press(key) release(key) click(x,y) hover(x,y) drag(x1,y1,x2,y2,ms); keys left right up down space enter shift a-z 0-9. The script waits while it drags: a swipe or slice needs only ms=20. Keep away from hazards: check for them first
 - ads, banners, menus and text on the same page also differ from the background: take a target by its smallest AND largest size, and its shape (a round one has w ≈ h and n ≈ 0.78*w*h), never just the largest patch
+- moved() and changed() also report text and effects that appear or vanish, most of all right after a start: sleep(300) then. Where shots or tries are limited, act only on what has the target's colour and size, once each
 - what you see is about 0.05 s old: aim ahead of what moves and keep that margin from hazards. After a click or a short swipe the next look() waits until the screen shows it (0.05 s, longer on an emulator or stream), so you do not hit the same thing twice; before it, click every target you can see, and click several times what needs several clicks
 - a key takes effect at the game's next step: on a grid (a snake, falling blocks) turn for the cell the mover is entering, not the one it is in
 - sleep(ms) now() print(x) done(why)
