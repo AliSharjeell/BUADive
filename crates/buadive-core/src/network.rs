@@ -150,16 +150,26 @@ pub fn diagnose_provider_error(
     }
 
     let low = raw.to_ascii_lowercase();
-    if [
+    // Only the status code itself: token counts and request ids can contain the same digits.
+    let has_401 = low.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "401");
+    if has_401 || [
         "unauthorized",
         "sign in",
         "not authenticated",
-        "401",
+        "authentication required",
+        "authenticate failed",
+        "not logged in",
+        "please log in",
+        "please login",
+        "login required",
         "invalid api key",
         "invalid_api_key",
         "api key not valid",
         "api_key_invalid",
         "api key is empty",
+        "api key first",
+        "missing api key",
+        "no api key",
         "invalid x-api-key",
         "incorrect api key",
         "authentication failed",
@@ -172,6 +182,26 @@ pub fn diagnose_provider_error(
         return (
             FailureDiagnosis::AuthRequired,
             format!("Sign in again or update credentials for {model_label} in Settings."),
+        );
+    }
+
+    if low.contains("not found in path") {
+        return (
+            FailureDiagnosis::AuthRequired,
+            format!("{provider_name} CLI is not installed. Install or connect {provider_name} in Settings."),
+        );
+    }
+
+    if raw.starts_with("Install Node.js for the Codebuff SDK")
+        || raw.starts_with("Install @codebuff/sdk")
+    {
+        return (FailureDiagnosis::AuthRequired, raw.to_string());
+    }
+
+    if low.contains("failed to spawn ") {
+        return (
+            FailureDiagnosis::InvalidModel,
+            format!("{provider_name} CLI failed to start. Check {provider_name} in Settings."),
         );
     }
 
@@ -279,8 +309,18 @@ pub fn diagnose_provider_error(
         };
     }
 
-    // "HTTP 403 Forbidden: reason": the provider's own words say what to fix.
-    let reason = raw.split_once("HTTP ").and_then(|(_, r)| r.split_once(": ")).map(|(_, r)| r.trim());
+    if raw.starts_with("Codebuff request failed.") {
+        return (FailureDiagnosis::InvalidModel, raw.to_string());
+    }
+
+    // "HTTP 403 Forbidden: reason" or structured CLI errors: the provider's own words say what to fix.
+    let reason = raw
+        .split_once("HTTP ")
+        .and_then(|(_, r)| r.split_once(": "))
+        .or_else(|| raw.split_once("Codex turn failed: "))
+        .or_else(|| raw.split_once("Claude error: "))
+        .or_else(|| raw.split_once("Provider error: "))
+        .map(|(_, r)| r.trim());
     if let Some(reason) = reason.filter(|r| !r.is_empty()) {
         let short: String = reason.chars().take(200).collect();
         return (
@@ -331,6 +371,16 @@ pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
     } else {
         return None;
     };
+    // Say which limit was hit when the provider does: waiting helps a per-minute one sooner.
+    let which = [
+        ("tokens per min", " (tokens per minute)"),
+        ("tokens per day", " (tokens per day)"),
+        ("requests per min", " (requests per minute)"),
+        ("requests per day", " (requests per day)"),
+    ]
+    .into_iter()
+    .find_map(|(said, shown)| (label == "rate limited" && lower.contains(said)).then_some(shown))
+    .unwrap_or("");
     let reset = lower
         .split_once("resets in ")
         .and_then(|(_, s)| s.split_whitespace().next())
@@ -343,9 +393,9 @@ pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
         });
     Some(match reset {
         Some(delay) => {
-            format!("{provider} {label}. Resets in {delay}. Switch providers or retry later.")
+            format!("{provider} {label}{which}. Resets in {delay}. Switch providers or retry later.")
         }
-        None => format!("{provider} {label}. Switch providers or retry later."),
+        None => format!("{provider} {label}{which}. Switch providers or retry later."),
     })
 }
 
@@ -580,6 +630,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn digits_401_inside_another_number_are_not_a_sign_in_error() {
+        let net = NetworkSnapshot {
+            status: NetworkStatus::Healthy { rtt_ms: 30 },
+            ..Default::default()
+        };
+        let diagnose = |raw: &str| diagnose_provider_error(raw, "test-model", "OpenAI", &net);
+
+        let (kind, msg) = diagnose("HTTP 400 Bad Request: maximum context length is 128000 tokens, but you requested 140125 tokens");
+        assert_eq!(kind, FailureDiagnosis::InvalidModel);
+        assert!(msg.contains("maximum context length"), "{msg}");
+        // A dropped connection must stay retryable.
+        let (kind, _) = diagnose("error sending request: connection reset (request id 7f4013b2)");
+        assert_eq!(kind, FailureDiagnosis::TransportError);
+
+        for raw in ["HTTP 401", "server error (401): denied", "status=401", "401"] {
+            assert_eq!(diagnose(raw).0, FailureDiagnosis::AuthRequired, "{raw}");
+        }
+    }
+
+    #[test]
     fn distinguishes_healthy_degraded_and_offline_networks() {
         let mon = NetworkMonitor::new();
 
@@ -632,6 +702,15 @@ mod tests {
         );
         assert_eq!(kind, FailureDiagnosis::QuotaExceeded);
         assert!(msg.contains("Resets in 20m"));
+
+        // A rate limit says which limit it was
+        let (_, msg) = diagnose_provider_error(
+            "HTTP 429 Too Many Requests: Tokens per minute limit exceeded - too many tokens processed.",
+            "inkling-2-small",
+            "OpenAI (BYOK)",
+            &healthy,
+        );
+        assert_eq!(msg, "OpenAI (BYOK) rate limited (tokens per minute). Switch providers or retry later.");
 
         for reason in [
             "Codex turn stream closed unexpectedly",
@@ -731,6 +810,64 @@ mod tests {
             &offline,
         );
         assert_eq!(kind, FailureDiagnosis::Offline);
+    }
+
+    #[test]
+    fn cli_auth_missing_binary_and_structured_errors_do_not_misreport_invalid_model() {
+        let healthy = NetworkSnapshot {
+            status: NetworkStatus::Healthy { rtt_ms: 25 },
+            ..Default::default()
+        };
+
+        for raw in [
+            "Antigravity ACP authenticate failed — run `agy login`",
+            "Grok ACP authenticate failed — run `grok login` or set XAI_API_KEY",
+            "Authentication required",
+            "Not logged in",
+            "Enter a Codebuff API key first",
+        ] {
+            let (kind, msg) = diagnose_provider_error(raw, "Gemini Helium", "Antigravity", &healthy);
+            assert_eq!(kind, FailureDiagnosis::AuthRequired, "{raw}");
+            assert!(msg.contains("Sign in again or update credentials"), "{raw} -> {msg}");
+        }
+
+        let (kind, msg) = diagnose_provider_error(
+            "CLI 'agy' not found in PATH",
+            "Gemini Helium",
+            "Antigravity",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::AuthRequired);
+        assert!(msg.contains("CLI is not installed"), "{msg}");
+        assert!(!msg.contains("Choose a working model"), "{msg}");
+
+        let (kind, msg) = diagnose_provider_error(
+            "Install @codebuff/sdk in ~/.buadive/freebuff (see README)",
+            "google/gemini-3.1-flash-lite",
+            "Freebuff",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::AuthRequired);
+        assert!(msg.contains("@codebuff/sdk"), "{msg}");
+
+        let (kind, msg) = diagnose_provider_error(
+            "failed to spawn grok agent --no-leader stdio",
+            "grok-4.6",
+            "Grok",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::InvalidModel);
+        assert!(msg.contains("CLI failed to start"), "{msg}");
+
+        for (raw, provider, expected) in [
+            ("Codex turn failed: workspace access paused", "Codex", "workspace access paused"),
+            ("Claude error: organization blocked", "Claude Code", "organization blocked"),
+            ("Provider error: unsupported parameter", "OpenAI", "unsupported parameter"),
+        ] {
+            let (kind, msg) = diagnose_provider_error(raw, "demo-model", provider, &healthy);
+            assert_eq!(kind, FailureDiagnosis::InvalidModel, "{raw}");
+            assert!(msg.contains(&format!("{provider} says: {expected}")), "{raw} -> {msg}");
+        }
     }
 
     #[tokio::test]

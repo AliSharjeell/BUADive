@@ -13,7 +13,9 @@
 //!   keeps working when the run is pinned to a specific window.
 
 use crate::stream_shadow::{self, ShotFrame};
-use buadive_uia::{UiSnapshot, UiaChangeSignal, UiaEngine};
+use buadive_core::SteeringHub;
+use buadive_cursor::screenshot::{capture_observed_window, ObservedScreenshot};
+use buadive_uia::{UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
 use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -69,6 +71,7 @@ pub struct LiveVisualEyes {
     pub epoch: u64,
     /// Downscaled copy of the source frame, to tell whether the screen moved since.
     pub source: Option<buadive_cursor::cv_watch::LumaFrame>,
+    resolution: buadive_cursor::ScreenResolution,
 }
 
 /// Why an observation was (not) handed to the planner.
@@ -151,14 +154,28 @@ fn note_ready(eyes: &LiveVisualEyes) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ObservationTicket {
+    lifetime: u64,
+    intent: u64,
+}
+
+#[derive(Default)]
+struct VisualCache {
+    lifetime: u64,
+    changed_at: Option<Instant>,
+    latest: Option<(ObservationTicket, LiveVisualEyes)>,
+}
+
 #[derive(Clone)]
 pub struct ObservationRing {
     /// Latest bound snapshot (its `eN` element IDs are valid in `UiaEngine`).
-    latest: Arc<RwLock<Option<(Instant, UiSnapshot)>>>,
+    latest: Arc<RwLock<Option<UiSnapshot>>>,
     /// Latest read-only event-driven snapshot (never overwrites `UiaEngine`'s `eN` map).
-    latest_observed: Arc<RwLock<Option<(Instant, UiSnapshot)>>>,
+    latest_observed: Arc<RwLock<Option<UiSnapshot>>>,
     /// Latest continuous local `Dive-Vision-0.8B` visual observation for the foreground window.
-    latest_eyes: Arc<RwLock<Option<LiveVisualEyes>>>,
+    visual: Arc<RwLock<VisualCache>>,
+    hub: SteeringHub,
     active: Arc<AtomicBool>,
     visual_enabled: Arc<AtomicBool>,
     visual_spawned: Arc<AtomicBool>,
@@ -170,12 +187,13 @@ pub struct ObservationRing {
     target_hwnd: Arc<AtomicI64>,
 }
 
-impl Default for ObservationRing {
-    fn default() -> Self {
+impl ObservationRing {
+    pub fn new(hub: SteeringHub) -> Self {
         Self {
             latest: Arc::new(RwLock::new(None)),
             latest_observed: Arc::new(RwLock::new(None)),
-            latest_eyes: Arc::new(RwLock::new(None)),
+            visual: Arc::new(RwLock::new(VisualCache::default())),
+            hub,
             active: Arc::new(AtomicBool::new(false)),
             visual_enabled: Arc::new(AtomicBool::new(false)),
             visual_spawned: Arc::new(AtomicBool::new(false)),
@@ -189,91 +207,136 @@ impl Default for ObservationRing {
 
 fn screen_unchanged(eyes: &LiveVisualEyes) -> bool {
     eyes.source.as_ref().is_some_and(|then| {
-        buadive_cursor::cv_watch::capture_cv_frame(Some(eyes.hwnd))
-            .is_ok_and(|now| now.bounds == then.bounds && !then.diff(&now).is_visual_change())
+        capture_observed_window(eyes.resolution, Some(eyes.hwnd)).is_ok_and(|now| {
+            now.captured_at > eyes.captured_at && now.captured_at.elapsed() <= eyes_max_age()
+                && now.window.title == eyes.win_title
+                && now.source.is_some_and(|now| now.bounds == then.bounds && !then.diff(&now).is_visual_change())
+        })
     })
 }
 
-fn identity(snap: &UiSnapshot) -> (isize, &str) {
-    (snap.window.hwnd, snap.window.title.as_str())
+fn identity(snap: &UiSnapshot) -> (isize, &str, &str) {
+    (snap.window.hwnd, &snap.window.title, &snap.window.process_name)
+}
+
+fn newer_snapshot(snap: &UiSnapshot, old: Option<&UiSnapshot>) -> bool {
+    snap.captured_at.is_some_and(|at| old.and_then(|s| s.captured_at).is_none_or(|old| old < at))
 }
 
 impl ObservationRing {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// Invalidates every earlier visual observation (focus or route changed).
-    pub fn bump_epoch(&self) {
+    fn bump_epoch(&self, cache: &mut VisualCache) {
+        cache.changed_at = Some(Instant::now());
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn note_identity_change(&self, snap: &UiSnapshot) {
-        let prev = self.latest_observed.read();
-        if let Some((_, old)) = prev.as_ref() {
-            if identity(old) != identity(snap) {
-                self.bump_epoch();
-            }
-        }
-    }
-
-    /// Records a newly captured bound snapshot from an execution or foreground scan.
     pub fn record(&self, snap: UiSnapshot) {
-        let now = Instant::now();
-        self.note_identity_change(&snap);
-        *self.latest_observed.write() = Some((now, snap.clone()));
-        *self.latest.write() = Some((now, snap));
+        let mut cache = self.visual.write();
+        self.record_observed(&mut cache, snap.clone());
+        let mut latest = self.latest.write();
+        if newer_snapshot(&snap, latest.as_ref()) {
+            *latest = Some(snap);
+        }
     }
 
-    /// Records a read-only background observation without replacing bound `eN` snapshots.
-    pub fn record_observed(&self, snap: UiSnapshot) {
-        self.note_identity_change(&snap);
-        *self.latest_observed.write() = Some((Instant::now(), snap));
+    fn record_observed(&self, cache: &mut VisualCache, snap: UiSnapshot) {
+        let mut latest = self.latest_observed.write();
+        if newer_snapshot(&snap, latest.as_ref()) {
+            if latest.as_ref().is_some_and(|old| identity(old) != identity(&snap)) {
+                self.bump_epoch(cache);
+            }
+            *latest = Some(snap);
+        }
     }
 
-    /// Records a fresh local `Dive-Vision-0.8B` continuous visual scene summary.
-    pub fn record_visual_eyes(&self, eyes: LiveVisualEyes) {
-        note_ready(&eyes);
-        *self.latest_eyes.write() = Some(eyes);
+    pub(crate) fn ticket(&self) -> ObservationTicket {
+        self.ticket_for(&self.visual.read())
     }
 
-    /// Returns a cached bound snapshot if it is strictly newer than `max_age` (`0 ms` fast path!).
+    fn ticket_for(&self, cache: &VisualCache) -> ObservationTicket {
+        ObservationTicket {
+            lifetime: cache.lifetime,
+            intent: self.hub.intent_generation(),
+        }
+    }
+
+    pub(crate) fn accepts(&self, ticket: ObservationTicket) -> bool {
+        self.is_current(&self.visual.read(), ticket)
+    }
+
+    fn is_current(&self, cache: &VisualCache, ticket: ObservationTicket) -> bool {
+        ticket.lifetime == cache.lifetime
+            && ticket.intent == self.hub.intent_generation()
+            && !self.hub.is_cancelled()
+    }
+
+    fn can_publish(&self, cache: &VisualCache, ticket: ObservationTicket, epoch: u64, at: Instant) -> bool {
+        self.is_current(cache, ticket)
+            && epoch == self.epoch()
+            && cache.changed_at.is_none_or(|changed| at >= changed)
+            && cache.latest.as_ref().is_none_or(|(previous, eyes)| {
+                *previous != ticket || eyes.captured_at < at
+            })
+    }
+
+    fn should_describe(&self, ticket: ObservationTicket, epoch: u64, shot: &ObservedScreenshot) -> bool {
+        shot.captured_at.elapsed() <= Duration::from_secs(5)
+            && self.can_publish(&self.visual.read(), ticket, epoch, shot.captured_at)
+    }
+
+    fn record_visual_eyes(&self, ticket: ObservationTicket, eyes: LiveVisualEyes) {
+        let mut cache = self.visual.write();
+        if self.can_publish(&cache, ticket, eyes.epoch, eyes.captured_at) {
+            note_ready(&eyes);
+            cache.latest = Some((ticket, eyes));
+        }
+    }
+
+    /// Returns a bound snapshot within the capture-age budget.
     pub fn fresh(&self, max_age: Duration) -> Option<UiSnapshot> {
-        let guard = self.latest.read();
-        let (ts, snap) = guard.as_ref()?;
-        if ts.elapsed() <= max_age {
-            Some(snap.clone())
-        } else {
-            None
-        }
+        let latest = self.latest.read();
+        let snap = latest.as_ref()?;
+        (snap.captured_at?.elapsed() <= max_age).then(|| snap.clone())
     }
 
-    /// Returns the newest read-only observed snapshot within `max_age`.
+    /// Returns a background snapshot within the capture-age budget.
     pub fn fresh_observed(&self, max_age: Duration) -> Option<UiSnapshot> {
-        let guard = self.latest_observed.read();
-        let (ts, snap) = guard.as_ref()?;
-        if ts.elapsed() <= max_age {
-            Some(snap.clone())
-        } else {
-            None
-        }
+        let latest = self.latest_observed.read();
+        let snap = latest.as_ref()?;
+        (snap.captured_at?.elapsed() <= max_age).then(|| snap.clone())
     }
 
     /// Classifies the cached observation for `hwnd` without touching counters.
     pub fn eyes_verdict(&self, hwnd: isize, max_age: Duration) -> EyesVerdict {
-        let guard = self.latest_eyes.read();
-        let Some(eyes) = guard.as_ref() else {
-            return EyesVerdict::None;
+        self.eyes_verdict_with(hwnd, max_age, buadive_uia::foreground_window)
+    }
+
+    fn eyes_verdict_with(&self, hwnd: isize, max_age: Duration,
+        foreground: impl FnOnce() -> Option<WindowInfo>) -> EyesVerdict {
+        let (ticket, eyes) = {
+            let guard = self.visual.read();
+            let Some((ticket, eyes)) = guard.latest.as_ref() else {
+                return EyesVerdict::None;
+            };
+            if !self.is_current(&guard, *ticket) || eyes.epoch != self.epoch() {
+                return EyesVerdict::EpochChanged;
+            }
+            (*ticket, eyes.clone())
         };
-        if eyes.epoch != self.epoch() {
+        if hwnd == 0 || eyes.hwnd != hwnd || !foreground().is_some_and(|live|
+            live.hwnd == hwnd && live.title == eyes.win_title && !live.is_minimized
+        ) {
+            return EyesVerdict::WindowChanged;
+        }
+        let guard = self.visual.read();
+        if !self.is_current(&guard, ticket) || eyes.epoch != self.epoch() {
             return EyesVerdict::EpochChanged;
         }
-        if hwnd != 0 && eyes.hwnd != 0 && eyes.hwnd != hwnd {
-            return EyesVerdict::WindowChanged;
+        if !guard.latest.as_ref().is_some_and(|(_, latest)| latest.captured_at == eyes.captured_at) {
+            return EyesVerdict::None;
         }
         let age = eyes.captured_at.elapsed();
         if age > max_age {
@@ -297,13 +360,12 @@ impl ObservationRing {
         // A slow GPU reads frames slower than the age limit; keep a read the screen still matches.
         if matches!(verdict, EyesVerdict::Stale { .. }) {
             if let Some(eyes) = self.fresh_visual_eyes(hwnd, EYES_UNCHANGED_MAX_AGE).filter(screen_unchanged) {
-                verdict = EyesVerdict::Fresh(eyes);
+                verdict = match self.eyes_verdict(hwnd, EYES_UNCHANGED_MAX_AGE) {
+                    EyesVerdict::Fresh(current) if current.captured_at != eyes.captured_at => self.eyes_verdict(hwnd, eyes_max_age()),
+                    other => other,
+                };
             }
         }
-        let verdict = match verdict {
-            EyesVerdict::Fresh(e) if hwnd == 0 || e.hwnd == 0 => EyesVerdict::WindowChanged,
-            other => other,
-        };
         let mut s = stats().lock();
         match &verdict {
             EyesVerdict::Fresh(_) => s.injected += 1,
@@ -321,12 +383,23 @@ impl ObservationRing {
             self.wake_visual.notify_one();
         } else {
             self.visual_enabled.store(false, Ordering::SeqCst);
+            let mut cache = self.visual.write();
+            cache.lifetime += 1;
+            self.target_hwnd.store(-1, Ordering::Release);
+            self.bump_epoch(&mut cache);
+            cache.latest = None;
+            *self.latest.write() = None;
+            *self.latest_observed.write() = None;
         }
     }
 
     /// Pins the observer to one window (`None` follows the foreground window again).
     pub fn set_target_hwnd(&self, hwnd: Option<isize>) {
-        self.target_hwnd.store(hwnd.map_or(-1, |h| h as i64), Ordering::SeqCst);
+        let mut cache = self.visual.write();
+        let target = hwnd.map_or(-1, |h| h as i64);
+        if self.target_hwnd.swap(target, Ordering::SeqCst) != target {
+            self.bump_epoch(&mut cache);
+        }
     }
 
     fn target(&self) -> Option<isize> {
@@ -354,7 +427,7 @@ impl ObservationRing {
                 // Live Eyes reads the screen without the goal, so a new goal leaves its
                 // observation valid. The two-frame shadow predicts for a goal, so it must not.
                 if stream_shadow::shadow_enabled() {
-                    self.bump_epoch();
+                    self.bump_epoch(&mut self.visual.write());
                 }
             }
         }
@@ -372,6 +445,7 @@ impl ObservationRing {
             let mut last_luma: Option<buadive_cursor::cv_watch::LumaFrame> = None;
             let mut last_infer_at: Option<Instant> = None;
             let mut last_epoch = None;
+            let mut last_ticket = None;
             let mut prev_frame: Option<ShotFrame> = None;
             let mut pending_effect: Option<(stream_shadow::ShadowRecord, buadive_cursor::cv_watch::LumaFrame, Instant)> =
                 None;
@@ -394,7 +468,24 @@ impl ObservationRing {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 }
-                let target = ring.target();
+                let (ticket, epoch, target) = {
+                    let cache = ring.visual.read();
+                    (ring.ticket_for(&cache), ring.epoch(), ring.target())
+                };
+                if !ring.accepts(ticket) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                if last_ticket != Some(ticket) || last_epoch != Some(epoch) {
+                    last_luma = None;
+                    last_infer_at = None;
+                    prev_frame = None;
+                    if let Some((rec, _, _)) = pending_effect.take() {
+                        stream_shadow::commit(rec);
+                    }
+                    last_ticket = Some(ticket);
+                    last_epoch = Some(epoch);
+                }
                 let luma_res = tokio::task::spawn_blocking(move || {
                     buadive_cursor::cv_watch::capture_cv_frame(target)
                 })
@@ -413,7 +504,6 @@ impl ObservationRing {
                             }
                         }
                     }
-                    let epoch = ring.epoch();
                     let delta = last_luma.as_ref()
                         .filter(|prev| prev.bounds == curr.bounds && last_epoch == Some(epoch))
                         .map(|prev| prev.diff(&curr));
@@ -431,97 +521,81 @@ impl ObservationRing {
                         && ring.active.load(Ordering::Acquire)
                         && ring.visual_enabled.load(Ordering::Acquire)
                     {
-                        let fg_info = ring.fresh_observed(Duration::from_secs(3))
-                            .filter(|s| s.window.hwnd == curr.hwnd);
-                        let is_self = fg_info
-                            .as_ref()
-                            .is_some_and(|s| buadive_uia::is_self_window(&s.window));
-                        if !is_self {
-                            let win_title = fg_info
-                                .as_ref()
-                                .map(|s| s.window.title.clone())
-                                .unwrap_or_default();
-                            let goal: String = ring.goal_hint.read().chars().take(96).collect();
-                            // Age is measured from the moment the frame is grabbed.
-                            let captured_at = Instant::now();
-                            let expected = (curr.hwnd, curr.bounds);
-                            let shot = tokio::task::spawn_blocking(move || {
-                                use buadive_cursor::{ScreenResolution, ScreenshotScope};
-                                let res = live_eyes_resolution();
-                                let (res, scope) = match detail {
-                                    Some((left, top, width, height)) => {
-                                        // More pixels per UI element, fewer tokens than a full-window read.
-                                        let limited = if res.max_dims().1 > 360 { ScreenResolution::P360 } else { res };
-                                        (limited, ScreenshotScope::Region { left, top, width, height })
-                                    }
-                                    None => (res, ScreenshotScope::Window),
-                                };
-                                let shot = buadive_cursor::capture_screenshot(res, scope, &[]).ok()?;
-                                let check = buadive_cursor::cv_watch::capture_cv_frame(None).ok()?;
-                                (expected == (check.hwnd, check.bounds)).then_some(shot)
-                            }).await.ok().flatten();
-                            // Attempt counts even on failure so a dead server cannot cause a hot retry loop.
-                            last_epoch = Some(epoch);
-                            last_luma = Some(curr.clone());
-                            last_infer_at = Some(Instant::now());
+                        let goal: String = ring.goal_hint.read().chars().take(96).collect();
+                        let expected = (curr.hwnd, curr.bounds);
+                        let mut res = live_eyes_resolution();
+                        if detail.is_some() && res.max_dims().1 > 360 {
+                            res = buadive_cursor::ScreenResolution::P360;
+                        }
+                        let shot = tokio::task::spawn_blocking(move || {
+                            buadive_cursor::screenshot::capture_observed_crop(res, expected, detail)
+                        }).await.ok().and_then(Result::ok);
+                        // Attempt counts even on failure so a dead server cannot cause a hot retry loop.
+                        last_epoch = Some(epoch);
+                        last_luma = Some(curr.clone());
+                        last_infer_at = Some(Instant::now());
 
-                            if let Some(shot) = shot.filter(|_| epoch == ring.epoch()) {
-                                let frame = ShotFrame {
-                                    b64: shot.base64_data.clone(),
-                                    captured_at,
-                                    hwnd: curr.hwnd,
-                                    title: win_title.clone(),
-                                    epoch,
-                                    rect: (
-                                        shot.orig_left,
-                                        shot.orig_top,
-                                        shot.orig_left + shot.orig_width,
-                                        shot.orig_top + shot.orig_height,
-                                    ),
-                                };
-                                // Shadow mode: log what the two-frame stream model would do, never act.
-                                if stream_shadow::shadow_enabled() {
-                                    if let Some(prev) = prev_frame.as_ref() {
-                                        let rec =
-                                            stream_shadow::run_pair(prev, &frame, &goal, ring.epoch(), frame.hwnd).await;
-                                        if let Some((old, _, _)) = pending_effect.take() {
-                                            stream_shadow::commit(old);
-                                        }
-                                        pending_effect = Some((rec, curr.clone(), Instant::now()));
+                        if let Some(shot) = shot.filter(|shot| ring.should_describe(ticket, epoch, shot)) {
+                            let captured_at = shot.captured_at;
+                            let win_title = shot.window.title;
+                            let source = shot.source;
+                            let shot = shot.image;
+                            let frame = ShotFrame {
+                                b64: shot.base64_data.clone(),
+                                captured_at,
+                                hwnd: curr.hwnd,
+                                title: win_title.clone(),
+                                epoch,
+                                rect: (
+                                    shot.orig_left,
+                                    shot.orig_top,
+                                    shot.orig_left + shot.orig_width,
+                                    shot.orig_top + shot.orig_height,
+                                ),
+                            };
+                            // Shadow mode: log what the two-frame stream model would do, never act.
+                            if stream_shadow::shadow_enabled() {
+                                if let Some(prev) = prev_frame.as_ref().filter(|prev| prev.captured_at < frame.captured_at) {
+                                    let rec =
+                                        stream_shadow::run_pair(prev, &frame, &goal, ring.epoch(), frame.hwnd).await;
+                                    if let Some((old, _, _)) = pending_effect.take() {
+                                        stream_shadow::commit(old);
                                     }
+                                    pending_effect = Some((rec, curr.clone(), Instant::now()));
                                 }
-                                prev_frame = Some(frame);
-                                if !buadive_providers::shared_onejev().is_foreground_busy() {
-                                    if let Ok(Ok(eye)) = tokio::time::timeout(
-                                        Duration::from_millis(4500),
-                                        // No goal: Dive-Vision 2.5 reports a goal back as
-                                        // something it can see, even when nothing matches it.
-                                        buadive_providers::shared_onejev().describe_screen_live(
-                                            &win_title,
-                                            "",
-                                            &shot.base64_data,
+                            }
+                            prev_frame = Some(frame);
+                            if ring.accepts(ticket) && epoch == ring.epoch() && !buadive_providers::shared_onejev().is_foreground_busy() {
+                                if let Ok(Ok(eye)) = tokio::time::timeout(
+                                    Duration::from_millis(4500),
+                                    // No goal: Dive-Vision 2.5 reports a goal back as
+                                    // something it can see, even when nothing matches it.
+                                    buadive_providers::shared_onejev().describe_screen_live(
+                                        &win_title,
+                                        "",
+                                        &shot.base64_data,
+                                    ),
+                                )
+                                .await
+                                {
+                                    let summary = match detail {
+                                        Some((x, y, w, h)) => format!(
+                                            "Changed region only ({x},{y} {w}x{h}): {}", eye.summary
                                         ),
-                                    )
-                                    .await
-                                    {
-                                        let summary = match detail {
-                                            Some((x, y, w, h)) => format!(
-                                                "Changed region only ({x},{y} {w}x{h}): {}", eye.summary
-                                            ),
-                                            None => eye.summary,
-                                        };
-                                        tracing::info!(detail = detail.is_some(), width = shot.img_width,
-                                            height = shot.img_height, "Live Eyes input");
-                                        ring.record_visual_eyes(LiveVisualEyes {
-                                            hwnd: curr.hwnd,
-                                            win_title,
-                                            summary,
-                                            infer_ms: eye.elapsed_ms,
-                                            captured_at,
-                                            epoch,
-                                            source: Some(curr.clone()),
-                                        });
-                                    }
+                                        None => eye.summary,
+                                    };
+                                    tracing::info!(detail = detail.is_some(), width = shot.img_width,
+                                        height = shot.img_height, "Live Eyes input");
+                                    ring.record_visual_eyes(ticket, LiveVisualEyes {
+                                        hwnd: curr.hwnd,
+                                        win_title,
+                                        summary,
+                                        infer_ms: eye.elapsed_ms,
+                                        captured_at,
+                                        epoch,
+                                        source,
+                                        resolution: res,
+                                    });
                                 }
                             }
                         }
@@ -534,7 +608,7 @@ impl ObservationRing {
 
     /// Triggers one fast non-blocking `Dive-Vision` scene read on mic activation so `[LIVE EYES]`
     /// is already warm before the user finishes speaking!
-    pub fn prewarm_visual_eyes_once(&self, snap: Option<&UiSnapshot>) {
+    pub(crate) fn prewarm_visual_eyes_once(&self, ticket: ObservationTicket, snap: Option<&UiSnapshot>) {
         if !buadive_providers::discover_dive_vision().has_vision() {
             return;
         }
@@ -542,33 +616,33 @@ impl ObservationRing {
             return;
         }
         let ring = self.clone();
-        let hwnd = snap.map_or(0, |s| s.window.hwnd);
-        let win_title = snap.map(|s| s.window.title.clone()).unwrap_or_default();
+        let hwnd = self.target().or_else(|| snap.map(|s| s.window.hwnd).filter(|h| *h != 0));
         let epoch = self.epoch();
         tokio::spawn(async move {
-            let captured_at = Instant::now();
+            if !ring.accepts(ticket) { return; }
             let res = live_eyes_resolution();
             let shot = tokio::task::spawn_blocking(move || {
-                buadive_cursor::capture_screenshot(res, buadive_cursor::ScreenshotScope::Window, &[])
+                capture_observed_window(res, hwnd)
             })
             .await
             .ok()
             .and_then(Result::ok);
-            let Some(shot) = shot else { return };
+            let Some(shot) = shot.filter(|shot| ring.should_describe(ticket, epoch, shot)) else { return };
             if let Ok(Ok(eye)) = tokio::time::timeout(
                 Duration::from_millis(4500),
-                buadive_providers::shared_onejev().describe_screen_live(&win_title, "", &shot.base64_data),
+                buadive_providers::shared_onejev().describe_screen_live(&shot.window.title, "", &shot.image.base64_data),
             )
             .await
             {
-                ring.record_visual_eyes(LiveVisualEyes {
-                    hwnd,
-                    win_title,
+                ring.record_visual_eyes(ticket, LiveVisualEyes {
+                    hwnd: shot.window.hwnd,
+                    win_title: shot.window.title,
                     summary: eye.summary,
                     infer_ms: eye.elapsed_ms,
-                    captured_at,
+                    captured_at: shot.captured_at,
                     epoch,
-                    source: None,
+                    source: shot.source,
+                    resolution: res,
                 });
             }
         });
@@ -589,9 +663,13 @@ impl ObservationRing {
                 if !ring.active.load(Ordering::Acquire) {
                     continue;
                 }
+                let ticket = ring.ticket();
                 if let Ok(snap) = uia.observe_foreground(60).await {
-                    ring.record_observed(snap);
-                    ring.wake_visual.notify_one();
+                    let mut cache = ring.visual.write();
+                    if ring.active.load(Ordering::Acquire) && ring.is_current(&cache, ticket) {
+                        ring.record_observed(&mut cache, snap);
+                        ring.wake_visual.notify_one();
+                    }
                 }
             }
         });
@@ -602,6 +680,36 @@ impl ObservationRing {
 mod tests {
     use super::*;
 
+    fn stamped(mut snap: UiSnapshot) -> UiSnapshot {
+        snap.captured_at = Some(Instant::now());
+        snap
+    }
+
+    fn verdict(ring: &ObservationRing, hwnd: isize, max_age: Duration) -> EyesVerdict {
+        ring.eyes_verdict_with(hwnd, max_age, || Some(WindowInfo {
+            hwnd,
+            title: "GitHub".into(),
+            ..WindowInfo::default()
+        }))
+    }
+
+    #[test]
+    fn late_or_cancelled_results_cannot_publish() {
+        let ring = ObservationRing::new(SteeringHub::new());
+        let ticket = ring.ticket();
+        let current = eyes(&ring, 7, Duration::ZERO);
+        ring.record_visual_eyes(ticket, current.clone());
+        ring.record_visual_eyes(ticket, eyes(&ring, 7, Duration::from_secs(1)));
+        ring.record_visual_eyes(ticket, current.clone()); // Duplicate compositor frame.
+        assert_eq!(ring.visual.read().latest.as_ref().unwrap().1.captured_at, current.captured_at);
+        ring.hub.request_cancel();
+        ring.set_active(false);
+        ring.hub.reset_for_run();
+        ring.record_visual_eyes(ticket, eyes(&ring, 7, Duration::ZERO));
+        assert!(ring.visual.read().latest.is_none());
+    }
+
+
     fn eyes(ring: &ObservationRing, hwnd: isize, age: Duration) -> LiveVisualEyes {
         LiveVisualEyes {
             hwnd,
@@ -611,16 +719,17 @@ mod tests {
             captured_at: Instant::now() - age,
             epoch: ring.epoch(),
             source: None,
+            resolution: live_eyes_resolution(),
         }
     }
 
     #[test]
     fn returns_fresh_snapshot_within_budget_and_expires_stale_one() {
-        let ring = ObservationRing::new();
+        let ring = ObservationRing::new(SteeringHub::new());
         assert!(ring.fresh(Duration::from_millis(200)).is_none());
         let mut snap = UiSnapshot::default();
         snap.window.title = "YouTube".into();
-        ring.record(snap);
+        ring.record(stamped(snap));
         let got = ring.fresh(Duration::from_secs(5)).expect("fresh snapshot");
         assert_eq!(got.window.title, "YouTube");
         assert_eq!(
@@ -632,14 +741,14 @@ mod tests {
 
     #[test]
     fn observed_update_never_clobbers_bound_snapshot() {
-        let ring = ObservationRing::new();
+        let ring = ObservationRing::new(SteeringHub::new());
         let mut bound = UiSnapshot::default();
         bound.window.title = "Bound Tab".into();
-        ring.record(bound);
+        ring.record(stamped(bound));
 
         let mut obs = UiSnapshot::default();
         obs.window.title = "Observed Popup".into();
-        ring.record_observed(obs);
+        ring.record_observed(&mut ring.visual.write(), stamped(obs));
 
         assert_eq!(ring.fresh(Duration::from_secs(5)).unwrap().window.title, "Bound Tab");
         assert_eq!(
@@ -650,12 +759,12 @@ mod tests {
 
     #[test]
     fn visual_eyes_match_active_window_and_expire_cleanly() {
-        let ring = ObservationRing::new();
-        ring.record_visual_eyes(eyes(&ring, 42, Duration::ZERO));
-        assert!(ring.fresh_visual_eyes(42, Duration::from_secs(4)).is_some());
-        assert!(ring.fresh_visual_eyes(0, Duration::from_secs(4)).is_some());
-        assert!(ring.fresh_visual_eyes(99, Duration::from_secs(4)).is_none());
-        assert!(ring.fresh_visual_eyes(42, Duration::ZERO).is_none());
+        let ring = ObservationRing::new(SteeringHub::new());
+        ring.record_visual_eyes(ring.ticket(), eyes(&ring, 42, Duration::ZERO));
+        assert!(matches!(verdict(&ring, 42, Duration::from_secs(4)), EyesVerdict::Fresh(_)));
+        assert!(matches!(verdict(&ring, 0, Duration::from_secs(4)), EyesVerdict::WindowChanged));
+        assert!(matches!(verdict(&ring, 99, Duration::from_secs(4)), EyesVerdict::WindowChanged));
+        assert!(matches!(verdict(&ring, 42, Duration::ZERO), EyesVerdict::Stale { .. }));
     }
 
     #[test]
@@ -677,61 +786,62 @@ mod tests {
 
     #[test]
     fn prompt_requires_bound_window_and_survives_a_new_goal() {
-        let ring = ObservationRing::new();
+        let ring = ObservationRing::new(SteeringHub::new());
         ring.update_visual_goal("open the left panel");
-        ring.record_visual_eyes(eyes(&ring, 7, Duration::ZERO));
-        assert!(matches!(ring.eyes_for_prompt(0), EyesVerdict::WindowChanged));
-        assert!(matches!(ring.eyes_for_prompt(7), EyesVerdict::Fresh(_)));
+        ring.record_visual_eyes(ring.ticket(), eyes(&ring, 7, Duration::ZERO));
+        assert!(matches!(verdict(&ring, 0, Duration::from_secs(1)), EyesVerdict::WindowChanged));
+        assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
         // Half a sentence of speech changes the goal, not what is on screen.
         ring.update_visual_goal("open the right panel");
-        assert!(matches!(ring.eyes_for_prompt(7), EyesVerdict::Fresh(_)));
-        ring.record_visual_eyes(eyes(&ring, 0, Duration::ZERO));
-        assert!(matches!(ring.eyes_for_prompt(7), EyesVerdict::WindowChanged));
+        assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
+        ring.record_visual_eyes(ring.ticket(), eyes(&ring, 0, Duration::ZERO));
+        assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::WindowChanged));
     }
 
     #[test]
     fn stale_eyes_are_dropped_instead_of_injected() {
-        let ring = ObservationRing::new();
-        ring.record_visual_eyes(eyes(&ring, 7, Duration::from_millis(3600)));
-        match ring.eyes_verdict(7, eyes_max_age()) {
+        let ring = ObservationRing::new(SteeringHub::new());
+        ring.record_visual_eyes(ring.ticket(), eyes(&ring, 7, Duration::from_millis(3600)));
+        match verdict(&ring, 7, Duration::from_secs(1)) {
             EyesVerdict::Stale { age_ms } => assert!(age_ms >= 3600),
             other => panic!("expected stale, got {other:?}"),
         }
-        ring.record_visual_eyes(eyes(&ring, 7, Duration::from_millis(200)));
-        assert!(matches!(ring.eyes_verdict(7, eyes_max_age()), EyesVerdict::Fresh(_)));
+        ring.record_visual_eyes(ring.ticket(), eyes(&ring, 7, Duration::from_millis(200)));
+        assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
     }
 
     #[test]
     fn focus_or_route_change_voids_earlier_observation() {
-        let ring = ObservationRing::new();
+        let ring = ObservationRing::new(SteeringHub::new());
         let mut a = UiSnapshot::default();
         a.window.hwnd = 7;
         a.window.title = "Form - step 1".into();
-        ring.record_observed(a.clone());
-        ring.record_visual_eyes(eyes(&ring, 7, Duration::from_millis(100)));
-        assert!(matches!(ring.eyes_verdict(7, eyes_max_age()), EyesVerdict::Fresh(_)));
+        ring.record_observed(&mut ring.visual.write(), stamped(a.clone()));
+        ring.record_visual_eyes(ring.ticket(), eyes(&ring, 7, Duration::ZERO));
+        assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
 
         // Same window, same title: still valid.
-        ring.record_observed(a.clone());
-        assert!(matches!(ring.eyes_verdict(7, eyes_max_age()), EyesVerdict::Fresh(_)));
+        ring.record_observed(&mut ring.visual.write(), stamped(a.clone()));
+        assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
 
         // Route (title) change.
         let mut b = a.clone();
         b.window.title = "Form - step 2".into();
-        ring.record_observed(b.clone());
-        assert!(matches!(ring.eyes_verdict(7, eyes_max_age()), EyesVerdict::EpochChanged));
+        ring.record_observed(&mut ring.visual.write(), stamped(b.clone()));
+        assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::EpochChanged));
 
         // Focus change.
-        ring.record_visual_eyes(eyes(&ring, 7, Duration::from_millis(100)));
+        ring.record_visual_eyes(ring.ticket(), eyes(&ring, 7, Duration::ZERO));
         let mut c = b.clone();
         c.window.hwnd = 8;
-        ring.record_observed(c);
-        assert!(matches!(ring.eyes_verdict(8, eyes_max_age()), EyesVerdict::EpochChanged));
+        ring.record_observed(&mut ring.visual.write(), stamped(c));
+        assert!(matches!(verdict(&ring, 8, Duration::from_secs(1)), EyesVerdict::EpochChanged));
 
         // A new goal alone keeps it.
-        ring.record_visual_eyes(eyes(&ring, 8, Duration::from_millis(100)));
+        ring.record_visual_eyes(ring.ticket(), eyes(&ring, 8, Duration::ZERO));
+        assert!(matches!(verdict(&ring, 8, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
         ring.set_visual_eyes_active(false, "a different goal");
-        assert!(matches!(ring.eyes_verdict(8, eyes_max_age()), EyesVerdict::Fresh(_)));
+        assert!(matches!(verdict(&ring, 8, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
     }
 
     #[test]

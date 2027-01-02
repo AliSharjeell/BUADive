@@ -15,14 +15,14 @@ pub(super) fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, comp
         choices = choices.justify_center();
     }
     for model in SpeechModel::PRIMARY {
-        let skin = if model == s.speech_model { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
+        let skin = if s.active_custom_speech.is_none() && model == s.speech_model { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
         choices = choices.child(Button::new(speech_label(lang, model)).help(speech_help(lang, model))
             .control_size(ControlSize::Regular).variant(skin)
             .on_press(move |s: &mut CompanionState| s.choose_speech_model(model))
             .build(k).key(format!("speech-{}", model.file_name())));
     }
     let better = SpeechModel::cohere_for_memory(buadive_core::hardware::installed_memory_gib().unwrap_or(0));
-    if s.speech_model != SpeechModel::Cohere2Nano || better == SpeechModel::Cohere2Nano {
+    if s.active_custom_speech.is_some() || s.speech_model != SpeechModel::Cohere2Nano || better == SpeechModel::Cohere2Nano {
         return choices;
     }
     let note = col().w_full().gap(8.).child(choices).child(field_label(&i18n::better_model_for_memory(lang, better)));
@@ -364,6 +364,15 @@ pub(super) fn startup_notice(lang: UiLanguage, provider: &ProviderKind, (width, 
 pub(super) fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let lang = s.lang();
     let mut panel = col().w_full().gap(12.).items_center();
+    if s.cfg_snapshot.voice.stt_backend == SttBackend::CustomApi {
+        let model = s.cfg_snapshot.voice.custom_stt_api.model.trim();
+        let label = if model.is_empty() {
+            "Custom STT API ready".to_string()
+        } else {
+            format!("Custom STT API ready ({model})")
+        };
+        return panel.child(field_label(&label));
+    }
     let model = s.speech_model.label();
     if let Some(p) = s.installing {
         return panel.child(field_label(&i18n::installing_progress_wide(lang, model, p)))

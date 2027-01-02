@@ -223,7 +223,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         let now = Instant::now();
         if animating && now >= next_frame {
             let moving = state_slot().lock().as_mut().is_some_and(|st| {
-                st.scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
+                st.backing_scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
                 st.motion.moving()
             });
             let hz = DISPLAY_HZ.load(Ordering::Relaxed);
@@ -250,7 +250,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
                     }
                 }
                 if let Some(st) = state_slot().lock().as_mut() {
-                    st.scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
+                    st.backing_scale = f32::from_bits(BACKING_SCALE.load(Ordering::Relaxed)).max(1.0);
                 }
                 next_check = Instant::now() + IDLE_CHECK;
                 render_and_present(Window);
@@ -323,7 +323,7 @@ fn handle(input: Input) {
 
 /// Mouse events arrive in points. The shared hit test expects painted pixels.
 fn pixels(x: f64, y: f64) -> (i32, i32) {
-    let scale = state_slot().lock().as_ref().map_or(1.0, |st| st.scale) as f64;
+    let scale = state_slot().lock().as_ref().map_or(1.0, |st| st.backing_scale) as f64;
     ((x * scale) as i32, (y * scale) as i32)
 }
 
@@ -430,6 +430,13 @@ pub fn attach(handle: AppHandle<CompanionState>) {
     }
 }
 
+pub fn matches_mic_shortcut(spec: &str, code: u32, modifiers: u32) -> bool {
+    use rune_shell::shortcuts::macos::{carbon_mods, keycode};
+    parse_hotkey(spec).is_ok_and(|shortcut| {
+        keycode(shortcut.key_name()) == Some(code) && carbon_mods(&shortcut) == modifiers
+    })
+}
+
 pub fn registered() -> bool {
     HOTKEY.lock().as_ref().is_some_and(|(_, id)| id.is_some())
 }
@@ -465,6 +472,18 @@ pub fn release_shortcut() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_only_the_configured_microphone_chord() {
+        const CMD: u32 = 1 << 8;
+        const SHIFT: u32 = 1 << 9;
+        const OPTION: u32 = 1 << 11;
+        assert!(matches_mic_shortcut("Alt+Shift+Space", 49, OPTION | SHIFT));
+        assert!(!matches_mic_shortcut("Alt+Shift+Space", 49, OPTION));
+        assert!(!matches_mic_shortcut("Alt+Shift+Space", 40, OPTION | SHIFT));
+        assert!(matches_mic_shortcut("Cmd+K", 40, CMD));
+        assert!(!matches_mic_shortcut("Cmd+K", 49, OPTION | SHIFT));
+    }
 
     #[test]
     fn validates_shortcuts() {

@@ -2,6 +2,7 @@
 pub mod audience;
 pub mod capture;
 pub mod corrector;
+pub mod custom_stt;
 #[cfg(target_os = "macos")]
 mod echo;
 pub mod ffi;
@@ -11,13 +12,19 @@ mod reply_echo;
 pub mod resampler;
 pub mod ring;
 pub mod silero;
+#[cfg(target_os = "linux")]
+pub mod kokoro;
 pub mod speaker;
 pub mod speech_out;
 mod playback;
 pub use playback::play_speech;
+#[cfg(target_os = "linux")]
+pub use playback::play_kokoro;
 pub mod steerer;
 mod tiny_asr;
 pub mod vad;
+#[cfg(windows)]
+pub mod windows_voice;
 
 pub use capture::{list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
 pub use corrector::{ContextSpeechCorrector, CorrectionContext, CorrectionOutcome};

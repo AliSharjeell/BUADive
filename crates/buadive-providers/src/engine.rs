@@ -17,8 +17,8 @@ use tokio::sync::{mpsc, Mutex, Notify};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(18);
 
 /// Unified multi-subscription BYOS + BYOK provider engine with persistent warm sessions across
-/// Antigravity/Cursor/Kiro/OpenCode (ACP), Codex (`app-server`), Claude (`stream-json`),
-/// BYOK HTTP/2 SSE + prompt caching, and Grok session persistence.
+/// Antigravity/Cursor/Grok/Kiro/OpenCode (ACP), Codex (`app-server`), Claude (`stream-json`),
+/// and BYOK HTTP/2 SSE + prompt caching (with CLI fallback for older OpenCode/Grok binaries).
 #[derive(Clone)]
 pub struct ProviderEngine {
     isolated: bool,
@@ -323,7 +323,7 @@ impl ProviderEngine {
                     codex_fast,
                     new_session: true,
                     system_prompt: "No tools. Respond only to this connection check.".into(),
-                    prompt: r#"Connection check only. No actions. Return exactly {"done":"READY"}."#
+                    prompt: r#"Connection check only. No actions. Return exactly this JSON: {"done":"READY"}."#
                         .into(),
                     images: vec![],
                 };
@@ -354,8 +354,8 @@ impl ProviderEngine {
                         .run_sidecar_prompt(&req.model, req.effort, &req.system_prompt, &req.prompt)
                         .await;
                 }
-                // OpenCode falls back to `opencode run` below.
-                Err(e) if *kind != ProviderKind::OpenCode => return Err(e),
+                // OpenCode and older Grok CLIs fall back to their CLI runners below.
+                Err(e) if !should_fallback_from_acp(kind, &e) => return Err(e),
                 Err(_) => {}
             }
         }
@@ -374,7 +374,7 @@ impl ProviderEngine {
     /// Whether the provider already holds a conversation the next command will continue.
     async fn has_conversation(&self, kind: &ProviderKind) -> bool {
         match kind {
-            ProviderKind::Grok => self.grok_sessions.lock().await.contains_key(&self.account),
+            ProviderKind::Grok if self.grok_sessions.lock().await.contains_key(&self.account) => true,
             ProviderKind::OpenCode if self.opencode_sessions.lock().await.contains_key(&self.account) => true,
             _ if !self.is_cli_warm(kind).await => false,
             ProviderKind::Codex => {
@@ -447,7 +447,6 @@ impl ProviderEngine {
         }
         if matches!(kind, ProviderKind::Grok) {
             self.grok_sessions.lock().await.remove(&self.account);
-            return;
         }
         if matches!(kind, ProviderKind::OpenCode) {
             self.opencode_sessions.lock().await.remove(&self.account);
@@ -462,8 +461,8 @@ impl ProviderEngine {
     }
 
     /// Pre-warms a persistent provider (`agy acp`, `codex app-server`, `claude stream-json`,
-    /// `opencode acp`, `cursor-agent acp`, `kiro-cli acp`) AND a standby configured session/thread
-    /// in the background so Turn 1 has 0ms startup overhead!
+    /// `opencode acp`, `cursor-agent acp`, `grok agent --no-leader stdio`, `kiro-cli acp`) AND a
+    /// standby configured session/thread in the background so Turn 1 has 0ms startup overhead!
     pub async fn warm_up_session(
         &self,
         kind: ProviderKind,
@@ -652,9 +651,10 @@ impl ProviderEngine {
                         return Err(first_err);
                     }
                 },
-                Err(acp_err) if matches!(kind, ProviderKind::OpenCode) => {
+                Err(acp_err) if should_fallback_from_acp(kind, &acp_err) => {
                     tracing::warn!(
-                        "Warm opencode acp unavailable ({acp_err:#}); falling back to opencode run"
+                        "Warm {} acp unavailable ({acp_err:#}); falling back to CLI runner",
+                        kind.id()
                     );
                 }
                 Err(acp_err) => return Err(acp_err),
@@ -920,9 +920,23 @@ fn is_acp_provider(kind: &ProviderKind) -> bool {
         kind,
         ProviderKind::Antigravity
             | ProviderKind::Cursor
+            | ProviderKind::Grok
             | ProviderKind::Kiro
             | ProviderKind::OpenCode
     )
+}
+
+fn is_acp_auth_error(err: &anyhow::Error) -> bool {
+    let low = format!("{err:#}").to_ascii_lowercase();
+    low.contains("not authenticated")
+        || low.contains("authentication required")
+        || low.contains("authenticate failed")
+        || low.contains("unauthorized")
+}
+
+fn should_fallback_from_acp(kind: &ProviderKind, err: &anyhow::Error) -> bool {
+    matches!(kind, ProviderKind::OpenCode)
+        || (matches!(kind, ProviderKind::Grok) && !is_acp_auth_error(err))
 }
 
 #[cfg(test)]
@@ -1104,4 +1118,19 @@ fn isolation_separates_readiness_across_account_scopes() {
     assert_ne!(agy(&engine.for_account(named)), agy(&isolated.for_account(named)));
     assert_ne!(agy(&isolated), agy(&isolated.for_account(named)));
     assert_eq!(key(&engine, ProviderKind::Pi), key(&isolated, ProviderKind::Pi));
+}
+
+#[cfg(test)]
+#[test]
+fn grok_uses_warm_acp_capabilities_and_does_not_hide_auth_errors() {
+    assert!(is_acp_provider(&ProviderKind::Grok));
+    let caps = ProviderEngine::capabilities(&ProviderKind::Grok);
+    assert!(caps.supports_persistent_session);
+    assert!(caps.supports_streaming_actions);
+    assert!(caps.supports_sidecar_compaction);
+
+    let auth_err = anyhow!("Grok CLI is not authenticated — run `grok login` or set XAI_API_KEY");
+    assert!(!should_fallback_from_acp(&ProviderKind::Grok, &auth_err));
+    let unsupported_err = anyhow!("failed to spawn grok agent --no-leader stdio");
+    assert!(should_fallback_from_acp(&ProviderKind::Grok, &unsupported_err));
 }

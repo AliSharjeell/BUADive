@@ -45,6 +45,8 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
                 s.settings_page = idx;
                 s.confirm_delete = None;
                 s.refresh_downloads();
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if idx == 1 { s.hebrew_voice = super::voice::has_hebrew_voice(); }
                 #[cfg(target_os = "macos")]
                 if idx == 5 && s.deps.is_some() { s.permissions = super::permissions::Permissions::check(); }
             })
@@ -54,7 +56,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
     let mut overlays = Vec::new();
     let page = match s.settings_page {
             1 => col().w_full().gap(16.).child(super::voice::voice_settings(s, k, stack, &mut overlays)).child(super::super::welcome::voice_setup(s,k))
-                .children(super::storage::downloads_card(s, k, |item| matches!(item, Downloaded::Speech(_) | Downloaded::ReplyVoice), stack))
+                .children(super::storage::downloads_card(s, k, |item| matches!(item, Downloaded::Speech(_) | Downloaded::CustomSpeech(_) | Downloaded::ReplyVoice), stack))
                 .child(Button::new(tr(lang, "Review setup")).variant(ButtonVariant::GhostMuted)
                     .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
                     .build(k).key("review-setup")),
@@ -75,10 +77,27 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
                         .child(pill_badge(&i18n::version_badge(lang, env!("CARGO_PKG_VERSION")), text_muted())))
                     .child(field_label(&status_line))
                     .child(field_label(tr(lang, if ready && busy { "Finish your task and turn off the microphone to restart." }
-                        else { "BUA Dive checks every six hours and installs updates when you quit." })))
+                        else if s.cfg_snapshot.automatic_updates { "BUA Dive checks every six hours and installs updates when you quit." }
+                        else { "Automatic updates are off. Use Check now to look for updates manually." })))
+                    .child(toggle_row(
+                        tr(lang, "Automatic updates"),
+                        tr(lang, "Check every six hours and install an update when you quit."),
+                        s.cfg_snapshot.automatic_updates,
+                        "sw-automatic-updates",
+                        |s: &mut CompanionState| {
+                            s.cfg_snapshot.automatic_updates = !s.cfg_snapshot.automatic_updates;
+                            s.update_status = if s.cfg_snapshot.automatic_updates {
+                                "Automatic updates enabled".into()
+                            } else {
+                                "Automatic updates disabled".into()
+                            };
+                            s.commit_config(true);
+                        },
+                        k,
+                    ))
                     .child(row().child(Button::new(tr(lang, if ready { "Install and restart" } else { "Check now" }))
                         .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
-                        .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
+                        .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates(true)})
                         .build(k).key("check-updates"))))
             }
             #[cfg(target_os = "macos")]
@@ -186,6 +205,9 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
         .open_state(&s.model_picker, |s: &mut CompanionState| &mut s.model_picker)
         .on_choose(move |s: &mut CompanionState, value, _| {
             let Some(model) = provider_models.iter().find(|m| m.id == value) else { return };
+            if s.cfg_snapshot.model != model.id {
+                s.reset_byok_test();
+            }
             s.cfg_snapshot.model = model.id.clone();
             s.model_edit = TextEdit::new(&model.id);
             let effort = s.cfg_snapshot.reasoning_effort;
@@ -565,6 +587,7 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                                 TextInput::new(&s.model_edit)
                                     .width(None)
                                     .on_edit(|s: &mut CompanionState| &mut s.model_edit)
+                                    .on_change(|s: &mut CompanionState, _| s.reset_byok_test())
                                     .on_blur(|s: &mut CompanionState, _| {
                                         s.commit_config(true);
                                         s.prewarm_selected_provider();

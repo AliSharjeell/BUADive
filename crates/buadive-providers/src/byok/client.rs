@@ -2,7 +2,7 @@ use crate::types::{TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Result};
 use buadive_core::{ByokConfig, ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, Notify};
@@ -94,14 +94,8 @@ pub(crate) fn clean_bearer_key(raw: &str) -> &str {
     }
 }
 
-/// True when a custom base URL points to this machine (e.g. Ollama, LM Studio),
-/// where no API key is required.
-pub(crate) fn is_local_loopback_url(base: &str) -> bool {
-    reqwest::Url::parse(base)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]"))
-}
+/// A custom base URL on this machine (e.g. Ollama, LM Studio) needs no API key.
+pub(crate) use buadive_core::is_local_url as is_local_loopback_url;
 
 /// True for the official OpenAI API host.
 fn is_official_openai_base(base: &str) -> bool {
@@ -112,9 +106,29 @@ fn is_official_openai_base(base: &str) -> bool {
 }
 
 /// Third-party OpenAI-compatible gateways often reject `reasoning_effort: "none"`; omit it
-/// on remote non-OpenAI hosts when effort is `None` while keeping it on official OpenAI.
-fn should_send_openai_reasoning_effort(base: &str, effort: ReasoningEffort) -> bool {
-    effort != ReasoningEffort::None || is_official_openai_base(base) || is_local_loopback_url(base)
+/// on remote non-OpenAI hosts when effort is `None` except on models verified to accept it
+/// (e.g. Cerebras Inkling / Qwen) or when effort is already a positive level.
+fn should_send_openai_reasoning_effort(base: &str, model: &str, effort: ReasoningEffort) -> bool {
+    effort != ReasoningEffort::None
+        || is_official_openai_base(base)
+        || allows_cerebras_none_effort(base, model)
+        || is_local_loopback_url(base)
+}
+
+/// Cerebras accepts `reasoning_effort: "none"` for Inkling (`inkling-*`) and Qwen (`qwen-*`) models,
+/// returning `reasoning_tokens: 0`. Cerebras `gpt-oss-120b` rejects `"none"` with HTTP 400
+/// ("Supported values are 'low', 'medium', and 'high'"), so `"none"` stays suppressed for it.
+fn allows_cerebras_none_effort(base: &str, model: &str) -> bool {
+    let is_cerebras = reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "api.cerebras.ai" || h.ends_with(".cerebras.ai"));
+    if !is_cerebras {
+        return false;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    let leaf = m.rsplit('/').next().unwrap_or(&m);
+    leaf.starts_with("inkling") || leaf.starts_with("qwen")
 }
 
 /// Normalizes a Gemini base URL so pasting `.../v1beta` or `.../v1beta/models` never
@@ -149,9 +163,9 @@ pub struct WarmByokClient {
     http: reqwest::Client,
     sessions: Arc<Mutex<HashMap<ProviderKind, ByokSession>>>,
     cancel_notify: Arc<Notify>,
-    /// Gemini models that refused a request, and when to ask them again.
-    resting: std::sync::Mutex<HashMap<String, Instant>>,
-    /// Why another Gemini model took the last turn.
+    /// Gemini models that refused a request with a key, and when to ask them again.
+    resting: std::sync::Mutex<HashMap<(String, String), Instant>>,
+    /// Why another Gemini model or key took the last turn.
     handover: std::sync::Mutex<Option<String>>,
     gemini_patience: Duration,
 }
@@ -200,6 +214,21 @@ fn gemini_rest(error: &str) -> Option<Duration> {
     Some(Duration::from_secs(secs))
 }
 
+/// True when Google refused the key itself, so another key can help but another model cannot.
+fn gemini_key_refused(error: &str) -> bool {
+    error.contains("HTTP 401")
+        || error.contains("HTTP 403")
+        || (error.contains("HTTP 400") && error.to_ascii_lowercase().contains("api key"))
+}
+
+/// True when the next key may get an answer: this one is refused, or at its limit for the model.
+pub(crate) fn another_gemini_key_helps(error: &str) -> bool {
+    gemini_key_refused(error) || error.contains("HTTP 429") || error.contains("HTTP 404")
+}
+
+/// How long to leave a refused key alone when there are others.
+const REFUSED_KEY_REST: Duration = Duration::from_secs(600);
+
 const DAILY_LIMIT: &str = "Daily limit.";
 const SILENT: &str = "did not answer in time";
 
@@ -231,16 +260,26 @@ impl WarmByokClient {
         self.handover.lock().unwrap().take()
     }
 
-    /// The chosen model and its stand-ins, without those that are resting.
-    fn gemini_models(&self, chosen: &str, free_key: bool) -> Vec<String> {
+    /// The chosen model with each key, then its stand-ins with each key, as (model, key index),
+    /// without those that are resting.
+    fn gemini_attempts(&self, chosen: &str, free_key: bool, keys: &[&str]) -> VecDeque<(String, usize)> {
         let stand_ins = if free_key { gemini_stand_ins(chosen) } else { &[] };
         let resting = self.resting.lock().unwrap();
-        let ready: Vec<String> = std::iter::once(&chosen)
+        let until = |model: &str, key: usize| {
+            resting.get(&(model.to_string(), keys[key].to_string())).copied()
+        };
+        let now = Instant::now();
+        let ready: VecDeque<_> = std::iter::once(&chosen)
             .chain(stand_ins)
-            .filter(|m| resting.get(**m).is_none_or(|until| *until <= Instant::now()))
-            .map(|m| m.to_string())
+            .flat_map(|model| (0..keys.len()).map(move |key| (model.to_string(), key)))
+            .filter(|(model, key)| until(model, *key).is_none_or(|t| t <= now))
             .collect();
-        if ready.is_empty() { vec![chosen.to_string()] } else { ready }
+        if !ready.is_empty() {
+            return ready;
+        }
+        // Everything is resting, so ask with the key that is free again first.
+        let soonest = (0..keys.len()).min_by_key(|key| until(chosen, *key)).unwrap_or(0);
+        VecDeque::from([(chosen.to_string(), soonest)])
     }
 
     pub fn cancel_inflight(&self) {
@@ -377,7 +416,7 @@ impl WarmByokClient {
             messages.push(json!({ "role": "system", "content": req.system_prompt }));
         }
         for (u, a) in history {
-            messages.push(json!({ "role": "user", "content": u }));
+            messages.push(json!({ "role": "user", "content": strip_past_dom(u) }));
             messages.push(json!({ "role": "assistant", "content": a }));
         }
         if req.images.is_empty() {
@@ -403,16 +442,27 @@ impl WarmByokClient {
             "stream": true
         });
         if is_openai_reasoning_model(&req.model) {
-            if should_send_openai_reasoning_effort(&base, req.effort) {
+            if should_send_openai_reasoning_effort(&base, &req.model, req.effort) {
                 body["reasoning_effort"] = json!(openai_reasoning_effort(&req.model, req.effort));
             }
             if req.effort == ReasoningEffort::None {
                 body["max_completion_tokens"] = json!(byok_max_output_tokens(&req.prompt));
+                if allows_cerebras_none_effort(&base, &req.model) {
+                    // On Cerebras Inkling at effort "none" without a JSON constraint, content is often
+                    // free-form English plan prose; json_object keeps BUADive's text-JSON protocol parseable.
+                    body["response_format"] = json!({"type": "json_object"});
+                }
             }
         } else {
             body["temperature"] = json!(0.1);
             if req.effort == ReasoningEffort::None {
                 body["max_tokens"] = json!(byok_max_output_tokens(&req.prompt));
+            }
+        }
+        if let Some(cap) = cerebras_bounded_max_completion_tokens(&base, req.effort, &req.prompt) {
+            body["max_completion_tokens"] = json!(cap);
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("max_tokens");
             }
         }
 
@@ -427,8 +477,21 @@ impl WarmByokClient {
         if is_opencode_gateway(&base) {
             request = request.header("x-opencode-session", session_id);
         }
-        let resp = request.send().await?;
-        let resp = ensure_success(resp, key).await?;
+        let mut retries = 0;
+        let resp = loop {
+            let attempt = request.try_clone().ok_or_else(|| anyhow!("request cannot be repeated"))?;
+            let resp = attempt.send().await?;
+            let wait = rate_limit_wait(&resp, retries);
+            match (ensure_success(resp, key).await, wait) {
+                (Ok(resp), _) => break resp,
+                // Stop or new speech drops the turn, which ends this wait too.
+                (Err(err), Some(wait)) if is_rate_limit(&err) => {
+                    tokio::time::sleep(wait).await;
+                    retries += 1;
+                }
+                (Err(err), _) => return Err(err),
+            }
+        };
 
         read_sse_or_json(resp, SseVendor::OpenAi, delta_tx, key).await
     }
@@ -457,7 +520,7 @@ impl WarmByokClient {
 
         let mut messages: Vec<Value> = Vec::with_capacity(history.len() * 2 + 1);
         for (u, a) in history {
-            messages.push(json!({ "role": "user", "content": u }));
+            messages.push(json!({ "role": "user", "content": strip_past_dom(u) }));
             messages.push(json!({ "role": "assistant", "content": a }));
         }
         let mut content = Vec::with_capacity(req.images.len() + 1);
@@ -517,15 +580,15 @@ impl WarmByokClient {
         history: &[(String, String)],
         delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<(String, String)> {
-        let key = clean_api_key(&byok.gemini_api_key);
-        if key.is_empty() {
+        let keys = byok.gemini_keys();
+        if keys.is_empty() {
             return Err(anyhow!("Gemini API key is empty — set it in Settings"));
         }
         let base = normalize_gemini_base(&byok.gemini_base_url);
 
         let mut contents: Vec<Value> = Vec::with_capacity(history.len() * 2 + 1);
         for (u, a) in history {
-            contents.push(json!({ "role": "user", "parts": [{ "text": u }] }));
+            contents.push(json!({ "role": "user", "parts": [{ "text": strip_past_dom(u) }] }));
             contents.push(json!({ "role": "model", "parts": [{ "text": a }] }));
         }
         let mut parts = Vec::with_capacity(req.images.len() + 1);
@@ -546,12 +609,14 @@ impl WarmByokClient {
         }
 
         let chosen = normalize_gemini_model(&req.model);
-        let mut models = self.gemini_models(&chosen, byok.gemini_free_key).into_iter().peekable();
+        let mut attempts = self.gemini_attempts(&chosen, byok.gemini_free_key, &keys);
         let mut refusals: Vec<String> = Vec::new();
         *self.handover.lock().unwrap() = None;
         loop {
-            let model = models.next().unwrap_or_else(|| chosen.clone());
-            let last = models.peek().is_none();
+            let (model, key_index) = attempts.pop_front().unwrap_or_else(|| (chosen.clone(), 0));
+            let key = keys[key_index];
+            // Keys are only ever named by their position.
+            let name = if keys.len() > 1 { format!("{model} (key {})", key_index + 1) } else { model.clone() };
             body["generationConfig"] = gemini_generation_config(&model, req.effort);
             if req.effort == ReasoningEffort::None {
                 body["generationConfig"]["responseMimeType"] = json!("application/json");
@@ -561,26 +626,51 @@ impl WarmByokClient {
                 }
             }
             let url = format!("{base}/v1beta/models/{model}:streamGenerateContent?alt=sse");
-            let patience = (!last).then_some(self.gemini_patience);
+            // A silent model stays silent with another key, so only another model ends the wait.
+            let patience = attempts.iter().any(|(m, _)| *m != model).then_some(self.gemini_patience);
             let (answer, started) = self.ask_gemini(&url, key, &body, delta_tx, patience).await;
             let refusal = match &answer {
-                Ok((text, _)) if text.trim().is_empty() => Some("empty answer".to_string()),
+                Ok((text, _)) if text.trim().is_empty() => {
+                    attempts.retain(|(m, _)| *m != model);
+                    Some("empty answer".to_string())
+                }
                 // After the first word its actions may already run, so an error stands.
                 Err(e) if !started => {
                     let e = format!("{e:#}");
-                    gemini_rest(&e).map(|rest| {
-                        self.resting.lock().unwrap().insert(model.clone(), Instant::now() + rest);
-                        e
-                    })
+                    let mut resting = self.resting.lock().unwrap();
+                    if gemini_key_refused(&e) {
+                        attempts.retain(|(_, k)| *k != key_index);
+                        if keys.len() > 1 {
+                            let until = Instant::now() + REFUSED_KEY_REST;
+                            for m in std::iter::once(&chosen.as_str()).chain(gemini_stand_ins(&chosen)) {
+                                resting.insert((m.to_string(), key.to_string()), until);
+                            }
+                        }
+                        Some(e)
+                    } else {
+                        gemini_rest(&e).map(|rest| {
+                            let until = Instant::now() + rest;
+                            if e.contains("HTTP 5") || e.contains(SILENT) {
+                                // The model itself is busy, whichever key asks.
+                                attempts.retain(|(m, _)| *m != model);
+                                for k in &keys {
+                                    resting.insert((model.clone(), k.to_string()), until);
+                                }
+                            } else {
+                                resting.insert((model.clone(), key.to_string()), until);
+                            }
+                            e
+                        })
+                    }
                 }
                 _ => None,
             };
-            if let Some(refusal) = refusal.filter(|_| !last) {
-                refusals.push(format!("{model}: {refusal}"));
+            if let Some(refusal) = refusal.filter(|_| !attempts.is_empty()) {
+                refusals.push(format!("{name}: {refusal}"));
                 continue;
             }
-            if model != chosen {
-                refusals.push(format!("{model} took the turn."));
+            if model != chosen || !refusals.is_empty() {
+                refusals.push(format!("{name} took the turn."));
                 let note = refusals.join("\n");
                 tracing::info!("{note}");
                 *self.handover.lock().unwrap() = Some(note);
@@ -629,6 +719,28 @@ impl WarmByokClient {
             }
         }
     }
+}
+
+/// How often, and for how long at most, to wait out a rate limit before reporting it.
+const RATE_LIMIT_RETRIES: u32 = 2;
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(20);
+
+/// How long to wait before asking again after a 429. None to report it instead.
+fn rate_limit_wait(resp: &reqwest::Response, retries: u32) -> Option<Duration> {
+    if resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || retries >= RATE_LIMIT_RETRIES {
+        return None;
+    }
+    let asked = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()?.trim().parse().ok());
+    let wait = match asked {
+        Some(secs) => Duration::try_from_secs_f64(secs).ok()?,
+        None => Duration::from_secs(2 << retries),
+    };
+    (wait <= MAX_RATE_LIMIT_WAIT).then_some(wait)
+}
+
+/// Whether a refusal is about speed, not an exhausted quota or balance.
+fn is_rate_limit(err: &anyhow::Error) -> bool {
+    buadive_core::detect_quota_or_rate_limit(&err.to_string(), "").is_some_and(|m| m.contains("rate limited"))
 }
 
 const MAX_ERROR_BODY_BYTES: usize = 8192;
@@ -766,8 +878,10 @@ async fn read_sse_or_json(
     let mut stream_error: Option<String> = None;
     // Keep raw bytes until a line is complete: a chunk can end inside a multi-byte character.
     let mut buf: Vec<u8> = Vec::new();
+    let mut finished = false;
 
-    while let Some(chunk) = resp.chunk().await? {
+    while !finished {
+        let Some(chunk) = resp.chunk().await? else { break };
         buf.extend_from_slice(&chunk);
         while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&buf[..nl]).trim().to_string();
@@ -775,7 +889,13 @@ async fn read_sse_or_json(
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
             };
-            if data.is_empty() || data == "[DONE]" {
+            // The reply ends here, even if the server keeps the response open.
+            if data == "[DONE]" {
+                finished = true;
+                buf.clear();
+                break;
+            }
+            if data.is_empty() {
                 continue;
             }
             let Ok(evt) = serde_json::from_str::<Value>(data) else {
@@ -803,6 +923,15 @@ async fn read_sse_or_json(
                 consume_sse_event(&evt, vendor, &mut text, &mut thoughts, delta_tx);
             }
         }
+    }
+
+    if finished {
+        // Read the rest in the background, so a server that does end the response gives
+        // the connection back to the pool.
+        tokio::spawn(async move {
+            let drain = async { while let Ok(Some(_)) = resp.chunk().await {} };
+            let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
+        });
     }
 
     if text.trim().is_empty() {
@@ -971,6 +1100,16 @@ fn extract_non_stream_text(resp: &Value, vendor: SseVendor) -> String {
     }
 }
 
+/// Strips the stale `CURRENT SCREEN UIA DOM:` section (and volatile trailing notes after it) from a
+/// prior history user prompt. Keeps the goal, last action result and memory context while dropping
+/// old element trees so replayed history neither bloats input tokens nor shifts prefix-cache hits.
+fn strip_past_dom(prompt: &str) -> &str {
+    match prompt.find("CURRENT SCREEN UIA DOM:") {
+        Some(idx) => prompt[..idx].trim_end(),
+        None => prompt,
+    }
+}
+
 pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     let leaf = m.rsplit('/').next().unwrap_or(&m);
@@ -979,6 +1118,28 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
         || leaf.starts_with("o4")
         || leaf.starts_with("gpt-5")
         || leaf.starts_with("gpt-6")
+        || leaf.starts_with("inkling")
+}
+
+/// Bounded Cerebras `max_completion_tokens` for admission pre-reservation. Cerebras reserves
+/// `input tokens + max_completion_tokens` against its uncached TPM bucket at request start; leaving
+/// it unset at `effort != None` reserves a large default budget (~16K+) per in-flight request, while
+/// a 512 cap at `effort == None` is tight if reasoning is active upstream.
+fn cerebras_bounded_max_completion_tokens(base: &str, effort: ReasoningEffort, prompt: &str) -> Option<u32> {
+    let is_cerebras = reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "api.cerebras.ai" || h.ends_with(".cerebras.ai"));
+    if !is_cerebras {
+        return None;
+    }
+    // The cap counts reasoning too, and 2048 cut answers off at Low.
+    let floor = match effort {
+        ReasoningEffort::None => 1024,
+        ReasoningEffort::Low => 4096,
+        _ => 8192,
+    };
+    Some(byok_max_output_tokens(prompt).max(floor))
 }
 
 fn byok_max_output_tokens(prompt: &str) -> u32 {
@@ -1189,6 +1350,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn byok_history_omits_past_dom_but_sends_fresh_dom() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"ok\\\"}\"}}]}\n\ndata: [DONE]\n\n";
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len());
+        let (base, handle) = spawn_mock_http(vec![("text/event-stream", answer.clone()), ("text/event-stream", answer)]).await;
+        let client = WarmByokClient::new();
+        let (cfg, mut req) = openai_turn(base);
+        req.prompt = "GOAL: first\nCURRENT SCREEN UIA DOM:\ne1 btn \"Old\"".into();
+        req.new_session = true;
+        client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await.unwrap();
+
+        req.prompt = "GOAL: second\nCURRENT SCREEN UIA DOM:\ne2 btn \"Fresh\"".into();
+        req.new_session = false;
+        client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await.unwrap();
+        let captured = handle.await.unwrap();
+        let body: Value = serde_json::from_str(captured[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        let msgs = body.get("messages").unwrap().as_array().unwrap();
+        assert_eq!(msgs[1].get("content").unwrap(), &json!("GOAL: first"));
+        assert_eq!(msgs.last().unwrap().get("content").unwrap(), &json!("GOAL: second\nCURRENT SCREEN UIA DOM:\ne2 btn \"Fresh\""));
+    }
+
+    #[tokio::test]
     async fn a_stalled_stream_still_times_out() {
         let first = "data: {\"choices\":[{\"delta\":{\"content\":\"{\"}}]}\n\n".to_string();
         let base = spawn_drip_sse(
@@ -1203,6 +1385,56 @@ mod tests {
             .await
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(2), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn openai_byok_waits_out_a_short_rate_limit_only() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"ok\\\"}\"}}]}\n\ndata: [DONE]\n\n";
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len());
+        for (retry_after, answered) in [("0", true), ("120", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let limited = format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: {retry_after}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let replies = [limited, answer.clone()];
+            let server = tokio::spawn(async move {
+                for reply in replies {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let _ = sock.read(&mut [0u8; 8192]).await;
+                    sock.write_all(reply.as_bytes()).await.unwrap();
+                    let _ = sock.shutdown().await;
+                    // Closing with unread request bytes could reset the connection.
+                    let _ = sock.read_to_end(&mut Vec::new()).await;
+                }
+            });
+            let (cfg, req) = openai_turn(base);
+            let result = WarmByokClient::new().send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None).await;
+            match result {
+                Ok(reply) => assert!(answered && reply.raw_text == "{\"done\":\"ok\"}", "{retry_after}"),
+                Err(err) => assert!(!answered && format!("{err:#}").contains("429"), "{retry_after}: {err:#}"),
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn done_ends_the_reply_even_when_the_server_keeps_it_open() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut tmp = [0u8; 8192];
+            let _ = sock.read(&mut tmp).await;
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"ok\\\"}\"}}]}\n\ndata: [DONE]\n\n";
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            sock.write_all(format!("{head}{sse}").as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (cfg, req) = openai_turn(base);
+        let client = WarmByokClient::new();
+        let turn = client.send_turn(&ProviderKind::OpenAiByok, &cfg, &req, None);
+        let reply = tokio::time::timeout(Duration::from_secs(10), turn).await.expect("the reply ends at [DONE]");
+        assert_eq!(reply.unwrap().raw_text, "{\"done\":\"ok\"}");
+        server.abort();
     }
 
     #[tokio::test]
@@ -1580,6 +1812,125 @@ mod tests {
         assert!(seen[3].1.contains(r#""text":"done""#), "the stand-in must know the earlier steps");
     }
 
+    /// The key that each request carried.
+    async fn keys_used(seen: &Mutex<Vec<(String, String)>>) -> Vec<String> {
+        seen.lock().await.iter()
+            .map(|(_, r)| r.split("x-goog-api-key: ").nth(1).unwrap().lines().next().unwrap().to_string())
+            .collect()
+    }
+
+    /// Like `gemini_server`, but answers by key.
+    async fn gemini_key_server(
+        keys: &str,
+        reply: fn(&str) -> (&'static str, &'static str),
+    ) -> (ByokConfig, Arc<Mutex<Vec<(String, String)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = ByokConfig {
+            gemini_api_key: keys.into(),
+            gemini_base_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                let whole = |request: &str| {
+                    let Some((head, body)) = request.split_once("\r\n\r\n") else { return false };
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                    body.len() >= length.unwrap_or(0)
+                };
+                while !whole(&request) {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "{request}");
+                    request.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                let key = request.split("x-goog-api-key: ").nth(1).unwrap().lines().next().unwrap().to_string();
+                let (status, body) = reply(&key);
+                log.lock().await.push((key, request));
+                let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                sock.write_all((head + body).as_bytes()).await.unwrap();
+            }
+        });
+        (cfg, seen)
+    }
+
+    #[tokio::test]
+    async fn fallback_gemini_keys_take_over_and_used_up_keys_rest() {
+        let (cfg, seen) = gemini_key_server("key-one, key-two\nkey-three,key-one", |key| match key {
+            "key-one" => ("429 Too Many Requests", r#"{"error":{"message":"Quota exceeded","details":[{"retryDelay":"30s"}]}}"#),
+            "key-two" => ("400 Bad Request", r#"{"error":{"message":"API key not valid. Please pass a valid API key."}}"#),
+            _ => ("200 OK", DONE),
+        })
+        .await;
+        let client = WarmByokClient::new();
+        let mut notes = Vec::new();
+        for new_session in [true, false] {
+            let turn = gemini_turn("gemini-helium", new_session);
+            let reply = client.send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.unwrap();
+            assert_eq!(reply.raw_text, "done");
+            notes.push(client.take_handover());
+        }
+        assert_eq!(keys_used(&seen).await, ["key-one", "key-two", "key-three", "key-three"]);
+        let note = notes[0].clone().unwrap();
+        assert!(note.ends_with("gemini-helium (key 3) took the turn."), "{note}");
+        assert!(!note.contains("key-"), "keys must stay out of notes: {note}");
+        assert!(notes[1].is_none(), "a resting key needs no new note");
+        assert!(seen.lock().await[3].1.contains(r#""text":"done""#), "the next key must know the earlier steps");
+    }
+
+    #[tokio::test]
+    async fn every_gemini_key_is_asked_once_when_all_are_used_up() {
+        let (cfg, seen) = gemini_key_server("key-one,key-two", |_| ("429 Too Many Requests", "{}")).await;
+        let client = WarmByokClient::new();
+        let turn = gemini_turn("gemini-helium", true);
+        let err = client.send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.unwrap_err();
+        assert!(format!("{err:#}").contains("429"));
+        assert_eq!(seen.lock().await.len(), 2);
+        assert!(client.send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.is_err());
+        assert_eq!(keys_used(&seen).await, ["key-one", "key-two", "key-one"]);
+    }
+
+    #[tokio::test]
+    async fn the_direct_runner_tries_fallback_gemini_keys_too() {
+        let (cfg, seen) = gemini_key_server("key-one,key-two,key-three", |key| match key {
+            "key-one" => ("429 Too Many Requests", "{}"),
+            "key-two" => ("403 Forbidden", "{}"),
+            _ => ("200 OK", DONE),
+        })
+        .await;
+        let turn = gemini_turn("gemini-helium", true);
+        let reply = crate::cli_runners::run_byok_turn(&ProviderKind::GeminiByok, &cfg, &turn).await.unwrap();
+        assert_eq!(reply.raw_text, "done");
+        assert_eq!(keys_used(&seen).await, ["key-one", "key-two", "key-three"]);
+
+        let (cfg, seen) = gemini_key_server("key-one,key-two", |_| ("503 Service Unavailable", "{}")).await;
+        assert!(crate::cli_runners::run_byok_turn(&ProviderKind::GeminiByok, &cfg, &turn).await.is_err());
+        assert_eq!(seen.lock().await.len(), 1, "a busy model is not asked again");
+    }
+
+    #[tokio::test]
+    async fn a_busy_gemini_model_is_not_asked_again_with_other_keys() {
+        let (cfg, seen) = gemini_key_server("key-one,key-two", |_| ("503 Service Unavailable", "{}")).await;
+        let turn = gemini_turn("gemini-helium", true);
+        assert!(WarmByokClient::new().send_turn(&ProviderKind::GeminiByok, &cfg, &turn, None).await.is_err());
+        assert_eq!(seen.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_gemini_connection_test_checks_every_key() {
+        let (cfg, _) = gemini_key_server("key-one,key-two", |key| match key {
+            "key-one" => ("200 OK", r#"{"models":[]}"#),
+            _ => ("400 Bad Request", r#"{"error":{"message":"API key not valid"}}"#),
+        })
+        .await;
+        let err = crate::test_byok_connection(&ProviderKind::GeminiByok, &cfg, "").await.unwrap_err();
+        let shown = format!("{err:#}");
+        assert!(shown.starts_with("1 of 2 keys work. Key 2: HTTP 400") && !shown.contains("key-"), "{shown}");
+    }
+
     #[tokio::test]
     async fn only_free_gemini_keys_use_other_models() {
         let (mut cfg, seen) = gemini_server(|_| Some(("429 Too Many Requests", "{}"))).await;
@@ -1846,12 +2197,20 @@ mod tests {
         assert!(is_local_loopback_url("http://localhost:1234/v1"));
         assert!(is_local_loopback_url("http://0.0.0.0:8080/v1"));
         assert!(!is_local_loopback_url("https://api.openai.com/v1"));
+        let past = "GOAL: open settings\nLAST RESULT:\nClicked OK\nCURRENT SCREEN UIA DOM:\ne1 btn \"OK\"\n\nReply rules";
+        assert_eq!(strip_past_dom(past), "GOAL: open settings\nLAST RESULT:\nClicked OK");
+        assert_eq!(strip_past_dom("plain prompt"), "plain prompt");
         assert!(is_openai_reasoning_model("openai/gpt-5.4-mini"));
         assert!(is_openai_reasoning_model("o3-mini"));
         assert!(!is_openai_reasoning_model("llama-3.3-70b"));
-        assert!(should_send_openai_reasoning_effort("https://api.openai.com/v1", ReasoningEffort::None));
-        assert!(!should_send_openai_reasoning_effort("https://openrouter.ai/api/v1", ReasoningEffort::None));
-        assert!(should_send_openai_reasoning_effort("https://openrouter.ai/api/v1", ReasoningEffort::Low));
+        assert!(is_openai_reasoning_model("inkling-2-small"));
+        assert!(should_send_openai_reasoning_effort("https://api.openai.com/v1", "gpt-5.4-mini", ReasoningEffort::None));
+        assert!(!should_send_openai_reasoning_effort("https://openrouter.ai/api/v1", "inkling-2-small", ReasoningEffort::None));
+        assert!(should_send_openai_reasoning_effort("https://openrouter.ai/api/v1", "inkling-2-small", ReasoningEffort::Low));
+        assert!(should_send_openai_reasoning_effort("https://api.cerebras.ai/v1", "inkling-2-small", ReasoningEffort::None));
+        assert!(should_send_openai_reasoning_effort("https://api.cerebras.ai/v1", "qwen-3.8-27b", ReasoningEffort::None));
+        assert!(!should_send_openai_reasoning_effort("https://api.cerebras.ai/v1", "gpt-oss-120b", ReasoningEffort::None));
+        assert!(!allows_cerebras_none_effort("https://api.cerebras.ai.evil.com/v1", "inkling-2-small"));
     }
 
     #[test]
@@ -1867,5 +2226,26 @@ mod tests {
             }]
         });
         assert_eq!(extract_gemini_non_stream_text(&resp), "{\"action\":\"done\"}");
+    }
+
+    #[test]
+    fn cerebras_max_completion_tokens_is_bounded() {
+        assert_eq!(
+            cerebras_bounded_max_completion_tokens("https://api.cerebras.ai/v1", ReasoningEffort::None, "Go"),
+            Some(1024)
+        );
+        assert_eq!(
+            cerebras_bounded_max_completion_tokens("https://api.cerebras.ai/v1", ReasoningEffort::Low, "Go"),
+            Some(4096)
+        );
+        assert_eq!(
+            cerebras_bounded_max_completion_tokens("https://api.cerebras.ai/v1", ReasoningEffort::High, "write an essay"),
+            Some(8192)
+        );
+        assert_eq!(
+            cerebras_bounded_max_completion_tokens("https://api.cerebras.ai.evil.com/v1", ReasoningEffort::Low, "Go"),
+            None
+        );
+        assert_eq!(cerebras_bounded_max_completion_tokens("https://api.openai.com/v1", ReasoningEffort::Low, "Go"), None);
     }
 }

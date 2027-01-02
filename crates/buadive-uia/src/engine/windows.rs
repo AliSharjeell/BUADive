@@ -252,9 +252,13 @@ impl Backend {
         exec_verify_target(&self.element_cache, id, expected_role, expected_name, expected_rect)
     }
     pub fn foreground_window_info(&self) -> Result<WindowInfo> {
-        let hwnd = unsafe { GetForegroundWindow() };
-        Ok(window_info_from_hwnd(hwnd, true))
+        Ok(foreground_window().unwrap_or_default())
     }
+}
+
+pub fn foreground_window() -> Option<WindowInfo> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.0.is_null()).then(|| window_info_from_hwnd(hwnd, true))
 }
 
 fn build_cache_request(automation: &IUIAutomation) -> Result<IUIAutomationCacheRequest> {

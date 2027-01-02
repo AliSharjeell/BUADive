@@ -10,7 +10,7 @@ use ort::value::Tensor;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const MODEL: &[u8] = include_bytes!("../models/play_detector.onnx");
+const MODEL: &[u8] = include_bytes!("../../models/play_detector.onnx");
 /// The size of picture the network takes.
 const IN_W: usize = 416;
 const IN_H: usize = 256;

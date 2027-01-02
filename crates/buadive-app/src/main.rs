@@ -10,6 +10,9 @@ mod connect;
 mod install;
 #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 mod tts;
+#[cfg(target_os = "linux")]
+#[path = "tts/linux.rs"]
+mod tts;
 mod companion;
 mod instance;
 mod mcp;
@@ -24,8 +27,8 @@ use buadive_agent::{
     AgentHarness, TestMode, ToolExecutor,
 };
 use buadive_core::{
-    AppConfig, NetworkMonitor, ProviderKind, ReasoningEffort, SteerEvent, SteerSignal, SteeringHub,
-    TraceStore,
+    AppConfig, NetworkMonitor, ProviderKind, ReasoningEffort, SpeechModel, SteerEvent, SteerSignal,
+    SteeringHub, TraceStore,
 };
 use buadive_cursor::{AppCatalog, CursorAnimator};
 use buadive_providers::{probe_all_providers, ProviderEngine};
@@ -83,6 +86,10 @@ enum Commands {
         local_reflex: bool,
         #[arg(long)]
         no_cursor: bool,
+        /// Accept additional typed instructions from stdin while the task is running.
+        #[cfg(target_os = "linux")]
+        #[arg(long, conflicts_with = "steer_after")]
+        live_input: bool,
         /// Simulate speech N milliseconds into the run; repeat it for more, each N ms later.
         /// After a goal that ends a sentence it is a new sentence, otherwise it finishes the goal.
         #[arg(long)]
@@ -114,6 +121,9 @@ enum Commands {
         wav: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Source language code for the model (for example en, fr, fa); omit for auto-detect
+        #[arg(long)]
+        language: Option<String>,
     },
     /// Benchmark local sub-1B CPU reflex model (`Dive-Reflex-0.6B`) against the live foreground window
     TestReflex {
@@ -271,6 +281,8 @@ fn main() -> Result<()> {
             realtime,
             local_reflex,
             no_cursor,
+            #[cfg(target_os = "linux")]
+            live_input,
             steer_after,
             steer_delay_ms,
             trace_out,
@@ -284,6 +296,8 @@ fn main() -> Result<()> {
             realtime,
             local_reflex,
             no_cursor,
+            #[cfg(target_os = "linux")]
+            live_input,
             steer_after,
             steer_delay_ms,
             trace_out,
@@ -291,7 +305,7 @@ fn main() -> Result<()> {
         )),
         Commands::UiaDump { max_nodes, text } => rt.block_on(run_uia_dump(max_nodes, text)),
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
-        Commands::TestStt { wav, model } => run_test_stt(wav, model),
+        Commands::TestStt { wav, model, language } => run_test_stt(wav, model, language),
         Commands::TestReflex { goal, partial } => rt.block_on(run_test_reflex(goal, partial)),
         Commands::TestOnejev { goal, install, vision } => {
             rt.block_on(run_test_onejev(goal, install, vision))
@@ -446,6 +460,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // Both calls show the system prompt once. The timeline reports a missing permission.
     #[cfg(target_os = "macos")]
     {
+        companion::reset_after_update();
         buadive_uia::ax::request_access();
         buadive_cursor::screenshot::request_screen_recording();
     }
@@ -457,6 +472,25 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         }
         buadive_cursor::lens::user_pointer()
     });
+    #[cfg(target_os = "macos")]
+    {
+        if cfg.read().human_takeover_enabled {
+            buadive_cursor::input::request_takeover_access();
+        }
+        let takeover_cfg = Arc::clone(&cfg);
+        let shortcut_cfg = Arc::clone(&cfg);
+        if let Err(error) = buadive_cursor::input::start_takeover_listener(
+            hub.clone(),
+            move || takeover_cfg.try_read().is_some_and(|cfg| cfg.human_takeover_enabled),
+            move |code, modifiers| {
+                shortcut_cfg.try_read().is_some_and(|cfg| {
+                    notch::matches_mic_shortcut(&cfg.hotkeys.toggle_notch, code, modifiers)
+                })
+            },
+        ) {
+            tracing::warn!(%error, "Could not start human takeover listener");
+        }
+    }
     let traces = TraceStore::new_persistent();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
@@ -481,7 +515,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .with_early_navigation(buadive_agent::controller::early_navigation_request);
     let voice = VoiceEngine::start(cfg.read().voice.clone(), voice_hub);
     #[cfg(target_os = "macos")]
-    let speaker = tts::Speaker::start(&rt, voice.clone(), cfg.read().voice.always_listening);
+    let speaker = tts::Speaker::start(&rt, voice.clone(), Arc::clone(&cfg));
     #[cfg(target_os = "macos")]
     {
         let speaker = speaker.clone();
@@ -606,16 +640,20 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // across mute/unmute, Stop/Cancel, >90s idle gaps, or model switches so context is NEVER lost
     // and Recent never splits one session into multiple chats (unless user clicks "New").
     let mut events = hub.subscribe();
+    #[cfg(target_os = "linux")]
+    let speaker = tts::Speaker::attach(&mut harness, voice.speech_guard().clone(), Some(voice.clone()), Arc::clone(&cfg));
     // Speech Stop must release held keys/buttons even if the task is waiting
     // inside a tool and its event receiver is temporarily busy.
     #[cfg(target_os = "linux")]
     {
+        let stop_speaker = speaker.clone();
         let mut stops = hub.subscribe();
         let stop_hub = hub.clone();
         rt.spawn(async move {
             loop {
                 match stops.recv().await {
                     Ok(ev) if ev.signal == SteerSignal::Stop && stop_hub.is_cancelled() => {
+                        stop_speaker.stop();
                         let _ = buadive_cursor::emergency_release_all_inputs();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -638,7 +676,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
             let ev = match events.recv().await {
                 #[cfg(target_os = "linux")]
                 Ok(ev) if ev.queued_epoch.is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) => continue,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Ok(ev) if ev.signal == SteerSignal::Stop => {
                     speaker.stop();
                     continue;
@@ -646,11 +684,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
                     notch::wake();
                     if !runner.status().running {
-                        let prep_runner = runner.clone();
                         let prep_cfg = settings.read().clone();
-                        tokio::spawn(async move {
-                            prep_runner.prepare_for_activation(&prep_cfg).await;
-                        });
+                        tokio::spawn(runner.prepare_for_activation(prep_cfg));
                     }
                     continue;
                 }
@@ -660,7 +695,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 _ => continue,
             };
             if runner.status().running { continue; }
-            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+            #[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
             speaker.stop();
             #[cfg(target_os = "macos")]
             tracing::trace!(target: "buadive_echo_probe", signal = ?ev.signal, text = %ev.text, "app accepted command");
@@ -684,15 +719,17 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
             let config = settings.read().clone();
             match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
                 Ok(outcome) => {
+                    #[cfg(target_os = "linux")]
+                    speaker.complete(&runner, &outcome);
                     #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
                     {
                         let live = runner.status();
                         if let Some(published_at) = live.output_updated_at.filter(|_| !live.output_quiet) {
                             #[cfg(target_os = "macos")]
                             tracing::trace!(target: "buadive_echo_probe", published_to_queue_ms = published_at.elapsed().as_millis(), "reply queued for read aloud");
-                            #[cfg(windows)]
+                            #[cfg(not(target_os = "macos"))]
                             let _ = published_at;
-                            speaker.read(&live.output_text);
+                            speaker.read(&live.output_text, &settings.read().voice);
                         }
                     }
                     // Already handed over, so the next command need not do it again.
@@ -728,7 +765,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         harness,
         voice: voice.clone(),
         hub,
-        config: cfg,
+        config: Arc::clone(&cfg),
         runtime: rt.handle().clone(),
         open_companion_signal: open_companion,
         quit_signal: quit,
@@ -753,7 +790,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .await
     });
     rt.shutdown_timeout(Duration::from_secs(1));
-    let result = updates::finish();
+    let result = updates::finish(cfg.read().automatic_updates);
     if let Err(e) = &result {
         tracing::error!("Update finish failed: {e:#}");
         package::report_error(e);
@@ -851,6 +888,7 @@ async fn run_cli_task(
     realtime: bool,
     local_reflex: bool,
     no_cursor: bool,
+    #[cfg(target_os = "linux")] live_input: bool,
     steer_after: Vec<String>,
     steer_delay_ms: u64,
     trace_out: Option<String>,
@@ -884,6 +922,9 @@ async fn run_cli_task(
     }
 
     let hub = SteeringHub::new();
+    #[cfg(target_os = "linux")]
+    let traces = if live_input { TraceStore::new_persistent() } else { TraceStore::new() };
+    #[cfg(not(target_os = "linux"))]
     let traces = TraceStore::new();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
@@ -915,6 +956,35 @@ async fn run_cli_task(
 
     let mut events = hub.subscribe();
     let words = goal.split_whitespace().count();
+    #[cfg(target_os = "linux")]
+    let speaker = (cfg.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent)
+        .then(|| {
+            let guard = buadive_voice::SpeechFeedbackGuard::new(cfg.voice.feedback_mode);
+            tts::Speaker::attach(&mut harness, guard, None, Arc::new(RwLock::new(cfg.clone())))
+        });
+    #[cfg(target_os = "linux")]
+    if live_input {
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        harness.live_input_ready = Some(ready);
+        let stop_speaker = speaker.clone();
+        let live = hub.clone();
+        // Do not hold the runtime open waiting for a terminal after the run ends.
+        std::thread::Builder::new().name("buadive-input".into()).spawn(move || {
+            if started.recv().is_err() { return; }
+            for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
+                let text = line.trim();
+                if text.is_empty() { continue; }
+                if text == "/stop" {
+                    live.request_cancel();
+                    if let Some(speaker) = &stop_speaker { speaker.stop(); }
+                    break;
+                }
+                let event = SteerEvent::text_final(text, text.split_whitespace().count())
+                    .in_session(buadive_voice::next_session());
+                live.send(event);
+            }
+        })?;
+    }
     let initial_event = if steer_after.is_empty() {
         SteerEvent::text_final(&goal, words)
     } else {
@@ -961,6 +1031,11 @@ async fn run_cli_task(
     buadive_providers::shared_onejev().shutdown().await;
     let outcome = outcome?;
     drop(watcher);
+    #[cfg(target_os = "linux")]
+    if let Some(speaker) = speaker {
+        speaker.complete(&harness, &outcome);
+        speaker.drain().await;
+    }
 
     if let Some(run) = traces.get_run(&outcome.run_id) {
         let md = run.to_markdown();
@@ -1024,7 +1099,11 @@ async fn run_providers_probe(discover: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Result<()> {
+fn run_test_stt(
+    wav_path: Option<String>,
+    model_override: Option<String>,
+    language: Option<String>,
+) -> Result<()> {
     let mut cfg = AppConfig::load();
     if let Some(m) = model_override {
         cfg.voice.stt_model_path = m;
@@ -1032,12 +1111,61 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     println!("Speech library:         {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
-    let mut eng = TranscribeEngine::load_for_voice(&cfg.voice)?;
+    let file_name = Path::new(&cfg.voice.stt_model_path)
+        .file_name()
+        .and_then(|name| name.to_str());
+    let builtin_name = SpeechModel::ALL
+        .iter()
+        .any(|model| Some(model.file_name()) == file_name);
+    let use_custom = language.is_some()
+        || (!builtin_name && cfg.voice.active_custom_speech_model().is_none());
+    let mut eng = if use_custom {
+        TranscribeEngine::load_custom(
+            Path::new(&cfg.voice.transcribe_dll_path),
+            Path::new(&cfg.voice.vad_model_path),
+            Path::new(&cfg.voice.stt_model_path),
+            cfg.voice.n_threads,
+            cfg.voice.use_vulkan,
+            language.as_deref(),
+        )?
+    } else {
+        TranscribeEngine::load_for_voice(&cfg.voice)?
+    };
     println!(
         "Loaded {} ({}) in {}ms!",
         eng.model_label(),
         eng.engine(),
         started.elapsed().as_millis()
+    );
+    if let Some(info) = eng.model_info() {
+        println!(
+            "Architecture:           {} ({})",
+            if info.arch.is_empty() { "unknown" } else { info.arch.as_str() },
+            if info.variant.is_empty() { "default" } else { info.variant.as_str() }
+        );
+        let languages = if info.languages.is_empty() {
+            "unknown".to_string()
+        } else {
+            let preview: Vec<&str> = info.languages.iter().take(12).map(String::as_str).collect();
+            let more = if info.languages.len() > preview.len() { ", …" } else { "" };
+            format!("{} ({}{})", info.languages.len(), preview.join(", "), more)
+        };
+        println!("Languages:              {languages}");
+        println!(
+            "Streaming:              {}",
+            if info.supports_streaming { "native" } else { "windowed partials" }
+        );
+        println!(
+            "Language detect:        {}",
+            if info.supports_language_detect { "yes" } else { "no" }
+        );
+        if info.max_audio_ms > 0 {
+            println!("Max audio:              {} ms", info.max_audio_ms);
+        }
+    }
+    println!(
+        "Active language:        {}",
+        eng.active_language().unwrap_or_else(|| "auto".to_string())
     );
 
     if let Some(path) = wav_path {

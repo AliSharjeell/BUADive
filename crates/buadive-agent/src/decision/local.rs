@@ -19,6 +19,7 @@ fn command(goal: &str) -> String {
     if let Some(english) = buadive_core::russian::command(goal)
         .or_else(|| buadive_core::arabic::command(goal))
         .or_else(|| buadive_core::bengali::command(goal))
+        .or_else(|| buadive_core::hebrew::command(goal))
         .or_else(|| buadive_core::romanian::command(goal))
         .or_else(|| buadive_core::french::command(goal))
         .or_else(|| buadive_core::chinese::command(goal))
@@ -896,7 +897,8 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     // 1. Trailing conjunction (works even on a paused partial like "Open Calculator and")
     for suffix in [
         " and", " then", " а потом", " и потом", " и", " потом", " затем", " وبعدين",
-        " وبعد ذلك", " ثم", " و", " și apoi", " si apoi", " și", " si", " apoi", " et puis", " et ensuite",
+        " وبعد ذلك", " ثم", " و", " și apoi", " si apoi", " și", " si", " apoi", " ואז", " ואחר כך",
+        " ואחרי זה", " אחר כך", " ו", " et puis", " et ensuite",
         " et", " puis", " ensuite", ",", "،",
     ] {
         if let Some(head) = low.strip_suffix(suffix) {
@@ -915,7 +917,8 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     // 2. Multi-clause sentence: "open google docs and type what's up" / "go back to whatsapp and message saim"
     for sep in [
         " and ", " then ", " а потом ", " и потом ", " и ", " потом ", " затем ", " وبعدين ",
-        " وبعد ذلك ", " ثم ", " و ", " și apoi ", " si apoi ", " și ", " si ", " apoi ", " et puis ",
+        " وبعد ذلك ", " ثم ", " و ", " și apoi ", " si apoi ", " și ", " si ", " apoi ", " ואז ",
+        " ואחר כך ", " ואחרי זה ", " אחר כך ", " et puis ",
         " et ensuite ", " et ", " puis ", " ensuite ", ", ", "، ",
     ] {
         if let Some(pos) = low.find(sep) {
@@ -932,6 +935,12 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
                     });
                 }
             }
+        }
+    }
+    // 3. Hebrew writes "and" as part of the next verb: "תפתח יוטיוב ותחפש שיר"
+    if let Some((head, _)) = buadive_core::hebrew::split_clause(raw) {
+        if let Some((tool, args)) = launch_with_catalog_state(head.trim_end_matches(','), input.is_final, apps) {
+            return Some(LocalLaunch { tool, args, has_trailing_clause: true });
         }
     }
     None
@@ -1654,6 +1663,26 @@ mod tests {
             assert_eq!((launch.tool, launch.has_trailing_clause), (tool, trailing), "{text}");
         }
         for text in ["ارسم بيت وشجرة", "افتح فيديو عن القطط", "لا تفتح الحاسبة"] {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn hebrew_commands_use_the_same_local_actions() {
+        let event = |text: &str| buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count());
+        for (text, tool, trailing) in [
+            ("תפתח את המחשבון.", "open_app", false),
+            ("תפתח את ההורדות.", "open_path", false),
+            ("תגלול למטה.", "scroll", false),
+            ("תסגור את הלשונית", "hotkey", false),
+            ("תחזור ליוטיוב", "switch_tab", false),
+            ("תפתח יוטיוב ותחפש שיעור גיטרה.", "open_url", true),
+            ("תפתח את פנקס הרשימות, ואז תכתוב שלום", "open_app", true),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((launch.tool, launch.has_trailing_clause), (tool, trailing), "{text}");
+        }
+        for text in ["תצייר בית ועץ", "תפתח סרטון על חתולים", "אל תפתח את המחשבון", "לא לפתוח את המחשבון"] {
             assert!(early_launch(&event(text), None).is_none(), "{text}");
         }
     }

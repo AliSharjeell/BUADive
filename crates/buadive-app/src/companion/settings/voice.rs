@@ -67,7 +67,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     )
     .label(tr(lang, "Legacy models"))
     .placeholder(tr(lang, "Legacy models (Moonshine Medium · Retired)"))
-    .current(s.speech_model.is_legacy().then(|| s.speech_model.file_name()))
+    .current((s.active_custom_speech.is_none() && s.speech_model.is_legacy()).then(|| s.speech_model.file_name()))
     .appearance(SelectAppearance::Field)
     .fill()
     .match_trigger_width()
@@ -80,11 +80,23 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
         s.choose_speech_model(picked);
     })
     .build(k, overlays);
-    let voice_card = section_card(tr(lang, "Speech recognition"), col().w_full().gap(12.)
+    let custom_api = s.cfg_snapshot.voice.stt_backend == SttBackend::CustomApi;
+    let mut voice_body = col().w_full().gap(12.);
+    if custom_api {
+        let model = s.cfg_snapshot.voice.custom_stt_api.model.trim();
+        let summary = if model.is_empty() {
+            "Speech recognition uses Custom STT API. Audio is sent in batches after pauses; live partial steering is disabled.".to_string()
+        } else {
+            format!("Speech recognition uses Custom STT API ({model}). Audio is sent in batches after pauses; live partial steering is disabled.")
+        };
+        voice_body = voice_body.child(field_label(&summary));
+    } else {
+        voice_body = voice_body
             .child(legacy_speech)
             .child(super::super::welcome::speech_options(s, k, "seg-speech-model", stack))
             .child(field_label(tr(lang, "Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer.")))
-            .children((s.speech_model == SpeechModel::ParakeetUltra).then(|| {
+            .children((s.active_custom_speech.is_none()
+                && matches!(s.speech_model, SpeechModel::GigaAmMultilingual | SpeechModel::ParakeetUltra)).then(|| {
                 toggle_row(
                     tr(lang, "Romanian speech (Română)"),
                     tr(lang, "Write what you say with Romanian letters. Turn off for languages other than Romanian and English."),
@@ -100,7 +112,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     k,
                 )
             }))
-            .children(matches!(s.speech_model, SpeechModel::Cohere2Nano | SpeechModel::Cohere2Q6 | SpeechModel::Cohere2Q8).then(|| {
+            .children((s.active_custom_speech.is_none() && matches!(s.speech_model, SpeechModel::Cohere2Nano | SpeechModel::Cohere2Q6 | SpeechModel::Cohere2Q8)).then(|| {
                 toggle_row(
                     tr(lang, "Vietnamese speech (Tiếng Việt)"),
                     tr(lang, "Use Vietnamese for speech recognition. Turn off to detect the language automatically."),
@@ -115,8 +127,9 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     },
                     k,
                 )
-            }))
-            .child(toggle_row(
+            }));
+    }
+    voice_body = voice_body.child(toggle_row(
                 tr(lang, "Listen on startup"),
                 tr(lang, "The shortcut toggles listening. Stop cancels the task."),
                 s.cfg_snapshot.voice.always_listening,
@@ -142,8 +155,9 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     s.commit_config(true);
                 },
                 k,
-            ))
-            .child(
+            ));
+    if !custom_api {
+        voice_body = voice_body.child(
                 line()
                     .child(
                         label_column()
@@ -178,9 +192,39 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                             })
                             .build(k)
                     }),
-            ),
-    );
+            );
+    }
+    let voice_card = section_card(tr(lang, "Speech recognition"), voice_body);
 
+    #[cfg(target_os = "linux")]
+    let voice_card = voice_card.child(toggle_row(
+        tr(lang, "Read replies aloud"),
+        tr(lang, "Kokoro speaks a short result on this device. Stop interrupts playback."),
+        s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent,
+        "sw-read-replies",
+        |s| s.read_replies(s.cfg_snapshot.voice.feedback_mode == buadive_core::VoiceFeedbackMode::Silent),
+        k,
+    ));
+    #[cfg(target_os = "linux")]
+    let voice_card = if s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent {
+        let card = voice_card.child(toggle_row(
+            tr(lang, "Answer during tasks with Codex"),
+            tr(lang, "Extra Codex requests use tokens and send recent activity and, for questions, a task screenshot. Takes effect on the next task."),
+            s.cfg_snapshot.voice.codex_task_replies,
+            "sw-codex-task-replies",
+            |s: &mut CompanionState| {
+                s.cfg_snapshot.voice.codex_task_replies = !s.cfg_snapshot.voice.codex_task_replies;
+                s.commit_config(true);
+            },
+            k,
+        ).key("codex-task-replies-row"));
+        let card = if !s.speech_voices.is_empty() {
+            card.child(speech_voice_picker(s, k, None, Some(buadive_voice::kokoro::DEFAULT_VOICE), overlays))
+        } else {
+            card
+        };
+        card.child(speech_pace(s, k, true))
+    } else { voice_card };
     #[cfg(target_os = "linux")]
     let voice_card = voice_card.child(toggle_row(
         tr(lang, "Filter side conversations with Jev"),
@@ -230,22 +274,356 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 k,
             ));
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let controls = controls.child(spoken_replies(s, k, stack));
+    let controls = controls.child(spoken_replies(s, k, stack, overlays));
+    let page = col().w_full().gap(16.).child(input)
+        .child(section_card(tr(lang, "Voice and pointer"), controls));
     #[cfg(target_os = "macos")]
-    let voice_card = voice_card.child(toggle_row(
-        tr(lang, "Speak actions and replies"),
-        tr(lang, "Announces app launches and navigation, and reads replies in your Mac’s system voice."),
-        s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent,
-        "sw-read-replies",
-        |s| s.read_replies(s.cfg_snapshot.voice.feedback_mode == buadive_core::VoiceFeedbackMode::Silent),
-        k,
-    ));
-    col().w_full().gap(16.).child(input)
-        .child(section_card(tr(lang, "Voice and pointer"), controls)).child(voice_card)
+    let page = {
+        let mut mac_output = col().w_full().gap(12.)
+            .child(toggle_row(
+                tr(lang, "Read replies aloud"),
+                tr(lang, "Speak replies and final task results in your Mac’s system voice."),
+                s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent,
+                "sw-read-replies",
+                |s| s.read_replies(s.cfg_snapshot.voice.feedback_mode == buadive_core::VoiceFeedbackMode::Silent),
+                k,
+            ))
+            .child(toggle_row(
+                tr(lang, "Narrate task execution"),
+                tr(lang, "Announce actions such as opening apps and switching tabs."),
+                s.cfg_snapshot.voice.narrates_task_execution(),
+                "sw-narrate-tasks",
+                |s| s.narrate_task_execution(!s.cfg_snapshot.voice.narrates_task_execution()),
+                k,
+            ));
+        if s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent && !s.speech_voices.is_empty() {
+            mac_output = mac_output.child(speech_voice_picker(s, k, Some("System default"), None, overlays));
+        }
+        page.child(section_card(tr(lang, "Voice Output"), mac_output))
+    };
+    let backend_card = custom_stt_api_card(s, k, stack);
+    let page = page.child(voice_card).child(backend_card);
+    if custom_api {
+        page
+    } else {
+        page.child(super::custom_speech::custom_speech_card(s, k, stack, overlays))
+    }
+}
+
+fn custom_stt_api_card(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    let lang = s.lang();
+    let custom_api = s.cfg_snapshot.voice.stt_backend == SttBackend::CustomApi;
+    let picker = SegmentedControl::new(&["Local", "Custom API"], Some(usize::from(custom_api)))
+        .key("seg-stt-backend")
+        .fit()
+        .on_pick(|s: &mut CompanionState, idx: usize, _| {
+            s.cfg_snapshot.voice.stt_backend = if idx == 1 {
+                SttBackend::CustomApi
+            } else {
+                SttBackend::Local
+            };
+            s.custom_stt_test_status = None;
+            s.commit_config(true);
+            if let Some(deps) = &s.deps {
+                deps.voice.reload(s.cfg_snapshot.voice.clone());
+            }
+        })
+        .build(k);
+
+    let mut body = col().w_full().gap(12.).child(
+        (if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) })
+            .child(
+                (if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) })
+                    .gap(2.)
+                    .child(
+                        text("Speech recognition backend")
+                            .font(ui_style(lang, 13., 500.).lh(16.))
+                            .color(text_primary()),
+                    )
+                    .child(
+                        text("Use local on-device models or an OpenAI-compatible /audio/transcriptions API.")
+                            .font(ui_style(lang, 11.5, 400.).lh(15.))
+                            .color(text_dim())
+                            .wrap(),
+                    ),
+            )
+            .child(picker),
+    );
+
+    if custom_api {
+        body = body
+            .child(
+                TextInput::new(&s.custom_stt_endpoint_edit)
+                    .width(None)
+                    .placeholder("https://api.openai.com/v1/audio/transcriptions")
+                    .on_edit(|s: &mut CompanionState| &mut s.custom_stt_endpoint_edit)
+                    .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                    .label("Endpoint URL")
+                    .build(k)
+                    .key("custom-stt-endpoint"),
+            )
+            .child(
+                TextInput::new(&s.custom_stt_model_edit)
+                    .width(None)
+                    .placeholder("whisper-1")
+                    .on_edit(|s: &mut CompanionState| &mut s.custom_stt_model_edit)
+                    .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                    .label("Model")
+                    .build(k)
+                    .key("custom-stt-model"),
+            )
+            .child(
+                TextInput::new(&s.custom_stt_language_edit)
+                    .width(None)
+                    .placeholder("Auto (optional, e.g. en, es, ja)")
+                    .on_edit(|s: &mut CompanionState| &mut s.custom_stt_language_edit)
+                    .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                    .label("Language (optional)")
+                    .build(k)
+                    .key("custom-stt-language"),
+            )
+            .child(
+                TextInput::new(&s.custom_stt_key_env_edit)
+                    .width(None)
+                    .placeholder("BUADIVE_STT_API_KEY")
+                    .on_edit(|s: &mut CompanionState| &mut s.custom_stt_key_env_edit)
+                    .on_blur(|s: &mut CompanionState, _| s.commit_custom_stt_settings())
+                    .label("API key environment variable")
+                    .build(k)
+                    .key("custom-stt-key-env"),
+            )
+            .child(field_label(
+                "The API key is read from this environment variable at request time and is never saved to config.json.",
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(12.)
+                    .child(
+                        Button::new("Test connection")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|s: &mut CompanionState| s.test_custom_stt_connection())
+                            .build(k)
+                            .key("btn-test-custom-stt"),
+                    )
+                    .children(s.custom_stt_test_status.as_ref().map(|(ok, msg)| {
+                        text(msg.clone())
+                            .grow(1.)
+                            .shrink()
+                            .min_w(0.)
+                            .wrap()
+                            .font(ui_style(lang, 12., 440.).lh(16.))
+                            .color(if *ok { success_color() } else { warning_color() })
+                    })),
+            );
+    }
+
+    section_card("Custom STT API", body)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+fn speech_voice_picker(
+    s: &CompanionState,
+    k: &Kit,
+    default_label: Option<&'static str>,
+    default_value: Option<&'static str>,
+    overlays: &mut Vec<El>,
+) -> El {
+    let lang = s.lang();
+    let options = default_label
+        .into_iter()
+        .map(|label| SelectOption::new("", tr(lang, label)))
+        .chain(s.speech_voices.iter().map(|(id, label)| SelectOption::new(id, label)));
+    let current = s
+        .cfg_snapshot
+        .voice
+        .selected_speech_voice()
+        .or(default_value)
+        .unwrap_or_default();
+    col()
+        .w_full()
+        .gap(6.)
+        .child(field_label(tr(lang, "Voice")))
+        .child(
+            Select::options("speech-voice-picker", options)
+                .current(Some(current))
+                .placeholder(tr(lang, "Voice unavailable"))
+                .label(tr(lang, "Voice"))
+                .appearance(SelectAppearance::Field)
+                .fill()
+                .match_trigger_width()
+                .control_size(ControlSize::Regular)
+                .open_state(&s.speech_voice_picker, |s: &mut CompanionState| {
+                    &mut s.speech_voice_picker
+                })
+                .on_choose(move |s: &mut CompanionState, id, _| {
+                    let is_default = id.is_empty() || default_value == Some(id);
+                    s.cfg_snapshot.voice.speech_voice = (!is_default).then(|| id.to_owned());
+                    s.commit_config(true);
+                })
+                .build(k, overlays),
+        )
+}
+
+/// Speaking speed and volume of spoken replies.
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+fn speech_pace(s: &CompanionState, k: &Kit, speed: bool) -> El {
+    const SPEEDS: [(&str, u16); 4] = [("0.8×", 80), ("1×", 100), ("1.25×", 125), ("1.5×", 150)];
+    const VOLUMES: [(&str, u16); 4] = [("25%", 25), ("50%", 50), ("75%", 75), ("100%", 100)];
+    let lang = s.lang();
+    let voice = &s.cfg_snapshot.voice;
+    let mut block = col().w_full().gap(6.);
+    if speed {
+        let current = SPEEDS.iter().position(|(_, percent)| *percent == voice.speech_speed);
+        block = block.child(field_label(tr(lang, "Speaking speed"))).child(
+            SegmentedControl::new(&SPEEDS.map(|(label, _)| label), current)
+                .key("seg-speech-speed")
+                .fit()
+                .on_pick(|s: &mut CompanionState, i: usize, _| {
+                    s.cfg_snapshot.voice.speech_speed = SPEEDS[i].1;
+                    s.commit_config(true);
+                })
+                .build(k),
+        );
+    }
+    let current = VOLUMES.iter().position(|(_, percent)| *percent == voice.speech_volume);
+    block.child(field_label(tr(lang, "Volume"))).child(
+        SegmentedControl::new(&VOLUMES.map(|(label, _)| label), current)
+            .key("seg-speech-volume")
+            .fit()
+            .on_pick(|s: &mut CompanionState, i: usize, _| {
+                s.cfg_snapshot.voice.speech_volume = VOLUMES[i].1;
+                s.commit_config(true);
+            })
+            .build(k),
+    )
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
+pub(in crate::companion) fn has_hebrew_voice() -> bool {
+    buadive_voice::windows_voice::spoken_languages().iter().any(|language| language == "he")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", all(windows, target_arch = "x86_64")))]
+pub(in crate::companion) fn list_speech_voices() -> Vec<(String, String)> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        buadive_voice::windows_voice::installed_voices()
+            .into_iter()
+            .map(|voice| {
+                let label = voice.label();
+                (voice.id, label)
+            })
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::tts::system_voices()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::tts::available_voices()
+    }
+}
+
+/// Hebrew replies use a voice installed in Windows, with or without the English Piper voice.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<El>) -> El {
+    let lang = s.lang();
+    let on = s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent;
+    let selected = usize::from(s.cfg_snapshot.voice.speech_output == SpeechOutput::ElevenLabs);
+    let choice = SegmentedControl::new(&[tr(lang, "On-device Piper"), tr(lang, "ElevenLabs")], Some(selected))
+        .key("seg-speech-output")
+        .fit()
+        .on_pick(|s: &mut CompanionState, idx: usize, _| {
+            s.cfg_snapshot.voice.speech_output = if idx == 0 { SpeechOutput::Piper } else { SpeechOutput::ElevenLabs };
+            s.read_replies(false);
+        })
+        .build(k);
+    let cloud = selected == 1;
+    let replies = if cloud {
+        elevenlabs_replies(s, k, choice)
+    } else {
+        col().w_full().gap(10.).child(choice).child(english_replies(s, k, stack))
+    };
+    let piper_ready = matches!(s.speech_pack, SpeechPack::Ready);
+    let mut block = col().w_full().gap(6.).child(replies);
+    if !cloud && s.hebrew_voice && !piper_ready {
+        block = block.child(toggle_row(
+            tr(lang, "Read Hebrew replies aloud"),
+            tr(lang, "Uses the Hebrew voice installed in Windows. Say “שקט” to silence it."),
+            on, "sw-read-hebrew", move |s| s.read_replies(!on), k,
+        ));
+    } else if !cloud && !piper_ready && !s.speech_voices.is_empty() {
+        block = block.child(toggle_row(
+            tr(lang, "Use a Windows voice"),
+            tr(lang, "Speak replies with a voice already installed in Windows, without downloading Piper."),
+            on,
+            "sw-read-windows",
+            move |s| {
+                if !on && s.cfg_snapshot.voice.selected_speech_voice().is_none() {
+                    s.cfg_snapshot.voice.speech_voice = s.speech_voices.first().map(|(id, _)| id.clone());
+                }
+                s.read_replies(!on);
+            },
+            k,
+        ));
+    } else if s.speech_model == SpeechModel::WhisperHebrew {
+        block = block.child(field_label(tr(lang, if s.hebrew_voice {
+            "Hebrew replies use the Hebrew voice installed in Windows. Say “שקט” to silence it."
+        } else {
+            "To hear Hebrew replies, add a Hebrew voice under Windows Settings → Time & language → Speech → Add voices."
+        })));
+    }
+    if on {
+        if !cloud && !s.speech_voices.is_empty() {
+            let default_label = if piper_ready {
+                Some("Automatic (Piper · Lessac)")
+            } else if s.hebrew_voice {
+                Some("Automatic")
+            } else {
+                None
+            };
+            block = block.child(speech_voice_picker(s, k, default_label, None, overlays));
+        }
+        // ElevenLabs keeps the pace its voice was designed with.
+        block = block.child(speech_pace(s, k, !cloud));
+    }
+    block
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn elevenlabs_replies(s: &CompanionState, k: &Kit, choice: El) -> El {
+    let lang = s.lang();
+    let on = s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent;
+    col().w_full().gap(10.)
+        .child(field_label(tr(lang, "Spoken replies · ElevenLabs Flash v2.5 (0.5 credit per character). Requires internet.")))
+        .child(choice)
+        .child(TextInput::new(&s.elevenlabs_key_edit)
+            .secure().width(None).placeholder(tr(lang, "ElevenLabs API key"))
+            .on_edit(|s: &mut CompanionState| &mut s.elevenlabs_key_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .label(tr(lang, "API key")).build(k))
+        .child(TextInput::new(&s.elevenlabs_voice_edit)
+            .width(None).placeholder(tr(lang, "Voice Design voice ID"))
+            .on_edit(|s: &mut CompanionState| &mut s.elevenlabs_voice_edit)
+            .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+            .label(tr(lang, "Voice ID")).build(k))
+        .child(field_label(tr(lang, "On the free plan, create a voice with ElevenLabs Voice Design and copy its ID from My Voices. Saved Voice Library voices require a paid plan for API use. Reply text is sent to ElevenLabs.")))
+        .child(toggle_row(tr(lang, "Read replies aloud"), tr(lang, "Speak each completed reply."), on,
+            "sw-read-replies", move |s| {
+                if !on && (s.elevenlabs_key_edit.text.trim().is_empty() || s.elevenlabs_voice_edit.text.trim().is_empty()) {
+                    s.toast = Some(tr(lang, "Add an ElevenLabs API key and voice ID first").into());
+                } else {
+                    s.read_replies(!on);
+                }
+            }, k))
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn english_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let lang = s.lang();
     let on = s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent;
     if matches!(s.speech_pack, SpeechPack::Ready) {

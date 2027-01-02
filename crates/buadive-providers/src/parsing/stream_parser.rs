@@ -734,6 +734,11 @@ const CONSEQUENTIAL_LABELS: &[&str] = &[
     "senden", "absenden", "abschicken", "posten", "veröffentlichen", "kommentieren", "kaufen", "bestellen",
     "bestellung aufgeben", "bestellung bestätigen", "kauf abschließen", "kauf bestätigen", "bezahlen", "zahlen",
     "zahlung bestätigen", "überweisen", "löschen", "entfernen",
+    // Hebrew buttons use the verb ("שלח") or its noun ("שליחה")
+    "שלח", "שלחי", "שלחו", "שליחה", "לשלוח", "פרסם", "פרסמי", "פרסמו", "פרסום", "הגב", "תגובה", "שתף עכשיו",
+    "מחק", "מחקי", "מחיקה", "למחוק", "הסר", "הסרה", "קנה", "קנו", "קנייה", "קניה", "לקנייה", "רכישה", "לרכישה",
+    "רכוש", "שלם", "שלמו", "תשלום", "לתשלום", "הזמן", "הזמינו", "בצע הזמנה", "ביצוע הזמנה", "אישור הזמנה",
+    "אשר הזמנה", "סיום הזמנה", "אישור תשלום", "אשר תשלום", "העבר כסף",
 ];
 
 /// The same for labels that go on: "Send message", "Kup teraz".
@@ -746,6 +751,9 @@ const CONSEQUENTIAL_PREFIXES: &[&str] = &[
     "sterge ", "stergeti ", "elimina ", "eliminati ",
     // German
     "senden ", "kaufen ", "bestellen ", "bezahlen ", "löschen ",
+    // Hebrew
+    "שלח ", "שלחי ", "שלחו ", "שליחת ", "פרסם ", "פרסמו ", "פרסום תגובה", "פרסום פוסט", "מחק ", "מחיקת ",
+    "הסר ", "קנה ", "קנו ", "רכוש ", "שלם ", "שלמו ", "הזמן ", "הזמינו ", "אישור ההזמנה", "אישור התשלום",
 ];
 
 /// German puts the verb last: "Nachricht senden", "Zahlungspflichtig bestellen", "Endgültig löschen".
@@ -757,12 +765,12 @@ const CONSEQUENTIAL_SUFFIXES: &[&str] = &[
 /// Whether a control with this label sends, publishes, buys or deletes something.
 pub fn is_consequential_label(label: &str) -> bool {
     // Romanian labels appear with and without diacritics. Other languages keep theirs.
-    let low = buadive_core::romanian::fold(label);
+    let low = buadive_core::hebrew::plain(&buadive_core::romanian::fold(label));
     // "Delete…" and "🗑 Delete"
     let low = low.trim_matches(|c: char| !c.is_alphanumeric());
     // These reorder shapes in drawing apps.
     if ["send to back", "send backward", "trimite in spate", "trimite mai in spate", "trimite in plan",
-        "in den hintergrund", "nach hinten"]
+        "in den hintergrund", "nach hinten", "שלח אחורה", "שלח לאחור", "שלח לרקע"]
         .iter()
         .any(|p| low.starts_with(p))
     {
@@ -787,13 +795,14 @@ pub fn is_message_field(label: &str) -> bool {
     {
         return true;
     }
-    let low = buadive_core::romanian::fold(label);
+    let low = buadive_core::hebrew::plain(&buadive_core::romanian::fold(label));
     // Whole German words, because "Benachrichtigungen" and "Verantwortlich" are not message boxes.
     let german = |test: fn(&str) -> bool| low.split(|c: char| !c.is_alphanumeric()).any(test);
-    (["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied", "mesaj", "comentari", "raspun", "komment"]
+    (["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied", "mesaj", "comentari", "raspun", "komment",
+        "הודע", "תגוב", "תשובה", "להגיב"]
         .iter().any(|w| low.contains(w))
         || german(|w| w.starts_with("nachricht") || w.ends_with("nachricht") || w.starts_with("antwort")))
-        && !["search", "szukaj", "cauta"].iter().any(|w| low.contains(w))
+        && !["search", "szukaj", "cauta", "חיפוש", "חפש"].iter().any(|w| low.contains(w))
         && !german(|w| w.starts_with("such") || w.starts_with("durchsuch"))
 }
 
@@ -1158,6 +1167,25 @@ mod tests {
             assert!(is_message_field(label), "{label}");
         }
         for label in ["Nachrichten durchsuchen", "Suche in Nachrichten", "Benachrichtigungen", "Verantwortlich"] {
+            assert!(!is_message_field(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn hebrew_labels_need_authorization_even_with_direction_marks() {
+        for label in [
+            "שלח", "שליחה", "\u{200F}שליחה\u{200F}", "שלח הודעה", "מחק", "🗑 מחיקה", "מחק לצמיתות", "פרסום", "לתשלום",
+            "שלם ₪120", "קנה עכשיו", "בצע הזמנה", "הסר מהעגלה",
+        ] {
+            assert!(is_consequential_label(label), "{label}");
+        }
+        for label in ["ביטול", "שלח אחורה", "שלחים", "נשלחו", "הודעות שנשלחו", "אמצעי תשלום", "ההזמנות שלי", "עגלה", "שמור"] {
+            assert!(!is_consequential_label(label), "{label}");
+        }
+        for label in ["כתיבת הודעה", "הוספת תגובה…", "כתוב תשובה"] {
+            assert!(is_message_field(label), "{label}");
+        }
+        for label in ["חיפוש בהודעות", "חפש הודעה", "כותרת"] {
             assert!(!is_message_field(label), "{label}");
         }
     }

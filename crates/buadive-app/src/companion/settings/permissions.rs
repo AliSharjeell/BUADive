@@ -1,6 +1,6 @@
 //! macOS access that BUA Dive needs, with ways to fix what is missing.
 use super::super::*;
-use std::process::Command;
+use std::{fs, io, path::Path, process::Command, time::UNIX_EPOCH};
 
 /// Matches `CFBundleIdentifier` in `scripts/Info.plist`.
 const BUNDLE_ID: &str = "com.buadive.app";
@@ -92,10 +92,65 @@ fn open_settings(s: &mut CompanionState, item: &Item) {
 }
 
 /// Forgets the saved choice, which macOS keeps for an older build even when the switch looks on.
+fn forget(item: &Item) -> Result<(), String> {
+    run(Command::new("/usr/bin/tccutil").args(["reset", item.service, BUNDLE_ID]))
+}
+
+/// An ad-hoc signature changes with every build, so access given to the last one is refused while
+/// its switch still looks on. Run before the startup prompts, so macOS can ask for this build.
+pub(crate) fn reset_after_update() {
+    // A bare binary uses the access of its terminal.
+    if crate::package::installed_path().is_err() {
+        return;
+    }
+    let build = match build_id() {
+        Ok(build) => build,
+        Err(e) => return tracing::warn!("Could not identify this build: {e}"),
+    };
+    let missing: Vec<_> = [
+        (&SCREEN, buadive_cursor::screenshot::can_record_screen()),
+        (&ACCESSIBILITY, buadive_uia::ax::trusted()),
+    ]
+    .into_iter()
+    .filter_map(|(item, allowed)| (!allowed).then_some(item))
+    .collect();
+    let seen = AppConfig::config_path().with_file_name("permissions-build");
+    if let Err(e) = reset_once_per_build(&seen, &build, &missing, forget) {
+        tracing::warn!("Could not reset access from an older build: {e}");
+    }
+}
+
+/// Changes with every build, but not when the same one is moved or reopened.
+fn build_id() -> io::Result<String> {
+    let exe = fs::metadata(std::env::current_exe()?)?;
+    let modified = exe.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    Ok(format!("{} {} {modified}", env!("CARGO_PKG_VERSION"), exe.len()))
+}
+
+/// Only the first launch of a build resets, so access the user turns off later stays off.
+/// A failed reset is tried again on the next launch.
+fn reset_once_per_build(
+    seen: &Path,
+    build: &str,
+    missing: &[&Item],
+    mut forget: impl FnMut(&Item) -> Result<(), String>,
+) -> Result<(), String> {
+    if fs::read_to_string(seen).is_ok_and(|last| last == build) {
+        return Ok(());
+    }
+    for item in missing {
+        forget(item).map_err(|e| format!("{}: {e}", item.title))?;
+    }
+    if let Some(folder) = seen.parent() {
+        fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    }
+    fs::write(seen, build).map_err(|e| e.to_string())
+}
+
 fn reset(s: &mut CompanionState, item: &Item) {
     let lang = s.lang();
     let title = tr(lang, item.title);
-    s.toast = Some(match run(Command::new("/usr/bin/tccutil").args(["reset", item.service, BUNDLE_ID])) {
+    s.toast = Some(match forget(item) {
         Ok(()) => i18n::permission_reset_ok(lang, title),
         Err(e) => i18n::permission_reset_err(lang, title, &e),
     });
@@ -155,4 +210,27 @@ pub(super) fn permission_settings(s: &CompanionState, k: &Kit, stack: bool) -> E
         .child(row().child(Button::new(tr(lang, "Check again")).variant(ButtonVariant::GhostMuted)
             .on_press(|s: &mut CompanionState| s.permissions = Permissions::check())
             .build(k).key("permissions-check"))))
+}
+
+#[test]
+fn missing_access_is_reset_once_for_each_build() {
+    let root = std::env::temp_dir().join(format!("bua-permissions-{}", std::process::id()));
+    let seen = root.join("permissions-build");
+    let launch = |build: &str, missing: &[&Item], works: bool| {
+        let mut services = Vec::new();
+        let result = reset_once_per_build(&seen, build, missing, |item| {
+            services.push(item.service);
+            if works { Ok(()) } else { Err("denied".into()) }
+        });
+        assert_eq!(result.is_ok(), works || services.is_empty());
+        services
+    };
+
+    assert_eq!(launch("1", &[&SCREEN, &ACCESSIBILITY], true), ["ScreenCapture", "Accessibility"]);
+    assert!(launch("1", &[&ACCESSIBILITY], true).is_empty(), "turned off by the user");
+    assert_eq!(launch("2", &[&ACCESSIBILITY], false), ["Accessibility"]);
+    assert_eq!(launch("2", &[&ACCESSIBILITY], true), ["Accessibility"], "a failed reset is retried");
+    assert!(launch("3", &[], true).is_empty(), "access that still works is kept");
+    assert!(launch("3", &[&SCREEN], true).is_empty());
+    fs::remove_dir_all(root).unwrap();
 }

@@ -76,6 +76,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         SpeechModel::Cohere2Q8 => "Full model, requires more memory",
         SpeechModel::Cohere2Nano => "Recommended main model · 14 languages, runs locally",
         SpeechModel::GigaAm => "Russian + English, runs locally",
+        SpeechModel::GigaAmMultilingual => "Romanian + 20 languages, runs locally",
         SpeechModel::Qwen3Asr => "Chinese, Indonesian + English, runs locally",
         SpeechModel::WhisperUrdu => "Urdu (Pakistan), runs locally",
         SpeechModel::WhisperSindhi => "Sindhi (Pakistan), runs locally",
@@ -84,6 +85,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         }
         SpeechModel::WhisperTurkish => "Turkish (Türkçe), runs locally",
         SpeechModel::WhisperBengali => "Bengali (Bangladesh), runs locally",
+        SpeechModel::WhisperHebrew => "Hebrew, runs locally (845 MB download)",
         SpeechModel::ParakeetUltra => "Romanian + 24 European languages, runs locally",
         SpeechModel::Moonshine => "Legacy English model (retired — Cohere 2 Nano recommended)",
         SpeechModel::TinyAsrEnglish => "English with Telegram's TinyASR, small and fast on any CPU",
@@ -275,6 +277,11 @@ pub fn found_microphones(lang: UiLanguage, count: usize) -> String {
 pub fn could_not_clear_memory(lang: UiLanguage, err: impl std::fmt::Display) -> String {
     let err = err.to_string();
     t(lang, "Could not clear memory: {err}", &[("err", err.as_str())])
+}
+
+pub fn could_not_clear_recent_activity(lang: UiLanguage, err: impl std::fmt::Display) -> String {
+    let err = err.to_string();
+    t(lang, "Could not clear recent activity: {err}", &[("err", err.as_str())])
 }
 
 pub fn save_error(lang: UiLanguage, err: impl std::fmt::Display) -> String {
@@ -609,6 +616,11 @@ pub fn installing_percent(lang: UiLanguage, percent: u8) -> String {
     t(lang, "Installing {percent}%", &[("percent", percent.as_str())])
 }
 
+pub fn custom_downloading(lang: UiLanguage, percent: u8) -> String {
+    let percent = percent.to_string();
+    t(lang, "Downloading… {percent}%", &[("percent", percent.as_str())])
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn could_not_install_voice(lang: UiLanguage, message: &str) -> String {
     t(
@@ -840,6 +852,27 @@ mod tests {
                 has_bengali(translated),
                 "expected Bengali script in translation for {key:?}: {translated:?}"
             );
+        }
+    }
+
+    #[test]
+    fn elevenlabs_settings_are_localized() {
+        let keys = [
+            "API key",
+            "Add an ElevenLabs API key and voice ID first",
+            "ElevenLabs",
+            "ElevenLabs API key",
+            "On-device Piper",
+            "On the free plan, create a voice with ElevenLabs Voice Design and copy its ID from My Voices. Saved Voice Library voices require a paid plan for API use. Reply text is sent to ElevenLabs.",
+            "Speak each completed reply.",
+            "Spoken replies · ElevenLabs Flash v2.5 (0.5 credit per character). Requires internet.",
+            "Voice Design voice ID",
+            "Voice ID",
+        ];
+        for key in keys {
+            assert!(has_han(tr(UiLanguage::ChineseSimplified, key)), "missing Chinese translation for {key:?}");
+            assert!(has_bengali(tr(UiLanguage::Bengali, key)), "missing Bengali translation for {key:?}");
+            assert_ne!(tr(UiLanguage::Turkish, key), key, "missing Turkish translation for {key:?}");
         }
     }
 

@@ -9,7 +9,7 @@ use buadive_cursor::{
     foreground_window_rect, format_som_legend, generate_arc_points, generate_ellipse_points,
     generate_star_points, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_screen_annotations,
-    type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
+    wait_for_visual_transition, wait_for_visual_transition_cancellable,
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction, shell_covering,
     arrange_windows, snap_window, Layout, Monitor, Side,
@@ -22,10 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-#[path = "repeat_game.rs"]
-mod repeat_game;
-#[cfg(target_os = "linux")]
-pub(crate) use repeat_game::{game_window as cookie_window, repeat_game_requested, repeat_game_target};
+pub(crate) use crate::games::repeat_game::{
+    game_window as cookie_window, repeat_game_requested, repeat_game_target,
+};
 
 #[derive(Debug, Clone)]
 pub struct ExecutedImageMeta {
@@ -332,7 +331,8 @@ impl ToolExecutor {
         self.execute_observed(tool, args, last_snap, cfg, true, None).await
     }
 
-    pub(crate) async fn execute_observed(
+    /// `execute`, ended early when `cancel_hub` is cancelled.
+    pub async fn execute_observed(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
@@ -352,8 +352,12 @@ impl ToolExecutor {
         snapshot_is_current: bool,
     ) -> Result<ExecutedAction> {
         let independent = cfg.pointer_independent_mode;
+        let generation = cancel_hub.as_ref().map(SteeringHub::intent_generation);
+        let interrupted = || cancel_hub.as_ref().is_some_and(|hub| {
+            hub.is_cancelled() || hub.is_suspended() || Some(hub.intent_generation()) != generation
+        });
         let check_cancel = || -> Result<()> {
-            anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()), "Cancelled by user");
+            anyhow::ensure!(!interrupted(), "Action interrupted");
             Ok(())
         };
         let check_pointer_fallback = || -> Result<()> {
@@ -364,8 +368,8 @@ impl ToolExecutor {
         // A drag, a held key or a drawing ends early when the user stops the task or
         // changes their mind, as the agent loop cannot step in while input is being sent.
         let redirects = cancel_hub.as_ref().map_or(0, SteeringHub::redirect_epoch);
-        let interrupted = || cancel_hub.as_ref()
-            .is_some_and(|hub| hub.is_cancelled() || hub.redirect_epoch() != redirects);
+        let interrupted = || interrupted()
+            || cancel_hub.as_ref().is_some_and(|hub| hub.redirect_epoch() != redirects);
         let started = Instant::now();
         let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
         let cursor = {
@@ -420,7 +424,15 @@ impl ToolExecutor {
             if let Some(delay) = args.get("delay_ms").and_then(|v| v.as_u64()) {
                 let clamped = delay.min(1500);
                 if clamped > 0 {
-                    tokio::time::sleep(Duration::from_millis(clamped)).await;
+                    let pause = tokio::time::sleep(Duration::from_millis(clamped));
+                    match &cancel_hub {
+                        Some(hub) => tokio::select! {
+                            _ = hub.cancelled() => {}
+                            _ = pause => {}
+                        },
+                        None => pause.await,
+                    }
+                    check_cancel()?;
                 }
             }
         }
@@ -460,7 +472,13 @@ impl ToolExecutor {
                     | "wait"
             ) {
             let t0 = Instant::now();
-            let frame = capture_cv_region((window != 0).then_some(window), cv_region).ok();
+            let capture = move || capture_cv_region((window != 0).then_some(window), cv_region).ok();
+            let frame = if tool == "wait" {
+                // Let the harness receive a redirect while native capture is still running.
+                tokio::task::spawn_blocking(capture).await.ok().flatten()
+            } else {
+                capture()
+            };
             if t0.elapsed() > Duration::from_millis(85) && tool != "wait" {
                 None
             } else {
@@ -1332,10 +1350,15 @@ impl ToolExecutor {
                         || (!independent && is_explorer_file_item)
                         || !independent && last_snap.is_some_and(|s| {
                             is_chromium_or_browser(&s.window.process_name)
-                                && !matches!(
+                                && (!matches!(
                                     node.role.as_str(),
                                     "btn" | "link" | "tab" | "menu" | "chk" | "rad"
                                 )
+                                // macOS Chromium can report AXPress on a link as done without
+                                // opening it, so click the link itself while it is in view.
+                                || (cfg!(target_os = "macos")
+                                    && node.role == "link"
+                                    && s.window.rect.contains_point(live_center.0, live_center.1)))
                         });
                     if !prefer_hw_click {
                         // Prefer instant UIA pattern first, fall back cleanly to a real hardware click.
@@ -1462,7 +1485,9 @@ impl ToolExecutor {
                         let is_browser_editor = last_snap
                             .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                         if clear && node.role == "edit" && !press_enter && !is_browser_editor {
+                            check_cancel()?;
                             value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
+                            check_cancel()?;
                         }
                         if !value_set {
                             let fg_hwnd = foreground_window_rect().map(|(fg, ..)| fg);
@@ -1513,19 +1538,22 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else {
-                    #[cfg(target_os = "linux")]
                     check_cancel()?;
                     if clear && !value_set {
                         send_hotkey(SELECT_ALL)?;
-                        if text.is_empty() { send_hotkey("backspace")?; }
+                        if text.is_empty() {
+                            check_cancel()?;
+                            send_hotkey("backspace")?;
+                        }
                     }
                     if !value_set && !text.is_empty() {
-                        #[cfg(target_os = "linux")]
                         check_cancel()?;
-                        type_unicode_text(text)?;
+                        #[cfg(target_os = "macos")]
+                        buadive_cursor::input::type_unicode_text_interruptible(text, interrupted)?;
+                        #[cfg(not(target_os = "macos"))]
+                        buadive_cursor::type_unicode_text(text)?;
                     }
                     if press_enter {
-                        #[cfg(target_os = "linux")]
                         check_cancel()?;
                         send_hotkey("enter")?;
                     }
@@ -1658,14 +1686,17 @@ impl ToolExecutor {
                         "Active window changed before keyboard input");
                     check_cancel()?;
                 }
+                check_cancel()?;
                 if window != 0 && !frame_follows_keys {
                     let _ = focus_window_by_hwnd(window);
                 }
                 if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                     let _scope = BatchCursorScope::enter();
                     let _ = hover_point(window, hx, hy);
+                    check_cancel()?;
                     send_hotkey(keys)?;
                 } else {
+                    check_cancel()?;
                     send_hotkey(keys)?;
                 }
                 if last_snap.is_some_and(is_3d_viewport_app) {

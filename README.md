@@ -27,7 +27,7 @@
 
 Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “and”, BUA Dive can already be opening YouTube. Then say **“actually, make it about ownership”** and the same run changes course. Press **Alt+Shift+Space** to talk, or just type. **Esc** stops it.
 
-> [Windows](#install-on-windows-x64) · [macOS](#install-on-macos) · [Linux](#install-on-linux) · [Model Guide](MODELS.md) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks) · [Dive 5 Roadmap](DIVE5.md)
+> [Website](https://dive.openbua.com/) · [Windows](#install-on-windows-x64) · [macOS](#install-on-macos) · [Linux](#install-on-linux) · [Model Guide](MODELS.md) · [How it works](#how-it-works) · [Build from source](#developer-quick-start) · [Benchmarks](#benchmarks) · [Dive 5 Roadmap](DIVE5.md)
 
 ## Why BUA Dive
 
@@ -49,6 +49,7 @@ Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “an
 | “Show me where Report.pdf is” | Outlines it on screen |
 | “What does this mean?” | Explains whatever your mouse is pointing at |
 | “Draw a house with a red roof” | Draws it, checks the result and fixes mistakes |
+| “Explain how DNS works with a diagram” | Draws it over your screen and explains it |
 | “After that, open Maps” | Queues it behind the current task |
 | “Scratch that” | Drops the current task and goes back to the previous one |
 
@@ -59,7 +60,7 @@ Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “an
 1. Download **BUA-Dive-Setup.exe** from [Releases](https://github.com/AliSharjeell/BUADive/releases). If an older copy is running, quit it from the tray icon first.
 2. Run it. The installer isn't code-signed yet, so Windows may warn you. It installs to `%LOCALAPPDATA%\Programs\BUA Dive`, adds **BUA Dive** to Start and opens the welcome screen. You don't need Rust or any other tools.
 3. Choose **Install voice** (Cohere Transcribe 2 Nano, about 320 MiB plus a small runtime), or skip it and type.
-4. Choose a provider and sign in. The welcome screen offers Codex and Antigravity. The others are under **Settings → Providers**. Install buttons use Windows Package Manager.
+4. Choose Codex or Antigravity on the welcome screen. If you’re already signed in, select **Use provider** to switch without signing in again. For other providers, open **Choose model**. Install buttons use Windows Package Manager.
 
 ## Install on macOS
 
@@ -69,7 +70,7 @@ Needs macOS 14 or later on Apple Silicon.
 2. In the same place, turn on BUA Dive under **Accessibility** and **Screen & System Audio Recording**, then reopen it. macOS asks for the microphone the first time you talk.
 3. Choose **Install voice** or type, then choose a provider and sign in. Install buttons use [Homebrew](https://brew.sh).
 
-An update that isn't signed with the same Developer ID counts as a new app, so macOS asks for both permissions again. The notch sits below the camera housing, the menu bar icon toggles the mic, and **Voice Isolation** (start listening, then **Settings → Voice**) filters out other people and noise.
+An update that isn't signed with the same Developer ID counts as a new app. BUA Dive clears the old access the first time it opens, so macOS asks for both permissions again. The notch sits below the camera housing, the menu bar icon toggles the mic, and **Voice Isolation** (start listening, then **Settings → Voice**) filters out other people and noise.
 
 ## Install on Linux
 
@@ -82,9 +83,11 @@ Download `BUA-Dive-Linux-x86_64` or `BUA-Dive-Linux-aarch64` from [Releases](htt
 
 The [Linux guide](docs/linux.md) lists the GTK and AT-SPI packages you need and covers X11, Wayland and compositor shortcuts. To build from source instead, run `cargo build --release --locked -p buadive-app` and then the install script without a path.
 
+For spoken replies, install eSpeak NG with English data and add the [Kokoro voice files](docs/linux.md#read-replies-aloud) separately. The Linux installer does not include them.
+
 ## Connect a model
 
-Everything is under **Settings → Providers**.
+Choose your active provider and model under **Settings → Model → Connection**. To install a provider or manage its sign-in, go to **Settings → Providers**.
 
 ### Subscriptions you already have
 
@@ -115,6 +118,24 @@ Keys are stored in Windows Credential Manager, macOS Keychain or a Linux Secret 
 
 | Option | What it does |
 | --- | --- |
+| “Open Downloads” | The [local command router](crates/buadive-agent/src/local.rs) recognizes a clear destination and opens it locally after the model check. |
+| “Select the Save button” | [Windows UI Automation](crates/buadive-uia/src/types.rs) gives the model a compact, DOM-like list of controls with short IDs, positions, state and supported actions. Rust can invoke the control directly. |
+| “Wait until Uploading disappears” | [Semantic waits](crates/buadive-agent/src/executor.rs) check a specific element, value or phrase locally. The model can move on as soon as the condition is observed, without spending turns asking if the screen changed. |
+| “Draw a house with a red roof” | The [agent loop](crates/buadive-agent/src/harness.rs) batches drawing commands, skips redundant checks between strokes, then sends a 360p verification frame so the model can spot and repair mistakes. |
+
+### Three words at a time
+
+The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn. To send completed utterances to an OpenAI-compatible transcription endpoint instead of running a local speech model, see the [Custom STT API guide](docs/custom-stt-api.md).
+
+### Ask about something under your pointer
+
+Open **Settings → Voice → Voice and pointer**. Point at a button, label or warning and ask **“What does this mean?”** The app uses the physical mouse position when the question arrives. The selected provider can receive the coordinates, control label and help text. You can turn **Use my pointer for questions** off. If the control has no accessible label, include its name or describe the area.
+
+- **Wake with “Hey Dive”** is off by default. Install speech recognition first. Say **“Hey Dive”** to start normal listening, or **“Hey Dive, what does this mean?”** in one breath. Wait for the first pause so the app can verify the wake phrase. Use the shortcut again or say **“stop listening”** to return to standby. Standby keeps the mic and local recognizer running. Turn wake off to end standby.
+- **Read replies aloud** is off by default. On Windows x64, choose **Install and enable** for the local English Piper Lessac voice and runtime (86 MB download). During playback, speech recognition uses the mic for local controls even when wake is off. Say **“quiet”** or **“shush”**, or click the stop button next to **Reading aloud**. This leaves the answer visible. If your speakers drown out your voice, try headphones.
+- **Read at your own pace.** The notch keeps the latest reply visible. On Windows, click the notch text area and press **Up Arrow** to reopen a hidden reply or look back at the preceding reply. **Down Arrow** returns to the newer reply or closes the drawer. Your draft stays untouched. Use **Previous** and **Next** on long answers. Click **Hide**, type **“hide the output”**, or say **“done reading”** while listening or in wake standby. This dismisses the reply.
+
+### Interrupt a task and come back to it
 | **Ultra-fast mode** | Less reasoning, no cursor glide, early navigation |
 | **Real-time mode** | No cursor glide, and actions start while the model is still replying |
 | **Codex Fast** (`--fast`) | Priority processing on supported Codex models. Can use more credits |
@@ -126,17 +147,20 @@ Keys are stored in Windows Credential Manager, macOS Keychain or a Linux Secret 
 
 - **Start and stop:** **Alt+Shift+Space** toggles the mic (change it under **Settings → Controls**). **Esc** or the square on the notch stops a run.
 - **Hold to talk** (Windows and macOS): hold the shortcut, speak, release.
-- **Hey Dive** (off by default): say “Hey Dive, what does this mean?” to start hands-free. Other greetings work too, such as “Bonjour Dive” or “你好 Dive”.
+- **Hey Dive** (off by default): say “Hey Dive, what does this mean?” to start hands-free. Other greetings work too, such as “Bonjour Dive”, “你好 Dive” or “היי דייב”.
 - **Steer mid-task:** “make it red”, “scratch that”, “don't do the previous task”, “after that, open Maps”.
 - **Interrupt and come back:** say “Open Calculator” while it is drawing. It does that, checks the screen, then finishes the drawing.
 - **Control the app:** “stop listening”, “hide the notch”, “show the notch”, “open BUA Dive”.
 - **Dive Lens:** **Alt+Shift+L** pins the spot under your pointer, so you can ask about it or act on it.
-- **Read replies aloud** (off by default): a local Piper voice on Windows x64, built-in voices on macOS. Say “quiet” to stop it.
+- **Read replies aloud** (off by default): a local Piper voice or installed Windows voices on Windows x64, built-in voices on macOS, Kokoro on Linux. Choose a voice under **Settings → Voice** once enabled; on Windows and Linux you can also set the speaking speed and volume (ElevenLabs takes the volume only). On Windows, replies in Hebrew, Arabic or Russian automatically use a voice installed under **Windows Settings → Time & language → Speech**. Say “quiet” (or “שקט”) to stop it.
+- **ElevenLabs replies** (Windows x64): choose ElevenLabs under **Settings → Voice**, add an API key and a Voice Design voice ID, then turn on **Read replies aloud**. On a free account, saved Voice Library voices return HTTP 402 when used through the API. BUA Dive sends each completed reply to ElevenLabs, which uses your credits; the API key stays in the OS credential store. Hebrew replies still use the Windows voice, because ElevenLabs Flash does not read Hebrew.
 - **Filter other voices** (experimental): record your voice and it tries to ignore everyone else. It is not a security check.
 
 ## Languages
 
 Speech is transcribed on your computer. **Cohere Transcribe 2 Nano** (14 languages) is the default. Other models are under **Settings → Voice**, and BUA Dive suggests the larger Cohere model if your PC has room for it.
+
+You can also add your own: paste a Hugging Face link under **Settings → Voice → Custom speech models** and pick a single-file GGUF or TinyASR `.tzf` build. The speech runtime has to load it before it is used, so not every GGUF will work. For a private or gated repository, set `HF_TOKEN`.
 
 | Language | Speech models | Works without the model, for example |
 | --- | --- | --- |
@@ -147,8 +171,9 @@ Speech is transcribed on your computer. **Cohere Transcribe 2 Nano** (14 languag
 | Vietnamese | Cohere 2 with **Vietnamese speech** on | |
 | Russian | GigaAM v4 | “Стоп”, “Открой калькулятор” |
 | Indonesian | Qwen3-ASR | “Berhenti”, “Batalkan” |
-| Romanian | Parakeet Ultra | “Oprește”, “Deschide calculatorul” |
+| Romanian | GigaAM Multilingual v2 with **Romanian speech** on, or Parakeet Ultra | “Oprește”, “Deschide calculatorul” |
 | Turkish | Whisper Medium, TinyASR | “dur”, “hesap makinesini aç” |
+| Hebrew | ivrit.ai Whisper Turbo (845 MiB, Hebrew only, best with a GPU) | “עצור”, “תפתח את המחשבון” |
 | Bengali | Whisper Medium, Indic-Transcribe-Flex, TinyASR | “থামো”, “নতুন ট্যাব” |
 | Urdu | Whisper Small | |
 | Sindhi | Whisper Small Sindhi (the text appears at each pause) | |
@@ -167,7 +192,7 @@ The provider always receives your original words. The app itself is available in
 ## Memory
 
 - Your session continues after a restart. **New session** starts fresh, and **Clear memory** deletes it.
-- Notes are plain Markdown in `%APPDATA%\BUADive-Computer\memory` (on a Mac, `~/Library/Application Support/BUADive-Computer/memory`). BUA Dive searches them when a new request relates to an old one.
+- Notes are plain Markdown in `%APPDATA%\BUADive-Computer\memory` (on a Mac, `~/Library/Application Support/BUADive-Computer/memory`). BUA Dive searches them when a new request relates to an old one. Topic filenames keep Unicode letters and accents. Older notes are not renamed; if several titles were saved together in `notes/note.md`, that file is still available through the memory index.
 - Switch provider or model mid-task and the new one gets handoff notes plus the log.
 - On long tasks, Codex and Claude write notes before their context fills up and carry on in a fresh conversation.
 
@@ -265,6 +290,7 @@ cargo test --locked --workspace
 .\target\release\buadive.exe run "open youtube and" --steer-after "find a Rust tutorial" --steer-delay-ms 1200
 .\target\release\buadive.exe test-stt
 .\target\release\buadive.exe uia-dump
+.\target\release\buadive.exe snap --out elevenlabs-voice.png --tab voice-elevenlabs
 ```
 
 On a Mac the same `cargo` commands need only the Rust toolchain and Xcode Command Line Tools. Grant Accessibility and Screen Recording to the terminal you run from.
@@ -291,7 +317,7 @@ For a stable release, update the workspace version and lockfile, push to main, t
 
 - Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat. The [Indic Open Model License](https://huggingface.co/paribompally/indic-transcribe-flex-gguf/blob/main/Bodhan_AI_Open_Model_License.md) applies to [those weights](https://huggingface.co/paribompally/indic-transcribe-flex-gguf).
 - [Parakeet Ultra](https://huggingface.co/handy-computer/parakeet-ultra-gguf) by Moondream (CC-BY-4.0).
-- [GigaAM v4](https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf) (MIT) and [Qwen3-ASR](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) (Apache-2.0).
+- [GigaAM v4](https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf) (MIT), [GigaAM Multilingual v2](https://huggingface.co/handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf) (MIT) and [Qwen3-ASR](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) (Apache-2.0).
 - [Bengali Whisper Medium](https://huggingface.co/omnixima/bengaliai-whisper-medium-gguf), the Bengali.AI fine-tune (Apache-2.0).
 - [Whisper Small Sindhi](https://huggingface.co/sahillatif0/whisper-small-sindhi-gguf), contributed by Sahillatif0.
 - TinyASR, by Telegram.

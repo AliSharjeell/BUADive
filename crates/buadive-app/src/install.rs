@@ -6,6 +6,7 @@
 //!   and linear backoff, writing lock-free at exact offsets into a pre-allocated `.part` file.
 //! - Falls back cleanly to single-stream download with 3x retry when Range isn't supported.
 //! - Verifies full SHA-256 digest before atomic replace and skips already-verified files on disk.
+pub mod custom;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod piper;
 pub mod storage;
@@ -58,6 +59,7 @@ fn model_file(model: SpeechModel) -> PinnedFile {
         ),
         SpeechModel::Moonshine => (model.file_name(), "https://huggingface.co/handy-computer/moonshine-streaming-medium-gguf/resolve/56302cde2ae162d1357a833d91775bcd06e91e1b/moonshine-streaming-medium-Q8_0.gguf", 295793568, "f7c9564249b508f6012927ec4f9e536087da53a7047f858ca9975bea5f75299e"),
         SpeechModel::GigaAm => (model.file_name(), "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q8_0.gguf", 255076352, "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29"),
+        SpeechModel::GigaAmMultilingual => (model.file_name(), "https://huggingface.co/handy-computer/gigaam-multilingual-v2-e2e-rnnt-gguf/resolve/900498822f139362454a97a487a9e9778ca57b01/gigaam-multilingual-v2-e2e-rnnt-Q4_K_M.gguf", 465101952, "787de12c943d14c947376447260da75272e92a1ff3eb981203b3985fb82379b6"),
         SpeechModel::WhisperUrdu => (model.file_name(), "https://huggingface.co/handy-computer/whisper-small-gguf/resolve/4afdc7942ecf1997f359deae48a63506b062eac4/whisper-small-Q5_K_M.gguf", 193749056, "326cd00c3e7217c751667c7c1600eaf7e0de174e186ca2c16b4bf590251c3c3b"),
         SpeechModel::Cohere2Q6 => (
             model.file_name(),
@@ -95,6 +97,7 @@ fn model_file(model: SpeechModel) -> PinnedFile {
             582392928,
             "50da164da9e0e1f222ac575cc0b478aad2857dc947d2acb8926b05b11fa2d9db",
         ),
+        SpeechModel::WhisperHebrew => (model.file_name(), "https://huggingface.co/vladkens/ivrit-whisper-large-v3-turbo-gguf/resolve/5d15b8bc0cf961639ac3d3647157514a24eb0084/ivrit-whisper-large-v3-turbo-Q8_0.gguf", 886381920, "da1f765ce2cfc495459fb3cc5deb2aaa2fa741eec79bff259b3da0481c4533ac"),
         SpeechModel::Qwen3Asr => (model.file_name(), "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/7e7c69a577fa2725dfedbe34b5e999336e30a19b/Qwen3-ASR-0.6B-Q4_K_M.gguf", 589560480, "5b58f32a58ffa2c8783e0b0963485623e286e6272d953dfc9e28bc3447dee0c0"),
         SpeechModel::ParakeetUltra => (model.file_name(), "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q4_K_M.gguf", 486280096, "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9"),
         // TinyASR ships gzipped, one file per language pack.
@@ -204,6 +207,10 @@ fn build_download_client(https_only: bool) -> Result<reqwest::Client> {
         .build()?)
 }
 
+fn same_origin(a: &str, b: &str) -> bool {
+    matches!((reqwest::Url::parse(a), reqwest::Url::parse(b)), (Ok(a), Ok(b)) if a.origin() == b.origin())
+}
+
 fn verify_file_sha256_sync(path: &Path, expected_size: u64, expected_hash: &str) -> Result<bool> {
     let meta = match std::fs::metadata(path) {
         Ok(m) if m.is_file() => m,
@@ -225,9 +232,12 @@ fn verify_file_sha256_sync(path: &Path, expected_size: u64, expected_hash: &str)
     Ok(format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected_hash))
 }
 
-async fn verify_file_sha256(path: PathBuf, expected_size: u64, expected_hash: &'static str) -> Result<bool> {
-    tokio::task::spawn_blocking(move || verify_file_sha256_sync(&path, expected_size, expected_hash))
-        .await?
+async fn verify_file_sha256(path: PathBuf, expected_size: u64, expected_hash: Option<String>) -> Result<bool> {
+    tokio::task::spawn_blocking(move || match expected_hash {
+        Some(hash) => verify_file_sha256_sync(&path, expected_size, &hash),
+        None => Ok(std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == expected_size)),
+    })
+    .await?
 }
 
 fn write_all_at(file: &std::fs::File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
@@ -401,7 +411,7 @@ async fn download_one_verified(
     name: &str,
     url: &str,
     size: u64,
-    hash: &'static str,
+    hash: Option<&str>,
     stage: &Path,
     done_before: u64,
     grand_total: u64,
@@ -415,6 +425,15 @@ async fn download_one_verified(
     };
 
     let result: Result<()> = if let Some((resolved_url, _)) = probed {
+        // The slices ask the redirect's target directly, so headers meant for the first host,
+        // such as a Hugging Face token, have to stay behind.
+        let anonymous;
+        let client = if same_origin(url, &resolved_url) {
+            client
+        } else {
+            anonymous = build_download_client(url.starts_with("https://"))?;
+            &anonymous
+        };
         download_ranged_to_stage(
             client,
             &resolved_url,
@@ -476,19 +495,20 @@ async fn download_one_verified(
         return Err(e);
     }
 
-    let valid = verify_file_sha256(stage.to_path_buf(), size, hash).await?;
+    let has_hash = hash.is_some();
+    let valid = verify_file_sha256(stage.to_path_buf(), size, hash.map(str::to_owned)).await?;
     if !valid {
         let _ = tokio::fs::remove_file(stage).await;
-        anyhow::bail!("Could not verify SHA-256 for {name}. Retry the download.");
+        if has_hash {
+            anyhow::bail!("Could not verify SHA-256 for {name}. Retry the download.");
+        }
+        anyhow::bail!("The downloaded {name} does not match the expected size. Retry the download.");
     }
     Ok(())
 }
 
 async fn atomic_replace(stage: &Path, dest: &Path) -> Result<()> {
-    #[cfg(windows)]
-    if dest.exists() {
-        let _ = tokio::fs::remove_file(dest).await;
-    }
+    // Rename replaces existing files on Windows too. Keep the old file if it fails.
     tokio::fs::rename(stage, dest).await?;
     Ok(())
 }
@@ -541,7 +561,7 @@ async fn download_pinned_set_with_client(
 
     for &(name, url, size, hash) in files {
         let dest = dir.join(name);
-        if unpacked(&dest) || verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false) {
+        if unpacked(&dest) || verify_file_sha256(dest.clone(), size, Some(hash.to_string())).await.unwrap_or(false) {
             received += size;
             let pct = ((received * 100) / total).min(100) as u8;
             progress(pct);
@@ -553,7 +573,7 @@ async fn download_pinned_set_with_client(
             name,
             url,
             size,
-            hash,
+            Some(hash),
             &stage,
             received,
             total,
@@ -599,7 +619,7 @@ async fn migrate_legacy_vision_pack_in(dir: &Path) -> Result<bool> {
         if target.is_file() || !legacy.is_file() {
             continue;
         }
-        if verify_file_sha256(legacy.clone(), expected_size, expected_hash).await? {
+        if verify_file_sha256(legacy.clone(), expected_size, Some(expected_hash.to_string())).await? {
             atomic_replace(&legacy, &target).await?;
             migrated = true;
         }
@@ -722,6 +742,85 @@ fn unpack(archive: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn download_runtime_files(
+    dir: &Path,
+    mut progress: impl FnMut(u8) + Send,
+) -> Result<()> {
+    let client = build_download_client(true)?;
+    tokio::fs::create_dir_all(dir).await?;
+    #[cfg(target_os = "linux")]
+    ensure!(
+        !RUNTIME.is_empty(),
+        "This CPU needs a locally built speech runtime"
+    );
+    let files: Vec<PinnedFile> = RUNTIME.into_iter().collect();
+    let total = files.iter().map(|f| f.2).sum::<u64>().max(1);
+    let mut received = 0u64;
+    for (name, url, size, hash) in files {
+        let stage = dir.join(format!("{name}.part"));
+        let dest = dir.join(name);
+        if !name.ends_with(".whl")
+            && (unpacked(&dest) || verify_file_sha256(dest.clone(), size, Some(hash.to_string())).await.unwrap_or(false))
+        {
+            received += size;
+            let pct = ((received * 100) / total).min(100) as u8;
+            progress(pct);
+            continue;
+        }
+        download_one_verified(
+            &client,
+            name,
+            url,
+            size,
+            Some(hash),
+            &stage,
+            received,
+            total,
+            RANGE_THRESHOLD,
+            &mut progress,
+        )
+        .await?;
+        if name.ends_with(".whl") {
+            let (source, root) = (stage.clone(), dir.to_owned());
+            tokio::task::spawn_blocking(move || unpack(&source, &root)).await??;
+            tokio::fs::remove_file(stage).await?;
+        } else {
+            install_verified(&stage, &dest).await?;
+        }
+        received += size;
+        let pct = ((received * 100) / total).min(100) as u8;
+        progress(pct);
+    }
+    for name in REQUIRED {
+        ensure!(dir.join(name).is_file(), "Missing {name} in voice pack");
+    }
+    progress(100);
+    Ok(())
+}
+
+/// Downloads `transcribe.dll`, the ggml libraries and Silero VAD when they are missing and points
+/// `cfg` at them. Custom models need the same speech runtime as the built-in presets.
+pub async fn ensure_runtime(
+    cfg: &mut VoiceConfig,
+    progress: impl FnMut(u8) + Send,
+) -> Result<()> {
+    let dll = Path::new(&cfg.transcribe_dll_path);
+    let vad = Path::new(&cfg.vad_model_path);
+    let ready = dll.is_file()
+        && vad.is_file()
+        && dll.parent().is_some_and(|dir| REQUIRED.iter().all(|name| dir.join(name).is_file()));
+    if ready {
+        return Ok(());
+    }
+    crate::dependencies::speech_runtime().await?;
+    let dir = folder()?;
+    download_runtime_files(&dir, progress).await?;
+    cfg.transcribe_dll_path = dir.join(TRANSCRIBE_LIB).to_string_lossy().into_owned();
+    cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
+    cfg.enabled = true;
+    Ok(())
+}
+
 pub async fn download(
     dir: &Path,
     model: SpeechModel,
@@ -741,7 +840,7 @@ pub async fn download(
         let stage = dir.join(format!("{name}.part"));
         let dest = dir.join(name);
         if !name.ends_with(".whl")
-            && (unpacked(&dest) || verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false))
+            && (unpacked(&dest) || verify_file_sha256(dest.clone(), size, Some(hash.to_string())).await.unwrap_or(false))
         {
             received += size;
             let pct = ((received * 100) / total).min(100) as u8;
@@ -753,7 +852,7 @@ pub async fn download(
             name,
             url,
             size,
-            hash,
+            Some(hash),
             &stage,
             received,
             total,
@@ -830,10 +929,12 @@ fn every_speech_model_has_a_pinned_download() {
     assert_eq!(download_mb(SpeechModel::TinyAsrBengali, true), 34);
     assert_eq!(download_mb(SpeechModel::Moonshine, true), 282);
     assert_eq!(download_mb(SpeechModel::GigaAm, true), 243);
+    assert_eq!(download_mb(SpeechModel::GigaAmMultilingual, true), 443);
     assert_eq!(download_mb(SpeechModel::Qwen3Asr, true), 562);
     assert_eq!(download_mb(SpeechModel::WhisperSindhi, true), 184);
     assert_eq!(download_mb(SpeechModel::WhisperBengali, true), 555);
     assert_eq!(download_mb(SpeechModel::ParakeetUltra, true), 463);
+    assert_eq!(download_mb(SpeechModel::WhisperHebrew, true), 845);
     assert_eq!(onejev_download_mb(), 751);
     assert_eq!(reflex_download_mb(), 378);
     assert_eq!(vision_download_mb(), 620);
@@ -846,6 +947,27 @@ fn every_speech_model_has_a_pinned_download() {
         assert!(name.contains(buadive_providers::DIVE_VISION_VERSION) || name.ends_with(".gbnf"));
         assert!(size > 0 && hash.len() == 64);
     }
+}
+
+#[tokio::test]
+async fn atomic_replace_preserves_installed_model_until_replacement_succeeds() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("buadive-replace-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir(&dir)?;
+    let dest = dir.join("model");
+    let stage = dir.join("model.part");
+    std::fs::write(&dest, b"original")?;
+
+    // The staging file disappeared before promotion. The installed model must still work.
+    assert!(atomic_replace(&stage, &dest).await.is_err());
+    assert_eq!(std::fs::read(&dest)?, b"original");
+
+    std::fs::write(&stage, b"replacement")?;
+    atomic_replace(&stage, &dest).await?;
+    assert_eq!(std::fs::read(&dest)?, b"replacement");
+    assert!(!stage.exists());
+    std::fs::remove_file(&dest)?;
+    std::fs::remove_dir(dir)?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -966,6 +1088,83 @@ async fn parallel_ranged_downloader_assembles_verifies_retries_and_skips_existin
     assert!(!dir.join("bad.gguf.part").exists());
 
     srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model hub answers with a redirect to its CDN, and the ranged slices then ask the CDN
+/// directly. A token the client carries for the hub must not go with them.
+#[tokio::test]
+async fn ranged_slices_do_not_carry_client_headers_to_another_host() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // Answers every request on the socket with `reply(request headers)`.
+    async fn serve(listener: TcpListener, reply: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) {
+        let reply = Arc::new(reply);
+        while let Ok((sock, _)) = listener.accept().await {
+            let reply = Arc::clone(&reply);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(sock);
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                let _ = reader.into_inner().write_all(&reply(&request.to_ascii_lowercase())).await;
+            });
+        }
+    }
+
+    let payload: Vec<u8> = (0..98_304usize).map(|i| (i % 251) as u8).collect();
+    let hash = format!("{:x}", Sha256::digest(&payload));
+    let cdn = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_url = format!("http://{}/file", cdn.local_addr().unwrap());
+    let url = format!("http://{}/model.gguf", hub.local_addr().unwrap());
+
+    let leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&leaked);
+    let data = payload.clone();
+    let cdn_server = tokio::spawn(serve(cdn, move |request| {
+        if request.contains("authorization:") {
+            seen.store(true, Ordering::SeqCst);
+        }
+        let range = request.split("range: bytes=").nth(1).and_then(|r| r.lines().next()).unwrap();
+        let (start, end) = range.trim().split_once('-').unwrap();
+        let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+        let slice = &data[start..=end.min(data.len() - 1)];
+        let mut reply = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len(),
+            slice.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(slice);
+        reply
+    }));
+    let hub_server = tokio::spawn(serve(hub, move |_| {
+        format!("HTTP/1.1 302 Found\r\nLocation: {cdn_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+    }));
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::AUTHORIZATION, "Bearer hub-token".parse().unwrap());
+    let client = reqwest::Client::builder().default_headers(headers).build().unwrap();
+    let dir = std::env::temp_dir().join(format!("buadive-cdn-dl-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stage = dir.join("model.gguf.part");
+    let size = payload.len() as u64;
+
+    download_one_verified(&client, "model.gguf", &url, size, Some(&hash), &stage, 0, size, 16 * 1024, &mut |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&stage).unwrap(), payload);
+    assert!(!leaked.load(Ordering::SeqCst), "the hub's token reached the CDN");
+    hub_server.abort();
+    cdn_server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

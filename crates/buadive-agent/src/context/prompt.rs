@@ -90,6 +90,11 @@ The script is Rhai (Rust-like: let, if, while, loop, for i in 0..n, arrays, #{ma
 - sleep(ms) now() print(x) done(why)
 Loop on look(). Keep state (positions, speed) and act ahead of time rather than late; for board games search for the best move each turn. Check on the next frame that your own move took, call done() only when the game itself ends (its targets gone or its result shown), never after a count of your own clicks: the game does not stop while you think about the next script, and print what you need to know. You get that back with a picture of the game as play left it: judge from it, do not wait on a finished game, and if it lost, fix the script and play again."#;
 
+const ADDENDUM_DIAGRAM: &str = r#"[APP GUIDE: DIAGRAM ON SCREEN]
+Draw it over the screen with annotate_screen, not inside an app. Use "duration_ms":120000 and "items" in screen coordinates inside WIN:
+{"type":"box","x":0,"y":0,"width":200,"height":60,"label":"Browser"} | {"type":"circle","cx":0,"cy":0,"rx":60} | {"type":"arrow","from_x":0,"from_y":0,"to_x":0,"to_y":0} | {"type":"line","points":[[0,0],[0,0]]} | {"type":"label","x":0,"y":0,"text":"DNS lookup"}
+One box per idea with a label of a few words (one line), at least 40px apart, arrows from edge to edge for the flow. Add to a diagram with "append":true; clear_annotations removes it. Then answer with done, explaining the diagram in a few sentences, and never mark it quiet."#;
+
 /// Ultra-compact, high-signal system prompt tuned so even lightweight fast models
 /// (`Gemini Helium Low`) execute real Windows desktop tasks accurately in minimal turns.
 const SYSTEM_PROMPT: &str = r#"You are BUADive-Computer, an ultra-fast native Windows desktop automation agent.
@@ -348,6 +353,10 @@ pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String
     if real_time_game(&hay) {
         parts.push(ADDENDUM_PLAY);
     }
+    // Only the goal counts: a diagram already on screen, or a page about one, is not a request.
+    if crate::harness::screen_diagram_request(goal) {
+        parts.push(ADDENDUM_DIAGRAM);
+    }
     parts.join("\n")
 }
 
@@ -361,6 +370,12 @@ fn real_time_game(hay: &str) -> bool {
     const PHRASES: &[&str] = &["connect 4", "connect four", "t-rex", "fruit ninja", "geometry dash"];
     hay.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
         || PHRASES.iter().any(|phrase| hay.contains(phrase))
+}
+
+#[test]
+fn a_diagram_request_gets_the_on_screen_guide() {
+    assert!(lazy_app_addendum("chrome.exe", "DNS - Wikipedia", "Explain this with a diagram").contains("DIAGRAM ON SCREEN"));
+    assert!(!lazy_app_addendum("chrome.exe", "Explain with a diagram", "Scroll down").contains("DIAGRAM ON SCREEN"));
 }
 
 pub fn controls_prompt() -> &'static str {

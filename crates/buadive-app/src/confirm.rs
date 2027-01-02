@@ -101,6 +101,11 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
     if let Some(approved) = buadive_core::indonesian::answer(transcript) {
         return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
     }
+    // The English check below drops Hebrew letters, so it would read "לא, okay" as a yes.
+    if buadive_core::hebrew::has_hebrew(transcript) {
+        return buadive_core::hebrew::answer(transcript)
+            .map(|approved| if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
+    }
     // There is no Romanian phrase for turning confirmations off. That needs the button or the English one.
     if let Some(approved) = buadive_core::romanian::answer(transcript) {
         return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
@@ -773,13 +778,7 @@ unsafe extern "system" fn confirm_wnd_proc(
     }
 }
 
-/// Shows the sleek dark monotone confirmation popup (without voice/hub context, e.g. MCP/CLI).
-pub fn request_human_confirmation(req: &ConfirmRequest) -> ConfirmOutcome {
-    request_human_confirmation_live_with_lang(req, None, None, UiLanguage::English)
-}
-
-/// Shows the confirmation popup in English (backwards-compatible wrapper).
-#[allow(dead_code)]
+/// Shows the confirmation popup in English. Stop or Esc denies it where the platform allows.
 pub fn request_human_confirmation_live(
     req: &ConfirmRequest,
     voice: Option<VoiceEngine>,
@@ -820,6 +819,8 @@ pub fn request_human_confirmation_live_with_lang(
     _hub: Option<SteeringHub>,
     lang: UiLanguage,
 ) -> ConfirmOutcome {
+    let _guard = ConfirmGuard { voice: None, started_mic_temporarily: false };
+    buadive_cursor::set_confirm_dialog_hwnd(-1);
     let script = confirm_script_for_lang(req, lang);
     let out = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])
@@ -1020,6 +1021,19 @@ mod tests {
     fn german_refusals_win_over_an_english_yes() {
         for no in ["Nein", "Okay, nein", "Nein, ok", "Nicht senden, okay", "Abbrechen", "Nein, bypass all"] {
             assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        }
+    }
+
+    #[test]
+    fn hebrew_refusals_win_and_only_a_clear_yes_approves() {
+        for no in ["לא", "לא, okay", "כן, לא", "אל תשלח", "ביטול", "רגע"] {
+            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        }
+        for yes in ["כן", "כן, תשלח", "בסדר", "אוקיי"] {
+            assert_eq!(classify_voice_approval(yes), Some(ConfirmOutcome::Approved), "{yes}");
+        }
+        for unclear in ["מה זה okay", "תשלח הודעה", "מה זה yes"] {
+            assert_eq!(classify_voice_approval(unclear), None, "{unclear}");
         }
     }
 

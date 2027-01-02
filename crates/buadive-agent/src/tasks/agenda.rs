@@ -232,6 +232,7 @@ pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
     let english = buadive_core::russian::interpret(&raw)
         .or_else(|| buadive_core::arabic::interpret(&raw))
         .or_else(|| buadive_core::bengali::interpret(&raw))
+        .or_else(|| buadive_core::hebrew::interpret(&raw))
         .or_else(|| buadive_core::romanian::interpret(&raw))
         .or_else(|| buadive_core::french::interpret(&raw))
         .or_else(|| buadive_core::chinese::interpret(&raw));
@@ -301,6 +302,7 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
     if buadive_core::russian::is_unfinished(s)
         || buadive_core::arabic::is_unfinished(s)
         || buadive_core::bengali::is_unfinished(s)
+        || buadive_core::hebrew::is_unfinished(s)
         || buadive_core::romanian::is_unfinished(s)
         || buadive_core::french::is_unfinished(s)
         || buadive_core::chinese::is_unfinished(s)
@@ -394,6 +396,16 @@ pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
             | "отлично"
             | "круто"
             | "молодец"
+            | "תודה"
+            | "תודה רבה"
+            | "תודה לך"
+            | "מעולה"
+            | "מצוין"
+            | "מושלם"
+            | "אחלה"
+            | "יופי"
+            | "יפה מאוד"
+            | "כל הכבוד"
             | "mulțumesc"
             | "multumesc"
             | "mulțumesc mult"
@@ -1138,6 +1150,14 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         .or_else(|| text.strip_prefix("also, "))
         .or_else(|| text.strip_prefix("and "))
     {
+        // Explicitly linked work belongs in the same goal. Interrupting here
+        // would hide the original constraints and start the paused-task timer.
+        if rest.split(['.', '!', ',', ';']).any(|clause| matches!(clause.trim(),
+            "keep working on both" | "continue both" | "do both" | "finish both"
+            | "keep both tasks running" | "continue the original task"
+        )) {
+            return None;
+        }
         if ["open ", "launch ", "switch to ", "look up ", "search for "]
             .iter()
             .any(|prefix| rest.starts_with(prefix))
@@ -1249,6 +1269,17 @@ mod tests {
     }
 
     #[test]
+    fn explicit_joint_work_refines_the_goal_but_independent_launches_interrupt() {
+        let goal = SteerEvent::text_final("Create a new design without templates", 6).in_session(1);
+        let linked = SteerEvent::text_final("Also open Writer. Keep working on both. Save the notes.", 10).in_session(2);
+        assert!(route(&goal, &linked).is_none());
+        assert!(route(&goal, &voice(3, "Also search for examples, do both")).is_none());
+        for text in ["Also open Writer", "Also open Writer. Don't do both."] {
+            assert!(matches!(route(&goal, &voice(3, text)), Some(Change::Interrupt(_))));
+        }
+    }
+
+    #[test]
     fn distinguish_voice_and_keyboard_interruptions_from_live_edits() {
         let first = voice(1, "draw a house");
         let part = SteerEvent::voice_partial("open my file", "open my file", 3)
@@ -1304,6 +1335,23 @@ mod tests {
         assert!(matches!(route(&first, &voice(2, "الغي المهمة السابقة")), Some(Change::DropPrevious)));
         assert!(matches!(route(&first, &voice(2, "وقف كل شيء")), Some(Change::Stop)));
         assert!(route(&voice(1, "ارسم"), &voice(2, "بيت عند البحر")).is_none());
+    }
+
+    #[test]
+    fn hebrew_follow_ups_reach_the_right_task() {
+        let first = voice(1, "תצייר בית");
+        for text in ["ותוסיף ארובה", "תעשה אותו אדום", "כן", "תמשיך", "תודה רבה", "תצייר בית."] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        for text in ["תפתח את המחשבון", "ותפתח Blender", "אל תסגור את החלון"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "תשכח מזה")), Some(Change::Discard)));
+        assert!(matches!(route(&first, &voice(2, "תבטל את המשימה הקודמת")), Some(Change::DropPrevious)));
+        assert!(matches!(route(&first, &voice(2, "תעצור הכל")), Some(Change::Stop)));
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "תשכח מזה, תפתח צייר")) else { panic!() };
+        assert_eq!(ev.text, "תפתח צייר");
+        assert!(route(&voice(1, "תצייר"), &voice(2, "בית ליד הים")).is_none());
     }
 
     #[test]
