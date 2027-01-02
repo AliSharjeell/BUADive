@@ -3,14 +3,12 @@ use super::typing::{TextInputEvent, build_text_input_batches};
 use super::*;
 use anyhow::{anyhow, Result};
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    GetKeyboardLayout, MapVirtualKeyW, SendInput, VkKeyScanExW, HKL, INPUT, INPUT_0,
+    INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
@@ -33,7 +31,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
     WM_CLOSE,
 };
-use windows::core::PWSTR;
 pub(super) fn cursor_pos() -> Option<(i32, i32)> {
     let mut saved = POINT::default();
     unsafe { GetCursorPos(&mut saved).ok().map(|()| (saved.x, saved.y)) }
@@ -942,87 +939,101 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     Ok(())
 }
 
-fn is_foreground_notepad() -> bool {
+fn foreground_keyboard_layout() -> Option<HKL> {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
-            return false;
+            return None;
         }
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return false;
+        let thread_id = GetWindowThreadProcessId(hwnd, None);
+        if thread_id == 0 {
+            return None;
         }
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
-        let mut buf = [0u16; 260];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok();
-        let _ = CloseHandle(process);
-        if !ok {
-            return false;
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-        path.ends_with("\\notepad.exe")
+        let layout = GetKeyboardLayout(thread_id);
+        (!layout.0.is_null()).then_some(layout)
     }
+}
+
+fn unicode_character_inputs(unit: u16, layout: Option<HKL>) -> Option<Vec<INPUT>> {
+    let layout = layout?;
+    let mapped = unsafe { VkKeyScanExW(unit, layout) };
+    if mapped == -1 {
+        return None;
+    }
+    let mapped = mapped as u16;
+    let modifiers = (mapped >> 8) as u8;
+    if modifiers & !1 != 0 {
+        return None;
+    }
+
+    let key = VIRTUAL_KEY(mapped & 0x00ff);
+    let mut inputs = Vec::with_capacity(if modifiers & 1 != 0 { 4 } else { 2 });
+    if modifiers & 1 != 0 {
+        inputs.push(vk_input(VK_SHIFT, false));
+    }
+    inputs.push(vk_input(key, false));
+    inputs.push(vk_input(key, true));
+    if modifiers & 1 != 0 {
+        inputs.push(vk_input(VK_SHIFT, true));
+    }
+    Some(inputs)
 }
 
 /// Sends each Unicode character through SendInput in order; actual application readback remains the
 /// caller's check.
 pub fn type_unicode_text(text: &str) -> Result<()> {
     let char_count = text.chars().count();
-    let pace_ms = if is_foreground_notepad() {
-        25
-    } else if char_count <= 32 {
-        2
-    } else {
-        1
-    };
+    let pace_ms = if char_count <= 32 { 2 } else { 1 };
+    let keyboard_layout = foreground_keyboard_layout();
     for batch in build_text_input_batches(text) {
-        let inputs: Vec<INPUT> = batch
-            .into_iter()
-            .map(|event| match event {
-                TextInputEvent::UnicodeDown(unit) => INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-                TextInputEvent::UnicodeUp(unit) => INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: unit,
-                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-                TextInputEvent::EnterDown => vk_input(VK_RETURN, false),
-                TextInputEvent::EnterUp => vk_input(VK_RETURN, true),
-                TextInputEvent::TabDown => vk_input(VK_TAB, false),
-                TextInputEvent::TabUp => vk_input(VK_TAB, true),
-            })
-            .collect();
+        let mut events = batch.into_iter().peekable();
+        let mut inputs = Vec::new();
+        while let Some(event) = events.next() {
+            match event {
+                TextInputEvent::UnicodeDown(unit) => {
+                    if let Some(TextInputEvent::UnicodeUp(up)) = events.peek().copied() {
+                        if unit == up {
+                            if let Some(key_inputs) =
+                                unicode_character_inputs(unit, keyboard_layout)
+                            {
+                                inputs.extend(key_inputs);
+                                events.next();
+                                continue;
+                            }
+                        }
+                    }
+                    inputs.push(unicode_input(unit, false));
+                }
+                TextInputEvent::UnicodeUp(unit) => inputs.push(unicode_input(unit, true)),
+                TextInputEvent::EnterDown => inputs.push(vk_input(VK_RETURN, false)),
+                TextInputEvent::EnterUp => inputs.push(vk_input(VK_RETURN, true)),
+                TextInputEvent::TabDown => inputs.push(vk_input(VK_TAB, false)),
+                TextInputEvent::TabUp => inputs.push(vk_input(VK_TAB, true)),
+            }
+        }
         send_inputs(&inputs)?;
         std::thread::sleep(Duration::from_millis(pace_ms));
     }
     Ok(())
+}
+
+fn unicode_input(unit: u16, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: if key_up {
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                } else {
+                    KEYEVENTF_UNICODE
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
 }
 
 struct ModifierReleaseGuard(Vec<VIRTUAL_KEY>);
