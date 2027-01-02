@@ -169,6 +169,7 @@ You can also add your own: paste a Hugging Face link under **Settings → Voice 
 | French | Cohere 2, Parakeet Ultra | “Arrête”, “Ouvre la calculatrice” |
 | Arabic | Cohere 2 | “توقف”, “افتح الحاسبة” |
 | Vietnamese | Cohere 2 with **Vietnamese speech** on | |
+| Korean | Cohere 2 with **Korean speech** on | “멈춰”, “계산기 열어줘” |
 | Russian | GigaAM v4 | “Стоп”, “Открой калькулятор” |
 | Indonesian | Qwen3-ASR | “Berhenti”, “Batalkan” |
 | Romanian | GigaAM Multilingual v2 with **Romanian speech** on, or Parakeet Ultra | “Oprește”, “Deschide calculatorul” |
