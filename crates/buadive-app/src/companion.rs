@@ -16,7 +16,7 @@ use buadive_agent::{
 use buadive_core::trace::CompletedRun;
 use buadive_core::{
     AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SpeechOutput,
-    SteerEvent, SteeringHub, TraceEventKind, UiLanguage, Uuid,
+    SteerEvent, SteeringHub, SttBackend, TraceEventKind, UiLanguage, Uuid,
 };
 use buadive_providers::{
     discovery::fallback_models, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
@@ -310,6 +310,11 @@ pub struct CompanionState {
     elevenlabs_key_edit: TextEdit,
     elevenlabs_voice_edit: TextEdit,
     gemini_url_edit: TextEdit,
+    custom_stt_endpoint_edit: TextEdit,
+    custom_stt_model_edit: TextEdit,
+    custom_stt_language_edit: TextEdit,
+    custom_stt_key_env_edit: TextEdit,
+    custom_stt_test_status: Option<(bool, String)>,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
 
@@ -432,6 +437,11 @@ impl CompanionState {
             elevenlabs_key_edit: TextEdit::new(&cfg.voice.elevenlabs_api_key),
             elevenlabs_voice_edit: TextEdit::new(&cfg.voice.elevenlabs_voice_id),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
+            custom_stt_endpoint_edit: TextEdit::new(&cfg.voice.custom_stt_api.endpoint),
+            custom_stt_model_edit: TextEdit::new(&cfg.voice.custom_stt_api.model),
+            custom_stt_language_edit: TextEdit::new(cfg.voice.custom_stt_api.language.as_deref().unwrap_or("")),
+            custom_stt_key_env_edit: TextEdit::new(&cfg.voice.custom_stt_api.api_key_env),
+            custom_stt_test_status: None,
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
@@ -614,6 +624,11 @@ impl CompanionState {
             elevenlabs_key_edit: TextEdit::new(""),
             elevenlabs_voice_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
+            custom_stt_endpoint_edit: TextEdit::new(&cfg.voice.custom_stt_api.endpoint),
+            custom_stt_model_edit: TextEdit::new(&cfg.voice.custom_stt_api.model),
+            custom_stt_language_edit: TextEdit::new(cfg.voice.custom_stt_api.language.as_deref().unwrap_or("")),
+            custom_stt_key_env_edit: TextEdit::new(&cfg.voice.custom_stt_api.api_key_env),
+            custom_stt_test_status: None,
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
@@ -1035,6 +1050,44 @@ impl CompanionState {
             self.cfg_snapshot.voice.stt_model_path = path;
             self.activate_speech_model(false);
         }
+    }
+
+    fn commit_custom_stt_settings(&mut self) {
+        let api = &mut self.cfg_snapshot.voice.custom_stt_api;
+        api.endpoint = self.custom_stt_endpoint_edit.text.trim().to_string();
+        api.model = self.custom_stt_model_edit.text.trim().to_string();
+        let lang = self.custom_stt_language_edit.text.trim();
+        api.language = (!lang.is_empty()).then(|| lang.to_string());
+        api.api_key_env = self.custom_stt_key_env_edit.text.trim().to_string();
+        if api.api_key_env.is_empty() {
+            api.api_key_env = "BUADIVE_STT_API_KEY".to_string();
+            self.custom_stt_key_env_edit = TextEdit::new(&api.api_key_env);
+        }
+        self.custom_stt_test_status = None;
+        self.commit_config(true);
+        if let Some(deps) = &self.deps {
+            deps.voice.reload(self.cfg_snapshot.voice.clone());
+        }
+    }
+
+    fn test_custom_stt_connection(&mut self) {
+        self.commit_custom_stt_settings();
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else {
+            self.custom_stt_test_status =
+                Some((false, "Connection test is unavailable in preview mode.".into()));
+            return;
+        };
+        let config = self.cfg_snapshot.voice.custom_stt_api.clone();
+        self.custom_stt_test_status = Some((false, "Testing endpoint and API key…".into()));
+        deps.runtime.spawn(async move {
+            let result = buadive_voice::custom_stt::test_connection(&config).await;
+            handle.update(move |state, _| {
+                state.custom_stt_test_status = Some(match result {
+                    Ok(()) => (true, "Connection successful".into()),
+                    Err(error) => (false, format!("Connection failed: {error:#}")),
+                });
+            });
+        });
     }
 
     fn activate_speech_model(&mut self, installed_now: bool) {
@@ -3685,6 +3738,33 @@ mod tests {
                 Some("win-default")
             );
         }
+    }
+
+    #[test]
+    fn custom_stt_api_backend_toggles_cleanly_in_voice_settings() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 1;
+        let mut rt = preview_runtime(state, (1140., 1600.), 1.);
+        rt.frame(0.);
+
+        assert_eq!(rt.state.cfg_snapshot.voice.stt_backend, SttBackend::Local);
+        assert!(rt.find("seg-speech-model").is_some());
+        assert!(rt.find("custom-stt-endpoint").is_none());
+
+        rt.try_click_by_role_in("seg-stt-backend", "radio", "Custom API").unwrap();
+        rt.frame(0.3);
+        assert_eq!(rt.state.cfg_snapshot.voice.stt_backend, SttBackend::CustomApi);
+        assert!(rt.find("seg-speech-model").is_none());
+        assert!(rt.find("custom-stt-endpoint").is_some());
+        assert!(rt.find("custom-stt-model").is_some());
+        assert!(rt.find("btn-test-custom-stt").is_some());
+
+        rt.try_click_by_role_in("seg-stt-backend", "radio", "Local").unwrap();
+        rt.frame(0.3);
+        assert_eq!(rt.state.cfg_snapshot.voice.stt_backend, SttBackend::Local);
+        assert!(rt.find("seg-speech-model").is_some());
+        assert!(rt.find("custom-stt-endpoint").is_none());
     }
 
     #[test]

@@ -550,11 +550,13 @@ dependencies = [
  "objc2",
  "ort",
  "parking_lot",
+ "reqwest",
  "serde",
  "serde_json",
  "tinyasr",
  "tokio",
  "tracing",
+ "uuid",
  "windows 0.58.0",
 ]
 
