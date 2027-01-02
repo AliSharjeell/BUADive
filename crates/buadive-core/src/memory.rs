@@ -558,10 +558,12 @@ impl MemoryStore {
     /// newest first, so `switch_tab` finds existing tabs even when the tab title omits the brand name!
     pub fn lookup_recent_tab_titles(&self, query: &str) -> Vec<String> {
         let q = query.trim().to_lowercase();
+        // "x" is a site name, but on its own the letter is in nearly every title.
+        let q = if q == "x" { "twitter" } else { q.as_str() };
         if q.len() < 2 {
             return Vec::new();
         }
-        let expanded = expand_site_aliases(&q);
+        let expanded = expand_site_aliases(q);
         let mut titles = Vec::new();
         for visit in self.recent_visits(6 * 3600, 30) {
             let haystack = format!(
@@ -572,7 +574,7 @@ impl MemoryStore {
                 visit.window_title
             )
             .to_lowercase();
-            let matched = expanded.iter().any(|term| haystack.contains(term));
+            let matched = expanded.iter().any(|term| mentions_site(&haystack, term));
             if !matched {
                 continue;
             }
@@ -851,6 +853,15 @@ fn is_generic_tab_title(title: &str) -> bool {
     )
 }
 
+/// Whether `haystack` contains `term`. A domain must not start inside a longer name, so
+/// "x.com" finds "mobile.x.com" but not "netflix.com".
+fn mentions_site(haystack: &str, term: &str) -> bool {
+    let domain = term.contains('.') && !term.contains(char::is_whitespace);
+    haystack.match_indices(term).any(|(at, _)| {
+        !domain || !haystack[..at].ends_with(|c: char| c.is_alphanumeric() || c == '-')
+    })
+}
+
 fn expand_site_aliases(q: &str) -> Vec<String> {
     let mut terms = vec![q.to_string()];
     let extras: &[&str] = match q {
@@ -991,6 +1002,23 @@ fn split_markdown_blocks(content: &str, session_log: bool) -> Vec<(String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looking_up_x_does_not_return_sites_whose_domain_ends_in_x_com() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_path_buf());
+        store.record_visit(Some("https://x.com/home"), "(3) Timeline", "(3) Timeline", "chrome.exe");
+        store.record_visit(Some("https://www.netflix.com/browse"), "Stranger Things", "Stranger Things", "chrome.exe");
+        store.record_visit(Some("https://www.dropbox.com/home"), "My files", "My files", "chrome.exe");
+        for query in ["twitter", "x", "X", "x.com"] {
+            assert_eq!(store.lookup_recent_tab_titles(query), ["(3) Timeline"], "{query}");
+        }
+        assert_eq!(store.lookup_recent_tab_titles("netflix"), ["Stranger Things"]);
+        // A page address still finds the pages below it, and a domain its subdomains.
+        assert_eq!(store.lookup_recent_tab_titles("https://x.com/"), ["(3) Timeline"]);
+        store.record_visit(Some("https://mobile.x.com/home"), "Mobile timeline", "Mobile timeline", "chrome.exe");
+        assert_eq!(store.lookup_recent_tab_titles("twitter"), ["Mobile timeline", "(3) Timeline"]);
+    }
 
     #[test]
     fn unicode_topic_notes_stay_separate_when_saved_and_read_by_name() {
