@@ -1682,10 +1682,10 @@ mod tests {
         assert_eq!(custom_window_len(10_000), 160_000);
         assert_eq!(custom_window_len(1_000), 16_000);
         assert_eq!(custom_window_len(60_000), 192_000);
-        assert!(is_custom_model_path(Path::new(r"C:\BUADive-Computer\custom-models\whisper\tiny.gguf")));
-        assert!(is_custom_model_path(Path::new(r"C:\BUADive-Computer\custom-models\shenava\shenava.tzf")));
-        assert!(!is_custom_model_path(Path::new(r"C:\BUADive-Computer\models\whisper-small-Q5_K_M.gguf")));
-        assert!(!is_custom_model_path(Path::new(r"C:\BUADive-Computer\models\tinyasr-en.tzf")));
+        assert!(is_custom_model_path(&Path::new("BUADive-Computer").join("custom-models").join("whisper").join("tiny.gguf")));
+        assert!(is_custom_model_path(&Path::new("BUADive-Computer").join("custom-models").join("shenava").join("shenava.tzf")));
+        assert!(!is_custom_model_path(&Path::new("BUADive-Computer").join("models").join("whisper-small-Q5_K_M.gguf")));
+        assert!(!is_custom_model_path(&Path::new("BUADive-Computer").join("models").join("tinyasr-en.tzf")));
     }
 
     #[test]
