@@ -1835,9 +1835,47 @@ impl CompanionState {
     fn set_providers(&mut self, list: Vec<ProviderStatus>) -> bool {
         let held = self.selected_outdated();
         self.providers = list;
+        let model_updated = self.reconcile_live_cli_model();
         let resumed = held && !self.selected_outdated();
-        if resumed { self.prewarm_selected_provider(); }
+        if resumed || model_updated {
+            self.prewarm_selected_provider();
+        }
         resumed
+    }
+
+    /// When live CLI discovery returns the account's actual model list and the selected preset
+    /// default (e.g. `gpt-6.3-astra` on a plan without access) is absent, switch to the account's
+    /// first discovered model while never overwriting a user-entered custom model ID.
+    fn reconcile_live_cli_model(&mut self) -> bool {
+        if self.live_status.running || self.cfg_snapshot.provider.is_byok() {
+            return false;
+        }
+        let current = self.cfg_snapshot.model.trim();
+        let Some(p) = self.providers.iter().find(|p| p.kind == self.cfg_snapshot.provider) else {
+            return false;
+        };
+        if p.source != "CLI" || p.models.is_empty() {
+            return false;
+        }
+        if !current.is_empty() && p.models.iter().any(|m| m.id == current) {
+            return false;
+        }
+        let is_preset = current.is_empty()
+            || buadive_providers::discovery::fallback_models(&p.kind)
+                .iter()
+                .any(|m| m.id == current);
+        if !is_preset {
+            return false;
+        }
+        let replacement = p.models[0].id.clone();
+        self.cfg_snapshot.model = replacement.clone();
+        self.model_edit = TextEdit::new(&replacement);
+        self.cfg_snapshot.save_model();
+        if self.deps.is_some() {
+            self.commit_config(true);
+            self.reconfigure_session();
+        }
+        true
     }
 
     fn apply_recheck(&mut self, fresh: ProviderStatus) -> bool {
@@ -4325,5 +4363,34 @@ mod tests {
             assert!(rt.state.selected_run_id.is_none());
             assert!(rt.find("clear-recent").is_none());
         }
+    }
+
+    #[test]
+    fn live_codex_discovery_reconciles_unavailable_preset_default_model() {
+        let mut state = CompanionState::preview_demo();
+        state.live_status.running = false;
+        state.cfg_snapshot.provider = ProviderKind::Codex;
+        state.cfg_snapshot.model = "gpt-6.3-astra".into();
+        state.model_edit = TextEdit::new("gpt-6.3-astra");
+
+        let mut list = state.providers.clone();
+        let codex = list.iter_mut().find(|p| p.kind == ProviderKind::Codex).unwrap();
+        codex.source = "CLI".into();
+        codex.models = vec![buadive_providers::ModelInfo {
+            id: "gpt-5.6-luna".into(),
+            name: "GPT-5.6-Luna".into(),
+            description: String::new(),
+            supported_efforts: vec!["low".into(), "medium".into()],
+        }];
+
+        state.set_providers(list.clone());
+        assert_eq!(state.cfg_snapshot.model, "gpt-5.6-luna");
+        assert_eq!(state.model_edit.text, "gpt-5.6-luna");
+
+        // Never overwrite an explicitly typed custom model ID.
+        state.cfg_snapshot.model = "my-custom-codex-model".into();
+        state.model_edit = TextEdit::new("my-custom-codex-model");
+        state.set_providers(list);
+        assert_eq!(state.cfg_snapshot.model, "my-custom-codex-model");
     }
 }

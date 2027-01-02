@@ -89,7 +89,10 @@ pub async fn run_cli_turn_with_opts(
                 "read-only".into(),
                 "--ephemeral".into(),
                 "-c".into(),
-                format!("model_reasoning_effort=\"{}\"", req.effort.as_str()),
+                format!(
+                    "model_reasoning_effort=\"{}\"",
+                    crate::byok::client::openai_reasoning_effort(&req.model, req.effort)
+                ),
             ]);
             append_codex_fast_args(&mut args, req.codex_fast);
             for p in &image_paths {
