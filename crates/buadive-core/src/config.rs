@@ -473,6 +473,10 @@ pub struct VoiceConfig {
     /// Pin the source language for Cohere Transcribe 2. Other backends ignore this.
     #[serde(default)]
     pub cohere_vietnamese: bool,
+    /// Pin Cohere Transcribe 2 to Korean. Short Korean phrases are otherwise sometimes written in
+    /// Japanese, Chinese or another of its languages. Vietnamese wins if both are set.
+    #[serde(default)]
+    pub cohere_korean: bool,
     /// Tell GigaAM Multilingual that the speech is Romanian, and write what it or Parakeet Ultra hears with
     /// Romanian letters. Both can pick another alphabet by themselves, even Cyrillic.
     #[serde(default)]
@@ -636,6 +640,7 @@ impl Default for VoiceConfig {
             transcribe_dll_path,
             stt_model_path,
             cohere_vietnamese: false,
+            cohere_korean: false,
             romanian_speech: false,
             vad_model_path,
             steer_word_stride: 3,
@@ -1706,6 +1711,18 @@ mod tests {
         voice.cohere_vietnamese = true;
         let loaded: VoiceConfig = serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
         assert!(loaded.cohere_vietnamese);
+    }
+
+    #[test]
+    fn cohere_korean_is_opt_in_and_persists() {
+        let mut saved = serde_json::to_value(VoiceConfig::default()).unwrap();
+        assert_eq!(saved["cohere_korean"], false);
+        saved.as_object_mut().unwrap().remove("cohere_korean");
+        let mut voice: VoiceConfig = serde_json::from_value(saved).unwrap();
+        assert!(!voice.cohere_korean);
+        voice.cohere_korean = true;
+        let loaded: VoiceConfig = serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
+        assert!(loaded.cohere_korean);
     }
 
     #[test]
