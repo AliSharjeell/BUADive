@@ -58,14 +58,36 @@ impl McpClient {
             Self::Codex => return None,
             Self::Antigravity => home.join(".gemini").join("antigravity").join("mcp_config.json"),
             Self::Cursor => home.join(".cursor").join("mcp.json"),
-            Self::OpenCode => home.join(".config").join("opencode").join("mcp.json"),
+            Self::OpenCode => opencode_config_in(&home.join(".config").join("opencode")),
         })
+    }
+
+    /// Where the `buadive` entry goes in the client's config, and what it holds.
+    fn mcp_entry(self, exe_path: &Path) -> (&'static [&'static str], Value) {
+        let exe = exe_path.to_string_lossy();
+        match self {
+            // OpenCode lists servers under `mcp.servers` and takes the command and its arguments as one array.
+            Self::OpenCode => (&["mcp", "servers"], json!({"type": "local", "command": [exe, "mcp"]})),
+            _ => (&["mcpServers"], json!({"command": exe, "args": ["mcp"]})),
+        }
     }
 }
 
-/// Inserts or updates `mcpServers.buadive` inside a client JSON config file cleanly
+/// OpenCode reads `opencode.json` or `opencode.jsonc` in its config folder. Like
+/// `opencode mcp add --global`, this edits the first of them that exists.
+fn opencode_config_in(dir: &Path) -> PathBuf {
+    let jsonc = dir.join("opencode.jsonc");
+    let json = dir.join("opencode.json");
+    if !json.is_file() && jsonc.is_file() {
+        jsonc
+    } else {
+        json
+    }
+}
+
+/// Inserts or updates the `buadive` server inside a client JSON config file cleanly
 /// (strips any UTF-8 BOM, preserves all existing keys, writes atomically via temp file + rename).
-pub fn upsert_mcp_config(path: &Path, exe_path: &Path, dry_run: bool) -> Result<String> {
+pub fn upsert_mcp_config(client: McpClient, path: &Path, exe_path: &Path, dry_run: bool) -> Result<String> {
     let mut root: Value = if path.is_file() {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("Could not read {}", path.display()))?;
@@ -80,23 +102,21 @@ pub fn upsert_mcp_config(path: &Path, exe_path: &Path, dry_run: bool) -> Result<
         json!({})
     };
 
-    let obj = root
+    let (servers_key, entry) = client.mcp_entry(exe_path);
+    let mut servers = root
         .as_object_mut()
         .ok_or_else(|| anyhow!("Config {} must contain a JSON object at top level", path.display()))?;
-    let servers = obj
-        .entry("mcpServers".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let servers_obj = servers
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("'mcpServers' in {} is not a JSON object", path.display()))?;
-
-    servers_obj.insert(
-        "buadive".to_string(),
-        json!({
-            "command": exe_path.to_string_lossy(),
-            "args": ["mcp"]
-        }),
-    );
+    for (depth, key) in servers_key.iter().enumerate() {
+        servers = servers
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| {
+                let key = servers_key[..=depth].join(".");
+                anyhow!("'{key}' in {} is not a JSON object", path.display())
+            })?;
+    }
+    servers.insert("buadive".to_string(), entry);
 
     let formatted = serde_json::to_string_pretty(&root)?;
     if !dry_run {
@@ -182,7 +202,7 @@ pub fn run_connect(client_arg: &str, dry_run: bool) -> Result<()> {
             }
             continue;
         };
-        let preview = upsert_mcp_config(&cfg_path, &exe, dry_run)?;
+        let preview = upsert_mcp_config(client, &cfg_path, &exe, dry_run)?;
         if dry_run {
             println!(
                 "[dry-run] Would register BUA Dive MCP in {} ({}):\n{}\n",
@@ -252,13 +272,13 @@ mod tests {
 
         let exe = PathBuf::from(r"C:\Program Files\BUA Dive\buadive.exe");
         // Dry-run leaves disk untouched
-        let dry = upsert_mcp_config(&cfg, &exe, true).unwrap();
+        let dry = upsert_mcp_config(McpClient::Cursor, &cfg, &exe, true).unwrap();
         assert!(dry.contains("\"buadive\""));
         let disk_before = std::fs::read_to_string(&cfg).unwrap();
         assert!(!disk_before.contains("\"buadive\""));
 
         // Real write updates atomically and preserves `theme` and `other`
-        upsert_mcp_config(&cfg, &exe, false).unwrap();
+        upsert_mcp_config(McpClient::Cursor, &cfg, &exe, false).unwrap();
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(written["theme"], "dark");
@@ -266,5 +286,47 @@ mod tests {
         assert_eq!(written["mcpServers"]["buadive"]["args"], json!(["mcp"]));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opencode_gets_a_local_server_under_mcp_servers_in_opencode_json() {
+        let home = std::env::temp_dir().join(format!("bua-connect-opencode-{}", std::process::id()));
+        let dir = home.join(".config").join("opencode");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = PathBuf::from(r"C:\Program Files\BUA Dive\buadive.exe");
+
+        // Nothing there yet: a new opencode.json.
+        assert_eq!(McpClient::OpenCode.json_config_in(&home).unwrap(), dir.join("opencode.json"));
+
+        // Only opencode.jsonc (what `opencode mcp add` creates): edit it, keep the rest.
+        let jsonc = dir.join("opencode.jsonc");
+        std::fs::write(
+            &jsonc,
+            r#"{"$schema":"https://opencode.ai/config.json","model":"x/y","mcp":{"servers":{"other":{"type":"remote","url":"https://mcp.example.com/mcp"}}}}"#,
+        )
+        .unwrap();
+        let cfg = McpClient::OpenCode.json_config_in(&home).unwrap();
+        assert_eq!(cfg, jsonc);
+        upsert_mcp_config(McpClient::OpenCode, &cfg, &exe, false).unwrap();
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&jsonc).unwrap()).unwrap();
+        assert_eq!(written["model"], "x/y");
+        assert_eq!(written["mcp"]["servers"]["other"]["type"], "remote");
+        assert_eq!(
+            written["mcp"]["servers"]["buadive"],
+            json!({"type": "local", "command": [exe.to_string_lossy(), "mcp"]})
+        );
+        assert!(written.get("mcpServers").is_none());
+
+        // Both files: opencode.json comes first, as for `opencode mcp add --global`.
+        std::fs::write(dir.join("opencode.json"), "{}").unwrap();
+        assert_eq!(McpClient::OpenCode.json_config_in(&home).unwrap(), dir.join("opencode.json"));
+
+        // A non-object `mcp` is left alone.
+        std::fs::write(dir.join("opencode.json"), r#"{"mcp":[]}"#).unwrap();
+        let err = upsert_mcp_config(McpClient::OpenCode, &dir.join("opencode.json"), &exe, false).unwrap_err();
+        assert!(err.to_string().contains("'mcp' in"), "{err}");
+
+        let _ = std::fs::remove_dir_all(home);
     }
 }
