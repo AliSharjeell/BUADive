@@ -558,9 +558,15 @@ impl AgentHarness {
     ) -> crate::resolve::Resolved {
         use crate::resolve::Resolved;
         let deadline = Instant::now() + Duration::from_millis(2_500);
+        // A screen that has held still this long has arrived: waiting longer shows nothing more.
+        let mut still_since = Instant::now();
         loop {
             let found = last_snap.as_ref().map_or(Resolved::Missing, |snap| crate::resolve::resolve(snap, wanted));
-            if found != Resolved::Missing || Instant::now() >= deadline || self.hub.is_cancelled() {
+            if found != Resolved::Missing
+                || Instant::now() >= deadline
+                || still_since.elapsed() >= Duration::from_millis(1_200)
+                || self.hub.is_cancelled()
+            {
                 return found;
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -569,6 +575,9 @@ impl AgentHarness {
                 None => self.executor.uia.snapshot_foreground(160).await,
             };
             if let Ok(snap) = fresh {
+                if last_snap.as_ref().is_none_or(|seen| crate::settle::has_other_controls(seen, &snap)) {
+                    still_since = Instant::now();
+                }
                 *last_snap = Some(snap);
             }
         }
@@ -3262,10 +3271,13 @@ impl AgentHarness {
                 tail_dom_block.push_str("\nCURRENT SCREEN UIA DOM:\n");
                 tail_dom_block.push_str(&snap.to_compact_prompt(if progress.replan_used { 240 } else { VIEW_NODES }));
             }
+            // Said after the screen listing, so the last thing read is how to answer it. A model
+            // that ended on the listing acted on it without reading the page further.
+            let mut closing = String::new();
             if cfg.realtime_mode || cfg.reasoning_effort == buadive_core::ReasoningEffort::None {
-                turn_prompt.push_str("\n[REAL-TIME FAST PATH]: Keep reasoning near zero and emit {\"steps\":[...]} immediately. Do not add precautionary wait or snippet/screenshot calls after routine typing or keypresses; batch only deterministic actions. For continuously moving scenes, make the shortest grounded input sequence then request a fresh frame immediately. Avoid settling waits and blind moves across unpredictable changes. Preserve explicit timing constraints. Keep the current live session intact. Never reload, reset or restart a timed activity unless the user explicitly requests it. Use only the allowed controls.");
+                closing.push_str("\n[REAL-TIME FAST PATH]: Keep reasoning near zero and emit {\"steps\":[...]} immediately. Do not add precautionary wait or snippet/screenshot calls after routine typing or keypresses; batch only deterministic actions. For continuously moving scenes, make the shortest grounded input sequence then request a fresh frame immediately. Avoid settling waits and blind moves across unpredictable changes. Preserve explicit timing constraints. Keep the current live session intact. Never reload, reset or restart a timed activity unless the user explicitly requests it. Use only the allowed controls.");
             }
-            turn_prompt.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
+            closing.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
 
             // Dive 5 Phase D5.2b — Tier 0.5 Local Sub-1B CPU Reflex Bridge (`Dive-Reflex-0.6B`).
             // Strictly gated by `reflex_guard`: pre-bypasses complex/conversational/self-window
@@ -3755,9 +3767,10 @@ impl AgentHarness {
                 chat.merge(self, &mut transcript, &mut prior_history, &mut total_history_turns, &mut turn_prompt);
                 chat.observe(&transcript);
             }
-            // The screen listing goes last: history drops everything from it on.
+            // The screen listing goes after everything history should keep: it drops the rest.
             if !reviewing_paint {
                 turn_prompt.push_str(&tail_dom_block);
+                turn_prompt.push_str(&closing);
             }
             let req = TurnRequest {
                 system_prompt: if native_form {
@@ -5426,6 +5439,9 @@ impl AgentHarness {
                                 let next_needs_dom = next.args.get("id").is_some()
                                     || next.args.get("one_of").is_some()
                                     || next.args.get("name").is_some()
+                                    // Matched against the screen this step leads to, so read that
+                                    // one: the old screen may hold a control of the same name.
+                                    || next.args.get("find").is_some()
                                     || matches!(next.tool.as_str(), "screenshot" | "snippet" | "read_page");
                                 next_needs_dom || curr_navigates
                             }

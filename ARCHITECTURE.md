@@ -41,9 +41,11 @@ for the next actions, checks them, performs them and looks again.
 
    A step can name a control it has not seen, `click {"find": "Reply on Dana's message"}`.
    `resolve.rs` matches the label, role, ordinal and row text against the screen the step
-   runs on, waiting up to 2.5 s for it to arrive, before consent sees the control. Several
-   matches or none stop the batch and go back to the planner. So one reply can carry steps
-   for screens it has not seen.
+   runs on, before consent sees the control. The step before it is observed first, so a
+   control of the same name on the old screen is not taken for it. A screen still arriving
+   gets up to 2.5 s, and no more once it has held still for 1.2 s. Several matches or none
+   stop the batch and go back to the planner. So one reply can carry steps for screens it
+   has not seen.
 6. `executor.rs` performs the tool, waits for the screen to settle (`settle.rs`),
    and returns what changed. When a batch ends on a button or link and the same controls
    are still showing, the harness gives the next screen up to 600 ms to arrive, so the planner
