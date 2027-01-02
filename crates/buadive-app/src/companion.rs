@@ -1186,12 +1186,9 @@ impl CompanionState {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.installing.is_some() { return; }
         let model = self.speech_model;
-        let dll_path = std::path::Path::new(&self.cfg_snapshot.voice.transcribe_dll_path);
-        let vad_path = std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path);
         let current_runtime = self.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
             || self.voice_ui.backend_label.contains("0.6.");
-        let runtime_ready = dll_path.is_file()
-            && vad_path.is_file()
+        let runtime_ready = crate::install::runtime_ready(&self.cfg_snapshot.voice)
             && (current_runtime || !matches!(model, SpeechModel::Cohere2Nano | SpeechModel::GigaAmMultilingual));
         self.installing = Some(0);
         self.setup_error = None;
@@ -2465,6 +2462,19 @@ fn apply_window_icon_from_exe() {
     }
 }
 
+#[cfg(windows)]
+fn windows_supports_acrylic_gpu() -> bool {
+    let cpu_only = std::env::var("RUNE_CPU_FIRST")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("only"));
+    if cpu_only {
+        return false;
+    }
+    let instance = rune::gpu::Instance::new(
+        rune::gpu::InstanceDescriptor::new_without_display_handle(),
+    );
+    rune::gpu::pick::pick_quiet_with_requirement(&instance, None, true, true).is_ok()
+}
+
 /// Launches the pure-Rust GPU-rendered Rune Companion App window.
 pub fn run_rune_companion(deps: Arc<AppDeps>) {
     // Rune's default fast exit ends the process via TerminateProcess/_exit without returning
@@ -2489,8 +2499,18 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         .on_key_capture(handle_key_capture)
         .on_close_request(handle_close_request);
     // Keep the workspace opaque. Only the sidebar reveals the system surface.
+    // On Windows systems without a qualifying hardware DX12 GPU (such as older pre-DX12 GPUs,
+    // Basic Display Adapter, or headless VMs), skip transparent Acrylic so Rune stays on its
+    // opaque CPU renderer instead of hitting repeated DX12/WARP surface loss (#217).
     #[cfg(windows)]
-    let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Acrylic);
+    let app = if windows_supports_acrylic_gpu() {
+        app.transparent(true).window_backdrop(rune::WindowBackdrop::Acrylic)
+    } else {
+        tracing::info!(
+            "No qualifying hardware DX12 GPU detected (or RUNE_CPU_FIRST=only); using opaque window"
+        );
+        app
+    };
     #[cfg(target_os = "linux")]
     let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Blur);
     #[cfg(target_os = "macos")]
@@ -4481,5 +4501,21 @@ mod tests {
         state.model_edit = TextEdit::new("my-custom-codex-model");
         state.set_providers(list);
         assert_eq!(state.cfg_snapshot.model, "my-custom-codex-model");
+    }
+
+    #[test]
+    fn voice_settings_surface_runtime_error_until_voice_is_ready() {
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 1;
+        state.voice_ui.ready = false;
+        state.voice_ui.last_error = Some("Failed to load speech library: wrong architecture".into());
+        let mut rt = preview_runtime(state, (1140., 1180.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("voice-last-error").is_some());
+
+        rt.update(|s, _| s.voice_ui.ready = true);
+        rt.frame(0.3);
+        assert!(rt.find("voice-last-error").is_none());
     }
 }

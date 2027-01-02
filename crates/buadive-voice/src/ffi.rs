@@ -9,8 +9,14 @@ pub const TRANSCRIBE_ERR_OUTPUT_REPETITION: c_int = 19;
 pub const TRANSCRIBE_BACKEND_AUTO: c_int = 0;
 pub const TRANSCRIBE_BACKEND_CPU: c_int = 1;
 pub const TRANSCRIBE_BACKEND_VULKAN: c_int = 3;
-/// macOS has Metal instead of Vulkan. The engine picks it by itself.
-const GPU_BACKEND: c_int = if cfg!(target_os = "macos") { TRANSCRIBE_BACKEND_AUTO } else { TRANSCRIBE_BACKEND_VULKAN };
+/// Apple Silicon uses Metal via AUTO; Intel macOS wheels ship CPU ggml without Metal.
+const GPU_BACKEND: c_int = if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    TRANSCRIBE_BACKEND_CPU
+} else if cfg!(target_os = "macos") {
+    TRANSCRIBE_BACKEND_AUTO
+} else {
+    TRANSCRIBE_BACKEND_VULKAN
+};
 
 pub const TRANSCRIBE_ABI_MODEL_LOAD_PARAMS: c_int = 0;
 pub const TRANSCRIBE_ABI_SESSION_PARAMS: c_int = 1;
