@@ -431,25 +431,48 @@ pub fn draw_text(
     baseline_y: i32,
     rgb: (u8, u8, u8),
 ) {
-    let w = pixmap.width() as i32;
-    let h = pixmap.height() as i32;
-    let data = pixmap.data_mut();
     layout(font, text, px, |face, glyph, x, y| {
-        let (metrics, bitmap) = face.rasterize_indexed(glyph, px);
-        let gx0 = start_x + x.round() as i32 + metrics.xmin;
-        let gy0 = baseline_y - y.round() as i32 - metrics.height as i32 - metrics.ymin;
+        GlyphBitmap::new(face, glyph, px, x, y).paint(pixmap, start_x, baseline_y, rgb);
+    });
+}
 
-        for row in 0..metrics.height {
+struct GlyphBitmap {
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+    bitmap: Vec<u8>,
+}
+
+impl GlyphBitmap {
+    fn new(face: &Font, glyph: u16, px: f32, x: f32, y: f32) -> Self {
+        let (metrics, bitmap) = face.rasterize_indexed(glyph, px);
+        Self {
+            x: x.round() as i32 + metrics.xmin,
+            y: -y.round() as i32 - metrics.height as i32 - metrics.ymin,
+            width: metrics.width,
+            height: metrics.height,
+            bitmap,
+        }
+    }
+
+    fn paint(&self, pixmap: &mut Pixmap, x: i32, y: i32, rgb: (u8, u8, u8)) {
+        let w = pixmap.width() as i32;
+        let h = pixmap.height() as i32;
+        let data = pixmap.data_mut();
+        let gx0 = x + self.x;
+        let gy0 = y + self.y;
+        for row in 0..self.height {
             let dy = gy0 + row as i32;
             if dy < 0 || dy >= h {
                 continue;
             }
-            for col in 0..metrics.width {
+            for col in 0..self.width {
                 let dx = gx0 + col as i32;
                 if dx < 0 || dx >= w {
                     continue;
                 }
-                let cov = bitmap[row * metrics.width + col];
+                let cov = self.bitmap[row * self.width + col];
                 if cov == 0 {
                     continue;
                 }
@@ -462,7 +485,7 @@ pub fn draw_text(
                 data[idx + 3] = (sa * 255.0 + data[idx + 3] as f32 * inv).min(255.0) as u8;
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
@@ -666,21 +689,62 @@ mod tests {
     }
 }
 
+// Retain only one caption word. Even zero-advance marks can form an
+// arbitrarily long word, so bound both bitmap storage and glyph count.
+#[cfg(unix)]
+fn outline_glyphs(font: &Font, text: &str, px: f32) -> Option<Vec<GlyphBitmap>> {
+    const MAX_GLYPHS: usize = 128;
+    const MAX_BYTES: usize = 128 * 1024;
+    let count = text.chars().take(MAX_GLYPHS + 1).count();
+    if count > MAX_GLYPHS {
+        return None;
+    }
+    let mut glyphs = Vec::with_capacity(count);
+    let mut bytes = 0;
+    let mut overflow = false;
+    layout(font, text, px, |face, glyph, x, y| {
+        if overflow || glyphs.len() == MAX_GLYPHS {
+            overflow = true;
+            return;
+        }
+        let glyph = GlyphBitmap::new(face, glyph, px, x, y);
+        bytes += glyph.bitmap.capacity();
+        if bytes > MAX_BYTES {
+            overflow = true;
+            return;
+        }
+        glyphs.push(glyph);
+    });
+    (!overflow).then_some(glyphs)
+}
+
 /// Text for any background: a contrasting outline keeps it readable without a box behind it.
 /// Position and size are in points.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_outlined(pixmap: &mut Pixmap, font: &Font, text: &str, px: f32, scale: f32, x: f32, baseline: f32, face: (u8, u8, u8), edge: (u8, u8, u8)) {
     let (x, y) = ((x * scale) as i32, (baseline * scale) as i32);
+    let px = px * scale;
+    let glyphs = outline_glyphs(font, text, px);
+    // Keep pass order unchanged: overlapping coverage rounds after each blend.
+    let mut paint = |x, y, color| {
+        if let Some(glyphs) = &glyphs {
+            for glyph in glyphs {
+                glyph.paint(pixmap, x, y, color);
+            }
+        } else {
+            draw_text(pixmap, font, text, px, x, y, color);
+        }
+    };
     let radius = (1.6 * scale).round() as i32;
     for dy in -radius..=radius {
         for dx in -radius..=radius {
             if (dx, dy) != (0, 0) && dx * dx + dy * dy <= radius * radius + 1 {
-                draw_text(pixmap, font, text, px * scale, x + dx, y + dy, edge);
+                paint(x + dx, y + dy, edge);
             }
         }
     }
-    draw_text(pixmap, font, text, px * scale, x, y, face);
+    paint(x, y, face);
 }
 
 #[cfg(unix)]
@@ -693,4 +757,35 @@ fn outlined_text_has_a_light_face_and_dark_edge_but_no_box() {
     assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() < 30));
     let clear = pixels.iter().filter(|p| p.alpha() == 0).count();
     assert!(clear * 2 > pixels.len(), "only the letters should be drawn");
+}
+
+#[cfg(unix)]
+#[test]
+fn outline_reuse_matches_separate_passes_including_clipping_and_fallback() {
+    let font = inter(true).unwrap();
+    let long = "a".repeat(129);
+    assert!(outline_glyphs(font, "Save", 36.).is_some());
+    assert!(outline_glyphs(font, &long, 36.).is_none());
+    assert!(outline_glyphs(font, &"W".repeat(64), 96.).is_none());
+    let edge = (14, 14, 16);
+    let face = (248, 249, 250);
+    for text in ["AVe\u{301}", "다한글", "שלום", "مرحبا", "", &long] {
+        for scale in [1., 1.5, 2.] {
+            let mut expected = Pixmap::new(96, 58).unwrap();
+            expected.fill(tiny_skia::Color::from_rgba8(35, 54, 78, 180));
+            let mut actual = expected.clone();
+            draw_outlined(&mut actual, font, text, 18., scale, -1.5, 19., face, edge);
+            let (x, y) = ((-1.5 * scale) as i32, (19. * scale) as i32);
+            let r = (1.6 * scale).round() as i32;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if (dx, dy) != (0, 0) && dx * dx + dy * dy <= r * r + 1 {
+                        draw_text(&mut expected, font, text, 18. * scale, x + dx, y + dy, edge);
+                    }
+                }
+            }
+            draw_text(&mut expected, font, text, 18. * scale, x, y, face);
+            assert!(actual.data() == expected.data(), "{text} at {scale}x");
+        }
+    }
 }
