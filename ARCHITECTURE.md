@@ -89,6 +89,14 @@ is its local eyes:
 - Local reflex and stream reflex (the latter in shadow mode only, via
   `BUADIVE_STREAM_SHADOW`).
 
+### Speech models
+
+The built-in models are pinned downloads (`install.rs`), and how each is decoded follows
+from its file name (`SttModelFamily` in `buadive-voice/src/ffi.rs`). A model added from a
+Hugging Face link (`install/custom.rs`) has no known name: it is decoded in windows, and
+its languages and limits come from what the speech runtime reports about it. It is kept in
+config, and is only saved once the runtime has loaded it.
+
 ## Memory and the session
 
 Two layers, both in `%APPDATA%\BUADive-Computer\memory\`.

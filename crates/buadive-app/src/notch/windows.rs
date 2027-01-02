@@ -569,6 +569,33 @@ unsafe extern "system" fn notch_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_KEYDOWN => {
+            let control = unsafe { GetAsyncKeyState(0x11) < 0 };
+            let shift = unsafe { GetAsyncKeyState(0x10) < 0 };
+            let alt = unsafe { GetAsyncKeyState(0x12) < 0 };
+            let key = match wparam.0 as u32 {
+                0x25 => Some(DraftKey::Left),
+                0x27 => Some(DraftKey::Right),
+                0x24 => Some(DraftKey::Home),
+                0x23 => Some(DraftKey::End),
+                0x08 => Some(DraftKey::Backspace),
+                0x2E if control && !alt => Some(DraftKey::Delete),
+                0x2E if shift && !alt => Some(DraftKey::Cut),
+                0x2E => Some(DraftKey::Delete),
+                0x41 if control && !alt => Some(DraftKey::SelectAll),
+                0x43 if control && !alt => Some(DraftKey::Copy),
+                0x56 if control && !alt => Some(DraftKey::Paste),
+                0x58 if control && !alt => Some(DraftKey::Cut),
+                0x2D if control && !alt => Some(DraftKey::Copy),
+                0x2D if shift && !alt => Some(DraftKey::Paste),
+                _ => None,
+            };
+            if key.is_some_and(|key| handle_notch_key(hwnd, key, control && !alt, shift)) {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         WM_KILLFOCUS => {
             handle_notch_kill_focus(hwnd);
             LRESULT(0)

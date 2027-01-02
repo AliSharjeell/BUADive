@@ -16,8 +16,10 @@ pub const TRANSCRIBE_ABI_MODEL_LOAD_PARAMS: c_int = 0;
 pub const TRANSCRIBE_ABI_SESSION_PARAMS: c_int = 1;
 pub const TRANSCRIBE_ABI_RUN_PARAMS: c_int = 2;
 pub const TRANSCRIBE_ABI_STREAM_PARAMS: c_int = 3;
+pub const TRANSCRIBE_ABI_CAPABILITIES: c_int = 4;
 pub const TRANSCRIBE_ABI_STREAM_UPDATE: c_int = 9;
 pub const TRANSCRIBE_ABI_STREAM_TEXT: c_int = 10;
+pub const TRANSCRIBE_ROLE_ASR: u32 = 1;
 
 pub const TRANSCRIBE_EXT_KIND_MOONSHINE_STREAMING_STREAM: u32 = 1414746957;
 pub const TRANSCRIBE_EXT_KIND_PARAKEET_STREAM: u32 = 1414744912;
@@ -108,6 +110,36 @@ pub struct TranscribeStreamUpdate {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct TranscribeCapabilities {
+    pub struct_size: u64,
+    pub native_sample_rate: i32,
+    pub n_languages: c_int,
+    pub languages: *const *const c_char,
+    pub max_timestamp_kind: c_int,
+    pub supports_language_detect: bool,
+    pub supports_translate: bool,
+    pub supports_streaming: bool,
+    pub supports_spec_decode: bool,
+    pub max_audio_ms: i64,
+    pub n_translate_target_languages: c_int,
+    pub translate_target_languages: *const *const c_char,
+}
+
+/// What the speech runtime reports about the loaded model. Filled from transcribe.cpp's model
+/// introspection API when the installed DLL exposes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub arch: String,
+    pub variant: String,
+    pub name: String,
+    pub languages: Vec<String>,
+    pub supports_language_detect: bool,
+    pub supports_streaming: bool,
+    pub max_audio_ms: i64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct TranscribeStreamText {
     pub struct_size: u64,
     pub full_text: *const c_char,
@@ -161,6 +193,12 @@ type FnStreamFinalize =
 type FnStreamGetText =
     unsafe extern "C" fn(*mut c_void, *mut TranscribeStreamText) -> c_int;
 type FnStreamReset = unsafe extern "C" fn(*mut c_void);
+type FnGetModel = unsafe extern "C" fn(*const c_void) -> *const c_void;
+type FnModelString = unsafe extern "C" fn(*const c_void) -> *const c_char;
+type FnModelMeta = unsafe extern "C" fn(*const c_void, *const c_char) -> *const c_char;
+type FnCapsInit = unsafe extern "C" fn(*mut TranscribeCapabilities);
+type FnModelCaps =
+    unsafe extern "C" fn(*const c_void, *mut TranscribeCapabilities) -> c_int;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SttModelFamily {
@@ -179,6 +217,9 @@ enum SttModelFamily {
     WhisperHebrew,
     TinyAsr,
     Generic,
+    /// A model added from a Hugging Face link. Decoding strategy and language come from the
+    /// runtime's model introspection and the user's saved language, not from the file name.
+    Custom,
 }
 
 impl SttModelFamily {
@@ -195,7 +236,7 @@ impl SttModelFamily {
             // limit or finalization decode the clause once, before any preview.
             Self::WhisperSindhi => self.max_window_len(),
             // Below about a second Qwen3 turns Indonesian speech into unrelated words.
-            Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperHebrew => 16_000,
+            Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperHebrew | Self::Custom => 16_000,
             _ => 0,
         }
     }
@@ -204,7 +245,7 @@ impl SttModelFamily {
     fn is_windowed(self) -> bool {
         matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra
             | Self::GigaAm | Self::GigaAmMultilingual | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperHebrew
-            | Self::TinyAsr)
+            | Self::TinyAsr | Self::Custom)
     }
 
     /// Moonshine is English-only and GigaAM v4 detects its two languages itself. Both reject a language tag.
@@ -223,15 +264,17 @@ impl SttModelFamily {
             Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
             Self::GigaAmMultilingual if romanian => Some(c"ro"),
             Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra | Self::GigaAm
-            | Self::GigaAmMultilingual | Self::Qwen3Asr | Self::TinyAsr => None,
+            | Self::GigaAmMultilingual | Self::Qwen3Asr | Self::TinyAsr | Self::Custom => None,
             Self::ParakeetNemotron | Self::Generic => Some(c"en"),
         }
     }
 
     /// When output starts looping, the engine drops the repeats and keeps the text before them.
     /// Qwen3 does this now and then on real speech, and losing the whole window would be worse.
+    /// Custom models get the same salvage path because a lost window is worse than a trimmed one.
     fn has_transcript(self, status: c_int) -> bool {
-        status == TRANSCRIBE_OK || (self == Self::Qwen3Asr && status == TRANSCRIBE_ERR_OUTPUT_REPETITION)
+        status == TRANSCRIBE_OK
+            || (matches!(self, Self::Qwen3Asr | Self::Custom) && status == TRANSCRIBE_ERR_OUTPUT_REPETITION)
     }
 
     /// Longest window to decode in one go. Qwen3 needs over a second for 12 s of audio even on a fast CPU.
@@ -279,7 +322,7 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if matches!(self, Self::ParakeetUltra | Self::GigaAmMultilingual | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperHebrew | Self::TinyAsr) || self.uses_cohere_tail() {
+        if matches!(self, Self::ParakeetUltra | Self::GigaAmMultilingual | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperHebrew | Self::TinyAsr | Self::Custom) || self.uses_cohere_tail() {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -490,6 +533,9 @@ pub struct TranscribeEngine {
     model_label: String,
     stream_active: bool,
     moonshine_window: MoonshineWindowedStream,
+    model_info: Option<ModelInfo>,
+    custom_language: Option<CString>,
+    custom_max_window: usize,
 }
 
 enum Backend {
@@ -522,11 +568,96 @@ struct Native {
 // TranscribeEngine owns its session pointer exclusively and is accessed from a single voice worker thread.
 unsafe impl Send for TranscribeEngine {}
 
+fn custom_window_len(max_audio_ms: i64) -> usize {
+    let window = if max_audio_ms > 0 {
+        (max_audio_ms as u64).saturating_mul(16).min(usize::MAX as u64) as usize
+    } else {
+        192_000
+    };
+    window.clamp(16_000, 192_000)
+}
+
+fn is_custom_model_path(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("custom-models"))
+}
+
+unsafe fn read_c_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().to_string()
+    }
+}
+
+unsafe fn read_model_info(
+    session: *mut c_void,
+    fn_get_model: Option<FnGetModel>,
+    fn_model_arch: Option<FnModelString>,
+    fn_model_variant: Option<FnModelString>,
+    fn_model_meta: Option<FnModelMeta>,
+    fn_caps_init: Option<FnCapsInit>,
+    fn_model_caps: Option<FnModelCaps>,
+) -> Option<ModelInfo> {
+    let get_model = fn_get_model?;
+    let model = unsafe { get_model(session) };
+    if model.is_null() {
+        return None;
+    }
+    let mut info = ModelInfo::default();
+    if let Some(f) = fn_model_arch {
+        info.arch = unsafe { read_c_string(f(model)) };
+    }
+    if let Some(f) = fn_model_variant {
+        info.variant = unsafe { read_c_string(f(model)) };
+    }
+    if let Some(f) = fn_model_meta {
+        if let Ok(key) = CString::new("general.name") {
+            info.name = unsafe { read_c_string(f(model, key.as_ptr())) };
+        }
+    }
+    if let (Some(init), Some(caps_fn)) = (fn_caps_init, fn_model_caps) {
+        unsafe {
+            let mut caps: TranscribeCapabilities = std::mem::zeroed();
+            init(&mut caps);
+            if caps_fn(model, &mut caps) == TRANSCRIBE_OK {
+                if !caps.languages.is_null() && caps.n_languages > 0 {
+                    let langs = std::slice::from_raw_parts(caps.languages, caps.n_languages as usize);
+                    info.languages = langs
+                        .iter()
+                        .filter_map(|ptr| {
+                            let code = read_c_string(*ptr);
+                            (!code.is_empty()).then_some(code)
+                        })
+                        .collect();
+                }
+                info.supports_language_detect = caps.supports_language_detect;
+                info.supports_streaming = caps.supports_streaming;
+                info.max_audio_ms = caps.max_audio_ms;
+            }
+        }
+    }
+    Some(info)
+}
+
 impl TranscribeEngine {
     pub fn load_for_voice(cfg: &buadive_core::VoiceConfig) -> Result<Self> {
         let model = Path::new(&cfg.stt_model_path);
-        let mut engine = if crate::tiny_asr::language_of(model).is_some() {
-            Self::load_tiny_asr(model, Path::new(&cfg.vad_model_path), cfg.n_threads)?
+        let vad = Path::new(&cfg.vad_model_path);
+        let custom = cfg.active_custom_speech_model();
+        let custom_path = custom.is_some() || is_custom_model_path(model);
+        let mut engine = if custom_path {
+            let language = custom.and_then(|m| m.resolved_language()).map(str::to_owned);
+            Self::load_custom(
+                Path::new(&cfg.transcribe_dll_path),
+                vad,
+                model,
+                cfg.n_threads,
+                cfg.use_vulkan,
+                language.as_deref(),
+            )?
+        } else if crate::tiny_asr::language_of(model).is_some() {
+            Self::load_tiny_asr(model, vad, cfg.n_threads)?
         } else {
             Self::load(Path::new(&cfg.transcribe_dll_path), model, cfg.n_threads, cfg.use_vulkan)?
         };
@@ -537,11 +668,46 @@ impl TranscribeEngine {
 
     fn load_tiny_asr(model_path: &Path, vad_path: &Path, n_threads: i32) -> Result<Self> {
         let tiny = crate::tiny_asr::TinyAsr::load(model_path, vad_path, n_threads)?;
-        Ok(Self::new(Backend::TinyAsr(Box::new(tiny)), model_path))
+        Ok(Self::new(Backend::TinyAsr(Box::new(tiny)), model_path, None, false, None))
     }
 
-    fn new(backend: Backend, model_path: &Path) -> Self {
-        let (model_family, model_label) = detect_model_family_and_label(model_path);
+    fn new(
+        backend: Backend,
+        model_path: &Path,
+        model_info: Option<ModelInfo>,
+        custom: bool,
+        language: Option<&str>,
+    ) -> Self {
+        let (model_family, model_label) = if custom {
+            let label = model_info
+                .as_ref()
+                .map(|info| info.name.trim())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    model_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Custom STT")
+                        .to_string()
+                });
+            let family = if matches!(&backend, Backend::TinyAsr(_)) {
+                SttModelFamily::TinyAsr
+            } else {
+                SttModelFamily::Custom
+            };
+            (family, label)
+        } else {
+            detect_model_family_and_label(model_path)
+        };
+        let custom_language = language
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .and_then(|l| CString::new(l).ok());
+        let custom_max_window = model_info
+            .as_ref()
+            .map(|info| custom_window_len(info.max_audio_ms))
+            .unwrap_or(192_000);
         Self {
             backend,
             model_family,
@@ -550,6 +716,9 @@ impl TranscribeEngine {
             model_label,
             stream_active: false,
             moonshine_window: MoonshineWindowedStream::default(),
+            model_info,
+            custom_language,
+            custom_max_window,
         }
     }
 
@@ -560,13 +729,13 @@ impl TranscribeEngine {
         }
         let (family, _) = detect_model_family_and_label(model_path);
         if !use_vulkan && family.prefers_gpu() && dll_path.is_file() && model_path.is_file() {
-            match Self::load_on(dll_path, model_path, n_threads, GPU_BACKEND).and_then(Self::warmed_up) {
+            match Self::load_on(dll_path, model_path, n_threads, GPU_BACKEND, false, None).and_then(Self::warmed_up) {
                 Ok(engine) => return Ok(engine),
                 Err(e) => tracing::warn!("Speech model can't use the GPU, using the CPU: {e:#}"),
             }
         }
         let backend = if use_vulkan { TRANSCRIBE_BACKEND_VULKAN } else { TRANSCRIBE_BACKEND_CPU };
-        Self::load_on(dll_path, model_path, n_threads, backend)
+        Self::load_on(dll_path, model_path, n_threads, backend, false, None)
     }
 
     /// The first GPU run compiles shaders for a few seconds. Do it while loading, not on the first command.
@@ -575,7 +744,58 @@ impl TranscribeEngine {
         Ok(self)
     }
 
-    fn load_on(dll_path: &Path, model_path: &Path, n_threads: i32, backend: c_int) -> Result<Self> {
+    /// Loads a model the user added from Hugging Face. GGUF models use the generic windowed
+    /// strategy in transcribe.cpp; TinyASR .tzf models decode through the built-in Rust engine.
+    /// The language comes from the saved custom-model entry.
+    pub fn load_custom(
+        dll_path: &Path,
+        vad_path: &Path,
+        model_path: &Path,
+        n_threads: i32,
+        use_vulkan: bool,
+        language: Option<&str>,
+    ) -> Result<Self> {
+        if crate::tiny_asr::is_tzf(model_path) {
+            let (tiny, info) =
+                crate::tiny_asr::TinyAsr::load_custom(model_path, vad_path, n_threads, language)?;
+            return Ok(Self::new(
+                Backend::TinyAsr(Box::new(tiny)),
+                model_path,
+                Some(info),
+                true,
+                language,
+            ));
+        }
+        let backend = if use_vulkan { TRANSCRIBE_BACKEND_VULKAN } else { TRANSCRIBE_BACKEND_CPU };
+        Self::load_on(dll_path, model_path, n_threads, backend, true, language)
+    }
+
+    /// Opens a model with the runtime and returns its reported metadata without keeping it open.
+    pub fn inspect_model(
+        dll_path: &Path,
+        vad_path: &Path,
+        model_path: &Path,
+        n_threads: i32,
+        use_vulkan: bool,
+    ) -> Result<ModelInfo> {
+        if crate::tiny_asr::is_tzf(model_path) {
+            return crate::tiny_asr::TinyAsr::inspect(model_path, vad_path);
+        }
+        let backend = if use_vulkan { TRANSCRIBE_BACKEND_VULKAN } else { TRANSCRIBE_BACKEND_CPU };
+        let engine = Self::load_on(dll_path, model_path, n_threads, backend, true, None)?;
+        engine.model_info.ok_or_else(|| {
+            anyhow!("The installed speech library does not report model information. Update the speech runtime to add custom models.")
+        })
+    }
+
+    fn load_on(
+        dll_path: &Path,
+        model_path: &Path,
+        n_threads: i32,
+        backend: c_int,
+        custom: bool,
+        language: Option<&str>,
+    ) -> Result<Self> {
         if !dll_path.is_file() {
             return Err(anyhow!("Speech library not found at {}", dll_path.display()));
         }
@@ -641,6 +861,22 @@ impl TranscribeEngine {
             let fn_stream_finalize: FnStreamFinalize = *lib.get(b"transcribe_stream_finalize\0")?;
             let fn_stream_get_text: FnStreamGetText = *lib.get(b"transcribe_stream_get_text\0")?;
             let fn_stream_reset: FnStreamReset = *lib.get(b"transcribe_stream_reset\0")?;
+            let fn_get_model: Option<FnGetModel> =
+                lib.get(b"transcribe_get_model\0").ok().map(|sym| *sym);
+            let fn_model_arch: Option<FnModelString> =
+                lib.get(b"transcribe_model_arch_string\0").ok().map(|sym| *sym);
+            let fn_model_variant: Option<FnModelString> =
+                lib.get(b"transcribe_model_variant_string\0").ok().map(|sym| *sym);
+            let fn_model_meta: Option<FnModelMeta> =
+                lib.get(b"transcribe_model_meta_val_str\0").ok().map(|sym| *sym);
+            let fn_caps_init: Option<FnCapsInit> =
+                lib.get(b"transcribe_capabilities_init\0").ok().map(|sym| *sym);
+            let fn_model_caps: Option<FnModelCaps> =
+                lib.get(b"transcribe_model_get_capabilities\0").ok().map(|sym| *sym);
+            let caps_abi_ok = {
+                let native = fn_abi_size(TRANSCRIBE_ABI_CAPABILITIES);
+                native == 0 || native == std::mem::size_of::<TranscribeCapabilities>()
+            };
 
             let dir_c = dll_path
                 .parent()
@@ -676,6 +912,24 @@ impl TranscribeEngine {
                 ));
             }
 
+            if custom && (fn_run.is_none() || fn_full_text.is_none()) {
+                (fn_close)(session);
+                return Err(anyhow!(
+                    "{} has no offline transcription path in this speech library",
+                    model_path.display()
+                ));
+            }
+
+            let model_info = read_model_info(
+                session,
+                fn_get_model,
+                fn_model_arch,
+                fn_model_variant,
+                fn_model_meta,
+                if caps_abi_ok { fn_caps_init } else { None },
+                if caps_abi_ok { fn_model_caps } else { None },
+            );
+
             let native = Native {
                 _lib: lib,
                 session,
@@ -696,7 +950,7 @@ impl TranscribeEngine {
                 fn_stream_get_text,
                 fn_stream_reset,
             };
-            Ok(Self::new(Backend::Native(Box::new(native)), model_path))
+            Ok(Self::new(Backend::Native(Box::new(native)), model_path, model_info, custom, language))
         }
     }
 
@@ -712,11 +966,56 @@ impl TranscribeEngine {
         &self.model_label
     }
 
+    pub fn model_info(&self) -> Option<&ModelInfo> {
+        self.model_info.as_ref()
+    }
+
+    /// Source language currently passed to the model, when one is pinned.
+    pub fn active_language(&self) -> Option<String> {
+        if let Some(language) = &self.custom_language {
+            return Some(language.to_string_lossy().into_owned());
+        }
+        if self.model_family == SttModelFamily::Custom {
+            None
+        } else {
+            self.model_family.language(self.cohere_vietnamese, self.romanian_speech).map(|l| l.to_string_lossy().into_owned())
+        }
+    }
+
+    fn run_language_ptr(&self) -> Option<*const c_char> {
+        if self.model_family == SttModelFamily::Custom {
+            self.custom_language.as_ref().map(|l| l.as_ptr())
+        } else {
+            self.model_family.language(self.cohere_vietnamese, self.romanian_speech).map(|l| l.as_ptr())
+        }
+    }
+
+    fn window_cap(&self) -> usize {
+        if self.model_family == SttModelFamily::Custom {
+            self.custom_max_window
+        } else {
+            self.model_family.max_window_len()
+        }
+    }
+
     /// Fuzzy name matching only knows which English words to leave alone, so it could turn an
     /// Indonesian, Hebrew or Romanian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
         if let Backend::TinyAsr(tiny) = &self.backend {
-            return tiny.language() == "en";
+            return tiny.allows_fuzzy_names();
+        }
+        if self.model_family == SttModelFamily::Custom {
+            let language = self.active_language().unwrap_or_default().to_ascii_lowercase();
+            if !language.is_empty() {
+                return language == "en" || language.starts_with("en-") || language.starts_with("en_");
+            }
+            return self.model_info.as_ref().is_some_and(|info| {
+                !info.languages.is_empty()
+                    && info.languages.iter().all(|l| {
+                        let l = l.to_ascii_lowercase();
+                        l == "en" || l.starts_with("en-") || l.starts_with("en_")
+                    })
+            });
         }
         !matches!(self.model_family,
             SttModelFamily::ParakeetUltra | SttModelFamily::GigaAmMultilingual | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu | SttModelFamily::WhisperSindhi
@@ -735,6 +1034,7 @@ impl TranscribeEngine {
         if samples_16k.len() < 1_600 {
             return Ok(String::new());
         }
+        let language_ptr = self.run_language_ptr();
         let native = match &self.backend {
             Backend::TinyAsr(tiny) => return Ok(tiny.transcribe(samples_16k)),
             Backend::Native(native) => native,
@@ -748,8 +1048,8 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (native.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language(self.cohere_vietnamese, self.romanian_speech) {
-                run_params.language = language.as_ptr();
+            if let Some(language) = language_ptr {
+                run_params.language = language;
             }
             let rc = fn_run(
                 native.session,
@@ -786,14 +1086,15 @@ impl TranscribeEngine {
             self.stream_active = true;
             return Ok(());
         }
+        let language_ptr = self.run_language_ptr();
         let Backend::Native(native) = &self.backend else {
             return Err(anyhow!("TinyASR decodes whole windows"));
         };
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (native.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language(self.cohere_vietnamese, self.romanian_speech) {
-                run_params.language = language.as_ptr();
+            if let Some(language) = language_ptr {
+                run_params.language = language;
             }
 
             let mut stream_params = std::mem::zeroed::<TranscribeStreamParams>();
@@ -825,7 +1126,7 @@ impl TranscribeEngine {
                 | SttModelFamily::Qwen3Asr
                 | SttModelFamily::WhisperUrdu | SttModelFamily::WhisperSindhi
                 | SttModelFamily::IndicFlexBengali | SttModelFamily::WhisperTurkish | SttModelFamily::WhisperBengali
-                | SttModelFamily::WhisperHebrew | SttModelFamily::TinyAsr | SttModelFamily::Generic => {}
+                | SttModelFamily::WhisperHebrew | SttModelFamily::TinyAsr | SttModelFamily::Generic | SttModelFamily::Custom => {}
             }
 
             let rc = (native.fn_stream_begin)(native.session, &run_params, &stream_params);
@@ -909,7 +1210,7 @@ impl TranscribeEngine {
                 && ((cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
                     || (self.model_family.splits_between_words()
                         && cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048));
-            let hard_commit = cur_len >= self.model_family.max_window_len();
+            let hard_commit = cur_len >= self.window_cap();
             // Padding alone can push a completed phrase past the clause threshold.
             // Keep the entire window available for a correction without re-decoding it.
             let cached_tail = self.moonshine_window.has_decoded_tail(self.model_family);
@@ -1362,12 +1663,39 @@ mod tests {
     }
 
     #[test]
+    fn custom_models_use_the_generic_windowed_strategy() {
+        let custom = SttModelFamily::Custom;
+        assert!(custom.is_windowed());
+        assert_eq!(custom.first_decode_len(), 16_000);
+        assert_eq!(custom.language(false, false), None);
+        assert_eq!(custom.max_window_len(), 192_000);
+        assert_eq!(custom.max_quiet_tail(), usize::MAX);
+        assert!(custom.has_transcript(TRANSCRIBE_OK));
+        assert!(custom.has_transcript(TRANSCRIBE_ERR_OUTPUT_REPETITION));
+        assert_eq!(
+            custom.decode_cadence(48_000, Duration::from_secs(1)),
+            24_000,
+            "slow models wait for enough new audio before the next partial"
+        );
+        assert!(custom.is_windowed());
+        assert_eq!(custom_window_len(0), 192_000);
+        assert_eq!(custom_window_len(10_000), 160_000);
+        assert_eq!(custom_window_len(1_000), 16_000);
+        assert_eq!(custom_window_len(60_000), 192_000);
+        assert!(is_custom_model_path(&Path::new("BUADive-Computer").join("custom-models").join("whisper").join("tiny.gguf")));
+        assert!(is_custom_model_path(&Path::new("BUADive-Computer").join("custom-models").join("shenava").join("shenava.tzf")));
+        assert!(!is_custom_model_path(&Path::new("BUADive-Computer").join("models").join("whisper-small-Q5_K_M.gguf")));
+        assert!(!is_custom_model_path(&Path::new("BUADive-Computer").join("models").join("tinyasr-en.tzf")));
+    }
+
+    #[test]
     fn ffi_struct_sizes_match_transcribe_cpp_abi() {
         assert_eq!(std::mem::size_of::<TranscribeExt>(), 16);
         assert_eq!(std::mem::size_of::<TranscribeModelLoadParams>(), 32);
         assert_eq!(std::mem::size_of::<TranscribeSessionParams>(), 24);
         assert_eq!(std::mem::size_of::<TranscribeRunParams>(), 112);
         assert_eq!(std::mem::size_of::<TranscribeStreamParams>(), 24);
+        assert_eq!(std::mem::size_of::<TranscribeCapabilities>(), 56);
         assert_eq!(std::mem::size_of::<TranscribeStreamUpdate>(), 48);
         assert_eq!(std::mem::size_of::<TranscribeStreamText>(), 64);
         assert_eq!(std::mem::size_of::<TranscribeMoonshineStreamingStreamExt>(), 24);

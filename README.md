@@ -160,6 +160,8 @@ Open **Settings → Voice → Voice and pointer**. Point at a button, label or w
 
 Speech is transcribed on your computer. **Cohere Transcribe 2 Nano** (14 languages) is the default. Other models are under **Settings → Voice**, and BUA Dive suggests the larger Cohere model if your PC has room for it.
 
+You can also add your own: paste a Hugging Face link under **Settings → Voice → Custom speech models** and pick a single-file GGUF or TinyASR `.tzf` build. The speech runtime has to load it before it is used, so not every GGUF will work. For a private or gated repository, set `HF_TOKEN`.
+
 | Language | Speech models | Works without the model, for example |
 | --- | --- | --- |
 | English | Cohere 2, TinyASR | “Stop”, “Scroll down” |

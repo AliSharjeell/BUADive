@@ -67,7 +67,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     )
     .label(tr(lang, "Legacy models"))
     .placeholder(tr(lang, "Legacy models (Moonshine Medium · Retired)"))
-    .current(s.speech_model.is_legacy().then(|| s.speech_model.file_name()))
+    .current((s.active_custom_speech.is_none() && s.speech_model.is_legacy()).then(|| s.speech_model.file_name()))
     .appearance(SelectAppearance::Field)
     .fill()
     .match_trigger_width()
@@ -84,7 +84,8 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             .child(legacy_speech)
             .child(super::super::welcome::speech_options(s, k, "seg-speech-model", stack))
             .child(field_label(tr(lang, "Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer.")))
-            .children(matches!(s.speech_model, SpeechModel::GigaAmMultilingual | SpeechModel::ParakeetUltra).then(|| {
+            .children((s.active_custom_speech.is_none()
+                && matches!(s.speech_model, SpeechModel::GigaAmMultilingual | SpeechModel::ParakeetUltra)).then(|| {
                 toggle_row(
                     tr(lang, "Romanian speech (Română)"),
                     tr(lang, "Write what you say with Romanian letters. Turn off for languages other than Romanian and English."),
@@ -100,7 +101,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     k,
                 )
             }))
-            .children(matches!(s.speech_model, SpeechModel::Cohere2Nano | SpeechModel::Cohere2Q6 | SpeechModel::Cohere2Q8).then(|| {
+            .children((s.active_custom_speech.is_none() && matches!(s.speech_model, SpeechModel::Cohere2Nano | SpeechModel::Cohere2Q6 | SpeechModel::Cohere2Q8)).then(|| {
                 toggle_row(
                     tr(lang, "Vietnamese speech (Tiếng Việt)"),
                     tr(lang, "Use Vietnamese for speech recognition. Turn off to detect the language automatically."),
@@ -275,6 +276,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             k,
         ))));
     page.child(voice_card)
+        .child(super::custom_speech::custom_speech_card(s, k, stack, overlays))
 }
 
 /// Speaking speed and volume of spoken replies.
