@@ -66,9 +66,10 @@ when the window loses focus, when the picture stops changing or at its time limi
 returns its report with the final picture. On Windows `play` reads that picture through Desktop
 Duplication (`buadive-cursor/src/screenshot/duplication.rs`): the GPU copies the game's part of
 the screen and only the pixels of the smaller picture are read, about 1 ms for a whole 4K screen
-where GDI takes about 50. GDI remains the fallback. A click takes about 115 ms to show (350 ms on an Android
-emulator), so the look after a click or a short swipe waits for that spot to
-change and learns the delay as it goes; otherwise a script hits the same target again. Clicks and drags on points that
+where GDI takes about 50. GDI remains the fallback. A click takes about 50 ms to show on a
+desktop (350 ms on an Android emulator), so the look after a click or a short swipe waits until
+one of the clicked spots changes (a spot that never changes, such as an icon, must not hold the
+game up) and learns the delay as it goes; otherwise a script hits the same target again. Clicks and drags on points that
 another window or the taskbar covers are not sent. There are no per-game solvers: the
 script is the model's.
 

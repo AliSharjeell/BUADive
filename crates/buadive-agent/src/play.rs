@@ -24,7 +24,7 @@ const MIN_FRAME: Duration = Duration::from_millis(12);
 const TAP_MS: i64 = 35;
 /// A click shows on this screen about this much later, until play sees how long it takes here:
 /// an emulator or a streamed screen is several times slower.
-const CLICK_SHOWS: Duration = Duration::from_millis(115);
+const CLICK_SHOWS: Duration = Duration::from_millis(50);
 /// The longest wait for a clicked spot to change before play has seen any change, and after.
 const CLICK_UNKNOWN: Duration = Duration::from_millis(450);
 const CLICK_LONGEST: Duration = Duration::from_millis(700);
@@ -227,7 +227,9 @@ impl Session {
         let mut unchanged = false;
         while !self.clicked.is_empty() {
             let waited = self.clicked_at.elapsed();
-            let shown = self.clicked.iter().all(|&spot| self.differs_at(&frame, spot));
+            // Any spot: clicks sent together are shown together, and one on something that never
+            // changes (an icon, a label) must not hold up the game.
+            let shown = self.clicked.iter().any(|&spot| self.differs_at(&frame, spot));
             // A spot seen unchanged after the click and changed now tells how long a click takes.
             // Something moving across it looks the same, so a sample only counts for half and
             // never makes the screen out to be faster than a desktop.
@@ -893,9 +895,20 @@ mod tests {
         assert!(report.elapsed < Duration::from_secs(1), "{report}");
         // A moving target changes its spot at once, before the click can have shown.
         let (report, _) = play(
-            r#"click(100, 65); let t = now(); look(); print(now() - t >= 100);"#,
+            r#"click(100, 65); let t = now(); look(); print(now() - t >= 40);"#,
             runner,
             short(),
+        );
+        assert_eq!(report.log, ["true"], "{report}");
+    }
+
+    #[test]
+    fn a_click_on_something_fixed_does_not_hold_up_the_others() {
+        // The target goes once hit; the icon in the corner never does.
+        let (report, _) = play(
+            r#"click(65, 25); click(5, 5); let t = now(); look(); print(now() - t < 300);"#,
+            |tick| if tick < 3 { vec![(60, 20, 11, 11, 0x00ff00), (0, 0, 11, 11, 0x00ff00)] } else { vec![(0, 0, 11, 11, 0x00ff00)] },
+            Limits { still: Duration::from_secs(2), ..short() },
         );
         assert_eq!(report.log, ["true"], "{report}");
     }
