@@ -200,7 +200,9 @@ The provider always receives your original words. The app itself is available in
 
 [Dive-Vision 0.8B](https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf) is a small vision model that runs on your own machine beside your main model. It keeps a short description of the screen ready, finds targets that have no accessible name (canvases and games, for example) and handles some quick reactions. Your main model still makes the decisions.
 
-Turn it on in the model settings under **Local models** (about 620 MB). It needs [llama.cpp](https://github.com/ggml-org/llama.cpp), which on Windows is `winget install ggml.llamacpp`.
+Turn it on in the model settings under **Local models** (about 690 MB). It needs [llama.cpp](https://github.com/ggml-org/llama.cpp), which on Windows is `winget install ggml.llamacpp`.
+
+The same download brings two things new in BUA Dive 7: a small drive adapter, so the local model can carry out routine steps such as filling in fields without waiting on your main model between them, and ONNX Runtime for the built-in game detector. If you already have the local models from version 6, the app offers **Update your local models** (about 67 MB) in one click.
 
 ## Use it from other agents (MCP)
 

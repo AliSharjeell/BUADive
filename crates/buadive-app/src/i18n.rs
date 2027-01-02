@@ -393,6 +393,16 @@ pub fn vision_v25_upgrade_desc(lang: UiLanguage, dl_mb: u64) -> String {
     )
 }
 
+pub fn local_update_desc(lang: UiLanguage, mb: u64) -> String {
+    let mb = mb.to_string();
+    t(lang, "Adds what BUA Dive 7 uses for routine steps and games ({mb} MB).", &[("mb", mb.as_str())])
+}
+
+pub fn local_update_btn(lang: UiLanguage, mb: u64) -> String {
+    let mb = mb.to_string();
+    t(lang, "Update · {mb} MB", &[("mb", mb.as_str())])
+}
+
 pub fn vision_v25_install_desc(lang: UiLanguage, dl_mb: u64) -> String {
     let dl_mb = dl_mb.to_string();
     t(

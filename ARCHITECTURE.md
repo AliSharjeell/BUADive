@@ -161,7 +161,7 @@ is its local eyes:
   in a low-resolution pass and then a zoomed crop.
 - Local reflex and stream reflex (the latter in shadow mode only, via
   `BUADIVE_STREAM_SHADOW`).
-- The driver: with `dive-vision-0.8b-driver-lora-f16.gguf` in the pack, the planner gets a
+- The driver: with `dive-vision-0.8b-v2.5-driver-lora-f16.gguf` in the pack, the planner gets a
   `drive {"steps": [...]}` tool (`drive.rs`) for routine steps that cross screens. Two ways
   carry them out:
   1. While a step names one control on screen outright (`Click Submit ticket`,
@@ -191,6 +191,12 @@ is its local eyes:
   each look re-reads the whole prompt: on Iris Xe about 1.8 ms a token with the adapter, then
   23 ms for each token it writes, which is why the system prompt is one line and why one
   look gives many commands. Speculative (drafted) decoding runs but made replies slower.
+
+One download fills the pack (`install.rs`): model, projector, grammar and driver adapter,
+each pinned by size and SHA-256, then ONNX Runtime for `detect.rs` unless the voice pack
+already brought it. A pack from version 6 lacks only the last two, so Settings and the
+welcome page offer **Update your local models**, which fetches just what is missing and
+leaves the user's switches as they were (`local_update_mb`).
 
 ### Speech models
 

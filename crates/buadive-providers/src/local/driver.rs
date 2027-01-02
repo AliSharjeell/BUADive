@@ -36,7 +36,7 @@ pub fn driver_commands(raw: &str) -> Result<Vec<ReflexDecision>, String> {
 }
 
 /// The driver adapter's name in the vision pack.
-pub const DRIVER_ADAPTER_FILE: &str = "dive-vision-0.8b-driver-lora-f16.gguf";
+pub const DRIVER_ADAPTER_FILE: &str = "dive-vision-0.8b-v2.5-driver-lora-f16.gguf";
 
 /// Most recent actions the model is shown, as many as its training data kept.
 const HISTORY: usize = 6;

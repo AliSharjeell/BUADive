@@ -22,7 +22,7 @@ pub mod types;
 mod usage;
 
 pub use byos::{acp, claude_stream, cli_runners, codex_app};
-pub use local::driver::driver_adapter;
+pub use local::driver::{driver_adapter, DRIVER_ADAPTER_FILE};
 pub use byok::trace_engine;
 pub use decision::jev;
 pub use discovery::{cli_version, readiness};

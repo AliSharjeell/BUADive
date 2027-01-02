@@ -35,7 +35,7 @@ pub fn onnx_environment(model: &Path) -> Result<Environment> {
     }
     // A failure is not kept: another caller may know where the library is.
     let dll = find_onnxruntime_dll(model)
-        .ok_or_else(|| anyhow!("ONNX Runtime is missing. Install the voice pack in Settings."))?;
+        .ok_or_else(|| anyhow!("ONNX Runtime is missing. Install the local models or the voice pack in Settings."))?;
     let env = ort::init_from(&dll)
         .map_err(|e| anyhow!("ort::init_from({}): {e}", dll.display()))?
         .build()

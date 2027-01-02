@@ -93,14 +93,14 @@ impl OneJevStatus {
             (Some(_), _, None) => "Installed, but llama-server not found (install ggml.llamacpp)".into(),
             (None, _, Some(_)) => {
                 if self.is_unified_vision {
-                    format!("Not installed (620 MB · {DIVE_VISION_DISPLAY_NAME} offline vision, Live Eyes + reflex)")
+                    format!("Not installed (670 MB · {DIVE_VISION_DISPLAY_NAME} offline vision, Live Eyes + reflex)")
                 } else {
                     "Not installed (752 MB · offline voice filter + visual verifier)".into()
                 }
             }
             (None, _, None) => {
                 if self.is_unified_vision {
-                    format!("Not installed (620 MB · {DIVE_VISION_DISPLAY_NAME} requires llama-server)")
+                    format!("Not installed (670 MB · {DIVE_VISION_DISPLAY_NAME} requires llama-server)")
                 } else {
                     "Not installed (752 MB · requires llama-server)".into()
                 }

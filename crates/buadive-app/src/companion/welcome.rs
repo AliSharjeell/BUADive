@@ -245,7 +245,13 @@ pub(super) fn vision_model_update_banner(s: &CompanionState, k: &Kit) -> Option<
     } else {
         s.preview_vision_update
     };
-    if !needs_update && s.ultra_fast_installing.is_none() {
+    // What this version adds to models an earlier one installed.
+    let extra_mb = match &s.deps {
+        _ if needs_update => 0,
+        Some(_) => crate::install::local_update_mb(),
+        None => s.preview_local_update,
+    };
+    if !needs_update && extra_mb == 0 && s.ultra_fast_installing.is_none() {
         return None;
     }
     let lang = s.lang();
@@ -269,7 +275,12 @@ pub(super) fn vision_model_update_banner(s: &CompanionState, k: &Kit) -> Option<
                     .child(el().w(1.6 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
             )
     } else {
-        let dl_mb = crate::install::vision_download_mb();
+        let (title, description, button) = if needs_update {
+            let dl_mb = crate::install::vision_download_mb();
+            (tr(lang, "New Dive-Vision 0.8B v2.5 model available"), i18n::vision_v25_banner_desc(lang, dl_mb), i18n::update_to_v25_btn(lang, dl_mb))
+        } else {
+            (tr(lang, "Update your local models"), i18n::local_update_desc(lang, extra_mb), i18n::local_update_btn(lang, extra_mb))
+        };
         row()
             .w_full()
             .items_center()
@@ -282,7 +293,7 @@ pub(super) fn vision_model_update_banner(s: &CompanionState, k: &Kit) -> Option<
                     .min_w(0.0)
                     .gap(2.0)
                     .child(
-                        text(tr(lang, "New Dive-Vision 0.8B v2.5 model available"))
+                        text(title)
                             .font(ui_style(lang, 12.5, 600.0).lh(16.0))
                             .color(text_primary()),
                     )
@@ -290,7 +301,7 @@ pub(super) fn vision_model_update_banner(s: &CompanionState, k: &Kit) -> Option<
                         text(
                             s.ultra_fast_error
                                 .clone()
-                                .unwrap_or_else(|| i18n::vision_v25_banner_desc(lang, dl_mb)),
+                                .unwrap_or(description),
                         )
                         .font(ui_style(lang, 11.5, 400.0).lh(15.0))
                         .color(if s.ultra_fast_error.is_some() { warning_color() } else { text_muted() })
@@ -310,11 +321,12 @@ pub(super) fn vision_model_update_banner(s: &CompanionState, k: &Kit) -> Option<
                             .key("banner-dismiss-vision"),
                     )
                     .child(
-                        Button::new(&i18n::update_to_v25_btn(lang, dl_mb))
+                        Button::new(&button)
                             .variant(ButtonVariant::Contrast)
                             .control_size(ControlSize::Small)
                             .disabled(s.reflex_installing.is_some() || s.onejev_installing.is_some())
-                            .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs(true))
+                            // An update of what is installed leaves the user's switches alone.
+                            .on_press(move |s: &mut CompanionState| s.install_ultra_fast_packs(needs_update))
                             .build(k)
                             .key("banner-update-vision"),
                     ),
