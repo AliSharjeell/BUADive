@@ -147,7 +147,7 @@ pub struct Dialogue {
     completed: mpsc::UnboundedReceiver<SessionTurn>,
     worker: tokio::task::JoinHandle<()>,
     closing: watch::Sender<bool>,
-    drain_budget: Duration,
+    parallel: bool,
 }
 
 impl Dialogue {
@@ -503,14 +503,7 @@ impl Dialogue {
             snapshot,
             completed,
             closing,
-            // A final question may delegate just before the reply deadline.
-            drain_budget: REPLY_TIMEOUT
-                + Duration::from_secs(1)
-                + if parallel {
-                    thinking::TIMEOUT
-                } else {
-                    Duration::ZERO
-                },
+            parallel,
             worker,
         })
     }
@@ -553,7 +546,11 @@ impl Dialogue {
     }
     pub async fn finish(&mut self) {
         self.close();
-        if tokio::time::timeout(self.drain_budget, &mut self.worker)
+        // A queued question can still delegate after the desktop finishes.
+        // Stop wakes the reply loop and drops its JoinSet, including pending analyses.
+        if self.parallel {
+            let _ = (&mut self.worker).await;
+        } else if tokio::time::timeout(REPLY_TIMEOUT + Duration::from_secs(1), &mut self.worker)
             .await
             .is_err()
         {
@@ -580,6 +577,32 @@ mod tests {
                 base64_data: label.into(),
             },
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finish_keeps_a_late_analysis_for_the_final_merge() {
+        let (done, completed) = mpsc::unbounded_channel();
+        let mut chat = Dialogue {
+            hub: SteeringHub::new(),
+            listener: Default::default(),
+            snapshot: Default::default(),
+            completed,
+            worker: tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                done.send(SessionTurn {
+                    goal: "Compare quotes".into(),
+                    summary: "Printer A costs less.".into(),
+                })
+                .unwrap();
+            }),
+            closing: watch::channel(false).0,
+            parallel: true,
+        };
+        chat.finish().await;
+        assert_eq!(
+            chat.completed.try_recv().unwrap().summary,
+            "Printer A costs less."
+        );
     }
 
     #[tokio::test]

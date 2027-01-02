@@ -638,6 +638,22 @@ impl WarmCodexClient {
         req: &TurnRequest,
         delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<TurnResponse> {
+        self.send_turn_inner(req, delta_tx, false).await
+    }
+
+    /// Only an isolated analysis may wait for completion without a turn deadline.
+    /// Connection and RPC timeouts still apply. Dropping the worker kills its client.
+    pub async fn send_analysis_turn(&self, req: &TurnRequest) -> Result<TurnResponse> {
+        anyhow::ensure!(self.answer_only, "Analysis requires an answer-only client");
+        self.send_turn_inner(req, None, true).await
+    }
+
+    async fn send_turn_inner(
+        &self,
+        req: &TurnRequest,
+        delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
+        background_analysis: bool,
+    ) -> Result<TurnResponse> {
         let started = Instant::now();
         let clean_model = normalize_codex_model(&req.model);
 
@@ -802,7 +818,11 @@ impl WarmCodexClient {
             } else {
                 Duration::from_secs(45)
             };
-            let wait_res = tokio::time::timeout(turn_timeout, done_rx).await;
+            let wait_res = if background_analysis {
+                Ok(done_rx.await)
+            } else {
+                tokio::time::timeout(turn_timeout, done_rx).await
+            };
             let done = match wait_res {
                 Ok(Ok(d)) => d,
                 Ok(Err(_)) => {
