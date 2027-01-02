@@ -186,7 +186,9 @@ is its local eyes:
   controls on screen, it may type only words from the request or the steps and only into edit
   and combo fields, each action goes
   through the same approval as the planner's, and it hands back on a missing control, a
-  changed window, a repeated reply or a change of mind. It is trained on generated practice
+  changed window, a repeated reply or a change of mind. It also hands back when it is slower
+  than the planner would be: three looks in a row that each press one control (a dropdown it
+  keeps reopening), or two more looks than there are steps. It is trained on generated practice
   apps (`training/dive_vision/driver_data.py`, `train_driver.py`), never on user screens.
 
   llama.cpp cannot reuse part of a prompt for this model (half its layers are recurrent), so

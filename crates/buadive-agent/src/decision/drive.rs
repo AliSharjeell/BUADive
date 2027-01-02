@@ -22,6 +22,9 @@ pub(crate) type Confirm = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
 /// Waits in a row on an unchanged screen before handing back.
 const WAITS: usize = 8;
 
+/// Looks in a row that each pressed one control before handing back.
+const LONE_PRESSES: usize = 3;
+
 /// What the driver did and why it stopped.
 pub(crate) struct Report {
     pub done: Vec<String>,
@@ -88,6 +91,7 @@ pub(crate) async fn run(
     let process = executor.uia.snapshot_foreground(160).await?.window.process_name;
     let mut last: Option<(String, String)> = None;
     let (mut waits, mut actions) = (0, 0);
+    let (mut looks, mut lone) = (0, 0);
 
     // The plan's own words first: no model is needed while each step names one control on screen.
     let mut plain = 0;
@@ -163,6 +167,8 @@ pub(crate) async fn run(
             break Ended::HandedBack(format!("{} changed nothing", reply.raw_ril));
         }
         last = Some(command);
+        looks += 1;
+        lone = if lone_press(&reply.commands) { lone + 1 } else { 0 };
 
         let mut may_navigate = false;
         for (at, decision) in reply.commands.into_iter().enumerate() {
@@ -214,8 +220,23 @@ pub(crate) async fn run(
         } else {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
+        // A look takes about 2 s on a laptop GPU. One control a look, as when it keeps opening
+        // a dropdown, or far more looks than steps, is slower than the planner doing the rest.
+        if lone >= LONE_PRESSES || looks >= steps.len() + 2 {
+            break Ended::HandedBack("it was slow going".into());
+        }
     };
     Ok(Report { done, ended, elapsed: started.elapsed() })
+}
+
+/// Whether a reply only presses one control: work the planner does faster, several at once.
+fn lone_press(commands: &[ReflexDecision]) -> bool {
+    let press = |step: &PlannedStep| matches!(step.tool.as_str(), "click" | "select");
+    match commands {
+        [ReflexDecision::Confirm(action)] => press(&action.step),
+        [ReflexDecision::Actions { steps, .. }] => matches!(steps.as_slice(), [only] if press(&only.step)),
+        _ => false,
+    }
 }
 
 /// One action on `view`, after approval when it needs it, written into the history. The error
@@ -514,6 +535,25 @@ mod tests {
         assert_eq!((filled.tool.as_str(), filled.args["id"].as_str()), ("type_text", Some("e5")));
         assert_eq!(history(&filled, "To"), r#"type "London" in "To""#);
         assert!(merge(vec![step("click", json!({"id": "e1"})), step("click", json!({"id": "e2"}))]).is_none());
+    }
+
+    #[test]
+    fn a_lone_press_is_told_from_a_filled_form() {
+        let reply = |tools: &[&str]| {
+            let steps = tools
+                .iter()
+                .map(|tool| buadive_providers::stream_parser::StreamedAction {
+                    seq: 0,
+                    step: PlannedStep { tool: (*tool).into(), args: json!({"id": "e1"}) },
+                    invalidates_elements: false,
+                    is_consequential: false,
+                })
+                .collect();
+            ReflexDecision::Actions { steps, done_summary: None }
+        };
+        assert!(lone_press(&[reply(&["click"])]) && lone_press(&[reply(&["select"])]));
+        assert!(!lone_press(&[reply(&["type_text"])]) && !lone_press(&[reply(&["click", "type_text"])]));
+        assert!(!lone_press(&[reply(&["type_text"]), reply(&["click"])]));
     }
 
     #[test]
