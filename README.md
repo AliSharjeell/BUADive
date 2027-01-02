@@ -133,7 +133,7 @@ Open **Settings → Voice → Voice and pointer**. Point at a button, label or w
 
 - **Wake with “Hey Dive”** is off by default. Install speech recognition first. Say **“Hey Dive”** to start normal listening, or **“Hey Dive, what does this mean?”** in one breath. Wait for the first pause so the app can verify the wake phrase. Use the shortcut again or say **“stop listening”** to return to standby. Standby keeps the mic and local recognizer running. Turn wake off to end standby.
 - **Read replies aloud** is off by default. On Windows x64, choose **Install and enable** for the local English Piper Lessac voice and runtime (86 MB download). During playback, speech recognition uses the mic for local controls even when wake is off. Say **“quiet”** or **“shush”**, or click the stop button next to **Reading aloud**. This leaves the answer visible. If your speakers drown out your voice, try headphones.
-- **Read at your own pace.** The notch keeps the latest reply visible. On Windows, click the notch text area and press **Up Arrow** to reopen a hidden reply or look back at the preceding reply. **Down Arrow** returns to the newer reply or closes the drawer. Your draft stays untouched. Use **Previous** and **Next** on long answers. Click **Hide**, type **“hide the output”**, or say **“done reading”** while listening or in wake standby. This dismisses the reply.
+- **Read at your own pace.** The notch keeps the latest reply visible. On Windows, click the notch text area and press **Up Arrow** to reopen a hidden reply or look back at the preceding reply. **Down Arrow** returns to the newer reply or closes the drawer. Your draft stays untouched. Use **Previous** and **Next** on long answers. Click **Hide**, choose a time under **Settings → Controls → Hide replies after**, type **“hide the output”**, or say **“done reading”** while listening or in wake standby. This dismisses the reply.
 
 ### Interrupt a task and come back to it
 | **Ultra-fast mode** | Less reasoning, no cursor glide, early navigation |
@@ -232,6 +232,7 @@ All under **Settings → Controls**.
 | Setting | What it does |
 | --- | --- |
 | Show notch at bottom, Floating notch, Hide notch, Show only during speech | Where the status appears |
+| Hide replies after | How long the notch keeps a reply open. **Never** keeps it until you hide it |
 | Desktop reply bubbles | Recent replies outside the notch |
 | Keep my mouse free | Leave your pointer alone (on for new Windows installs) |
 | Start with Windows, Close to tray | Keep it running in the background |

@@ -697,6 +697,8 @@ fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
     let mut hide = false;
     if let Some(st) = state_slot().lock().as_mut() {
         hide = super::notch_hidden(st);
+        // Nothing repaints an idle notch here, so a reply's time has to be checked too.
+        super::hide_expired_reply(hwnd, st);
         needs_redraw |= update_display(st, &display);
     }
     needs_redraw |= sync_visibility(hwnd, hide);

@@ -6,7 +6,7 @@
 //! - Every other language is data: a sorted catalog in `locales/<code>.rs` keyed by the English
 //!   source string (see [`crate::locales`]). Adding a language does not touch this file.
 
-use buadive_core::{AppConfig, NotchMode, ReasoningEffort, SpeechModel, UiLanguage};
+use buadive_core::{AppConfig, NotchMode, ReasoningEffort, ReplyAutoHide, SpeechModel, UiLanguage};
 use crate::locales::{self, Typography};
 
 /// Translates a static English UI string into the selected [`UiLanguage`].
@@ -57,6 +57,15 @@ pub fn idle_unload_labels(lang: UiLanguage) -> [&'static str; 5] {
         tr(lang, "15m"),
         tr(lang, "30m"),
     ]
+}
+
+/// Localized segment label for a [`ReplyAutoHide`] choice.
+pub fn reply_auto_hide_label(lang: UiLanguage, choice: ReplyAutoHide) -> String {
+    match choice {
+        ReplyAutoHide::Never => tr(lang, "Never").to_string(),
+        ReplyAutoHide::Auto => tr(lang, "Automatic").to_string(),
+        ReplyAutoHide::After(secs) => t(lang, "{secs} s", &[("secs", &secs.to_string())]),
+    }
 }
 
 /// Localized display name for a [`SpeechModel`].
