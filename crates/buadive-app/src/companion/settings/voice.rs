@@ -214,10 +214,26 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             "sw-codex-task-replies",
             |s: &mut CompanionState| {
                 s.cfg_snapshot.voice.codex_task_replies = !s.cfg_snapshot.voice.codex_task_replies;
+                if !s.cfg_snapshot.voice.codex_task_replies {
+                    s.cfg_snapshot.voice.codex_background_thinking = false;
+                }
                 s.commit_config(true);
             },
             k,
         ).key("codex-task-replies-row"));
+        let card = if s.cfg_snapshot.voice.codex_task_replies {
+            card.child(toggle_row(
+                tr(lang, "Allow parallel analysis"),
+                tr(lang, "Codex can send questions and task text to two extra read-only workers. Medium or high effort uses more tokens. Applies to the next task."),
+                s.cfg_snapshot.voice.codex_background_thinking,
+                "sw-codex-analysis",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.codex_background_thinking = !s.cfg_snapshot.voice.codex_background_thinking;
+                    s.commit_config(true);
+                },
+                k,
+            ).key("codex-analysis-row"))
+        } else { card };
         let card = if !s.speech_voices.is_empty() {
             card.child(speech_voice_picker(s, k, None, Some(buadive_voice::kokoro::DEFAULT_VOICE), overlays))
         } else {

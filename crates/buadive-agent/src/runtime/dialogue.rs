@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
+mod thinking;
+use thinking::{Analyses, Decision};
+
 pub type Speak = Arc<dyn Fn(&str) + Send + Sync>;
 pub type InputListener = Arc<Mutex<Option<Arc<dyn Fn(InputKind, &SteerEvent) + Send + Sync>>>>;
 
@@ -110,6 +113,10 @@ struct Answer {
 
 fn parse(raw: &str) -> anyhow::Result<String> {
     let reply = serde_json::from_str::<Answer>(raw.trim())?.answer;
+    validate(reply)
+}
+
+fn validate(reply: String) -> anyhow::Result<String> {
     let text = reply.trim();
     anyhow::ensure!(
         !text.is_empty()
@@ -140,6 +147,7 @@ pub struct Dialogue {
     completed: mpsc::UnboundedReceiver<SessionTurn>,
     worker: tokio::task::JoinHandle<()>,
     closing: watch::Sender<bool>,
+    parallel: bool,
 }
 
 impl Dialogue {
@@ -163,6 +171,7 @@ impl Dialogue {
         if !enabled(cfg) || !allowed() {
             return None;
         }
+        let parallel = cfg.voice.codex_background_thinking;
         let (tx, mut rx) = mpsc::channel::<Request>(4);
         let (done, completed) = mpsc::unbounded_channel();
         let snapshot = Arc::new(Mutex::new(Snapshot {
@@ -189,7 +198,20 @@ impl Dialogue {
                 (live.step, live.goal.clone())
             };
             let snapshot = state.lock().clone();
-            let text = ev.text.trim().chars().take(1000).collect::<String>();
+            let limit = if parallel && question { 12000 } else { 1000 };
+            let text = ev.text.trim().chars().take(limit).collect::<String>();
+            if parallel && question && text.len() < ev.text.trim().len() {
+                traces.push_event(
+                    &id,
+                    TraceEvent::new(
+                        step,
+                        TraceEventKind::Error,
+                        "Question too long",
+                        "Keep the question under 12,000 characters.",
+                    ),
+                );
+                return;
+            }
             if question {
                 traces.push_event(
                     &id,
@@ -247,7 +269,45 @@ impl Dialogue {
         let worker = tokio::spawn(async move {
             let mut client = None;
             let mut previous_answer = String::new();
-            while let Some(mut job) = rx.recv().await {
+            let permission = allowed.clone();
+            let live = settings.clone();
+            let stop = hub.clone();
+            let mut workers = Analyses::new(account, move || {
+                parallel
+                    && permission()
+                    && !stop.is_cancelled()
+                    && stop.cancel_epoch() == epoch
+                    && live
+                        .as_ref()
+                        .is_none_or(|read| read().voice.codex_background_thinking)
+            });
+            let mut accepting = true;
+            while accepting || !workers.is_empty() {
+                // Classify queued questions before publishing a result they might revise.
+                let mut job = tokio::select! {
+                    biased;
+                    _ = hub.cancelled() => break,
+                    next = rx.recv(), if accepting => match next {
+                        Some(job) => job,
+                        None => { accepting = false; continue; }
+                    },
+                    result = workers.next(), if !workers.is_empty() => {
+                        let Some((job, result)) = result else { continue };
+                        if !workers.permitted() || hub.cancel_epoch() != epoch { continue; }
+                        let Ok((spoken, details)) = result else {
+                            traces.push_event(&run, TraceEvent::new(job.step, TraceEventKind::Error,
+                                "Analysis unavailable", format!("Could not complete analysis #{}.",job.id)));
+                            continue;
+                        };
+                        let summary = format!("Analysis #{} — {spoken}\n{details}", job.id);
+                        traces.push_event(&run, TraceEvent::new(job.step, TraceEventKind::AssistantReply,
+                            "Analysis", &summary).with_duration(job.started.elapsed().as_millis() as u64));
+                        previous_answer = serde_json::json!([job.question, summary]).to_string();
+                        let _ = done.send(SessionTurn { goal: job.question, summary });
+                        speak(&spoken);
+                        continue;
+                    }
+                };
                 if hub.is_cancelled() || hub.cancel_epoch() != epoch {
                     break;
                 }
@@ -294,12 +354,15 @@ impl Dialogue {
                 } else {
                     None
                 };
+                let route = job.question && workers.permitted();
+                let mut prompt = serde_json::json!({"kind":kind, "user":job.text,"current_task":job.goal,
+                    "recent_activity":job.snapshot.recent, "last_exchange":previous_answer});
+                if route {
+                    prompt["pending"] = workers.context();
+                }
                 let request = TurnRequest {
-                    system_prompt: SYSTEM.into(),
-                    prompt:
-                        serde_json::json!({"kind":kind, "user":job.text,"current_task":job.goal,
-                        "recent_activity":job.snapshot.recent, "last_exchange":previous_answer})
-                        .to_string(),
+                    system_prompt: if route { thinking::ROUTER } else { SYSTEM }.into(),
+                    prompt: prompt.to_string(),
                     images: image.into_iter().collect(),
                     model: model.clone(),
                     effort,
@@ -308,18 +371,34 @@ impl Dialogue {
                 };
                 let reply = async {
                     anyhow::ensure!(
-                        allowed() && job.submitted.elapsed() < REPLY_TIMEOUT,
+                        allowed()
+                            && (!route || workers.permitted())
+                            && job.submitted.elapsed() < REPLY_TIMEOUT,
                         "reply expired"
                     );
                     if client.is_none() {
                         client = Some(WarmCodexClient::connect_for_answers(account).await?);
                     }
                     anyhow::ensure!(
-                        allowed() && job.submitted.elapsed() < REPLY_TIMEOUT,
+                        allowed()
+                            && (!route || workers.permitted())
+                            && job.submitted.elapsed() < REPLY_TIMEOUT,
                         "reply expired"
                     );
                     let raw = client.as_ref().unwrap().send_turn(&request, None).await?;
-                    parse(&raw.raw_text)
+                    if route {
+                        let decision: Decision = serde_json::from_str(&raw.raw_text)?;
+                        if let Decision::Answer { answer } = decision {
+                            return Ok::<_, anyhow::Error>(Decision::Answer {
+                                answer: validate(answer)?,
+                            });
+                        }
+                        Ok(decision)
+                    } else {
+                        Ok(Decision::Answer {
+                            answer: parse(&raw.raw_text)?,
+                        })
+                    }
                 };
                 let result = tokio::select! {
                     biased;
@@ -338,7 +417,31 @@ impl Dialogue {
                 }
                 let elapsed = job.submitted.elapsed().as_millis() as u64;
                 let text = match result {
-                    Ok(Ok(text)) => text,
+                    Ok(Ok(Decision::Answer { answer })) => answer,
+                    Ok(Ok(decision)) => {
+                        if !route || !workers.permitted() {
+                            continue;
+                        }
+                        let action = match decision {
+                            Decision::Delegate { delegate } => workers
+                                .start(request, job.text, job.step, delegate)
+                                .map(|id| format!("Started analysis #{id}.")),
+                            Decision::Revise { revise } => workers
+                                .revise(revise, &job.text)
+                                .map(|_| format!("Updated analysis #{revise}.")),
+                            Decision::Cancel { cancel } => workers
+                                .cancel(cancel)
+                                .map(|_| format!("Cancelled analysis #{cancel}.")),
+                            Decision::Answer { .. } => unreachable!(),
+                        };
+                        let (kind, message) = match action {
+                            Ok(message) => (TraceEventKind::AssistantReply, message),
+                            Err(error) => (TraceEventKind::Error, error.to_string()),
+                        };
+                        traces
+                            .push_event(&run, TraceEvent::new(job.step, kind, "Analysis", message));
+                        continue;
+                    }
                     error => {
                         tracing::warn!("Contextual reply unavailable: {error:?}");
                         if let Some(c) = client.take() {
@@ -400,6 +503,7 @@ impl Dialogue {
             snapshot,
             completed,
             closing,
+            parallel,
             worker,
         })
     }
@@ -442,7 +546,11 @@ impl Dialogue {
     }
     pub async fn finish(&mut self) {
         self.close();
-        if tokio::time::timeout(REPLY_TIMEOUT + Duration::from_secs(1), &mut self.worker)
+        // A queued question can still delegate after the desktop finishes.
+        // Stop wakes the reply loop and drops its JoinSet, including pending analyses.
+        if self.parallel {
+            let _ = (&mut self.worker).await;
+        } else if tokio::time::timeout(REPLY_TIMEOUT + Duration::from_secs(1), &mut self.worker)
             .await
             .is_err()
         {
@@ -469,6 +577,32 @@ mod tests {
                 base64_data: label.into(),
             },
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finish_keeps_a_late_analysis_for_the_final_merge() {
+        let (done, completed) = mpsc::unbounded_channel();
+        let mut chat = Dialogue {
+            hub: SteeringHub::new(),
+            listener: Default::default(),
+            snapshot: Default::default(),
+            completed,
+            worker: tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                done.send(SessionTurn {
+                    goal: "Compare quotes".into(),
+                    summary: "Printer A costs less.".into(),
+                })
+                .unwrap();
+            }),
+            closing: watch::channel(false).0,
+            parallel: true,
+        };
+        chat.finish().await;
+        assert_eq!(
+            chat.completed.try_recv().unwrap().summary,
+            "Printer A costs less."
+        );
     }
 
     #[tokio::test]
@@ -532,6 +666,7 @@ mod tests {
         cfg.provider = ProviderKind::Codex;
         cfg.voice.feedback_mode = VoiceFeedbackMode::Conversational;
         assert!(!enabled(&cfg));
+        assert!(!cfg.voice.codex_background_thinking);
         cfg.voice.codex_task_replies = true;
         assert!(enabled(&cfg));
         cfg.voice.feedback_mode = VoiceFeedbackMode::Silent;

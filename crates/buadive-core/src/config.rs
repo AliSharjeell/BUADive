@@ -490,6 +490,9 @@ pub struct VoiceConfig {
     /// Separate permission for extra Codex requests using task context and screenshots.
     #[serde(default)]
     pub codex_task_replies: bool,
+    /// Permit extra read-only Codex workers for complex questions during a task.
+    #[serde(default)]
+    pub codex_background_thinking: bool,
     /// Speech synthesis provider. The ElevenLabs API is only called when replies are enabled.
     #[serde(default)]
     pub speech_output: SpeechOutput,
@@ -637,6 +640,7 @@ impl Default for VoiceConfig {
             feedback_mode: VoiceFeedbackMode::Silent,
             narrate_task_execution: None,
             codex_task_replies: false,
+            codex_background_thinking: false,
             speech_output: SpeechOutput::Piper,
             elevenlabs_api_key: String::new(),
             elevenlabs_voice_id: String::new(),
