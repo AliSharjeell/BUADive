@@ -54,8 +54,9 @@ refuses that `done` twice at most. Excalidraw goes back to the selection tool af
 each shape, so `shapes.rs` chooses the shape tool again before every drag.
 
 Games, video and canvas pages have no controls to read. The harness finds the picture
-(`media_region`), sends frames of just that region, and caps waits at 3 seconds,
-because a game does not wait for the model.
+(`media_region`: an image filling a quarter of a page with few controls, or a twelfth when
+nothing else is written there, as a fixed-size game in a maximized window), sends frames of
+just that region, and caps waits at 3 seconds, because a game does not wait for the model.
 
 A model call per move is far too slow for a moving or timed game, so the planner writes a
 short [Rhai](https://rhai.rs) script once and `play` (`play.rs`) runs it on the game

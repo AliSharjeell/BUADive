@@ -7772,6 +7772,13 @@ pub(crate) fn media_region(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
     if controls.count() > 8 {
         return None;
     }
+    // A game whose canvas does not grow with the window is a small part of a maximized one. A
+    // page with next to nothing else written on it is still read from the picture.
+    let words = snap.nodes.iter().filter(|n| {
+        let (x, y) = n.center();
+        n.role == "text" && page.contains_point(x, y)
+    });
+    let smallest_share = if words.count() <= 4 { 12 } else { 4 };
     snap.nodes
         .iter()
         .filter(|n| n.role == "img")
@@ -7781,7 +7788,7 @@ pub(crate) fn media_region(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
             right: n.rect.right.min(page.right),
             bottom: n.rect.bottom.min(page.bottom),
         })
-        .filter(|r| r.width() >= 320 && r.height() >= 240 && r.area() * 4 >= page.area())
+        .filter(|r| r.width() >= 320 && r.height() >= 240 && r.area() * smallest_share >= page.area())
         .max_by_key(buadive_uia::Rect::area)
 }
 
@@ -7870,6 +7877,11 @@ fn a_game_page_is_read_from_its_picture() {
         ..Default::default()
     };
     assert_eq!(media_region(&snap), Some(Rect { left: 330, top: 90, right: 2740, bottom: 1837 }));
+    // A small canvas in a maximized window, until the page has prose around it.
+    let mut small = UiSnapshot { nodes: vec![node("doc", 0, 135, 3840, 2100), node("img", 0, 135, 1200, 795)], ..snap.clone() };
+    assert_eq!(media_region(&small), Some(Rect { left: 0, top: 135, right: 1200, bottom: 795 }));
+    small.nodes.extend((0..5).map(|i| node("text", 1300, 200 + i * 60, 2000, 240 + i * 60)));
+    assert_eq!(media_region(&small), None);
     // A page full of controls is read whole.
     snap.nodes.extend((0..9).map(|i| node("btn", 10, 100 + i * 50, 60, 140 + i * 50)));
     assert_eq!(media_region(&snap), None);
