@@ -63,7 +63,10 @@ picture about 60 times a second. It reads pixels (colour patches, board cells, w
 and presses game keys or the mouse, in the coordinates of the newest screenshot. It cannot
 press Ctrl, Alt, Windows or Escape, or click a send, buy or delete button. It ends on Stop,
 when the window loses focus, when the picture stops changing or at its time limit, and
-returns its report with the final picture. A click takes about 115 ms to show (350 ms on an Android
+returns its report with the final picture. On Windows `play` reads that picture through Desktop
+Duplication (`buadive-cursor/src/screenshot/duplication.rs`): the GPU copies the game's part of
+the screen and only the pixels of the smaller picture are read, about 1 ms for a whole 4K screen
+where GDI takes about 50. GDI remains the fallback. A click takes about 115 ms to show (350 ms on an Android
 emulator), so the look after a click or a short swipe waits for that spot to
 change and learns the delay as it goes; otherwise a script hits the same target again. Clicks and drags on points that
 another window or the taskbar covers are not sent. There are no per-game solvers: the

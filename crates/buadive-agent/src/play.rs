@@ -8,9 +8,9 @@ use crate::executor::ShotTransform;
 use anyhow::{anyhow, Result};
 use buadive_core::SteeringHub;
 use buadive_cursor::{
-    capture_region_bgra, emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
+    emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
     foreground_window_rect, hover_point, mouse_click, mouse_drag_cancellable, on_window, set_key, BatchCursorScope,
-    DragOptions,
+    DragOptions, RegionCapture,
 };
 use buadive_providers::is_consequential_label;
 use buadive_uia::{Rect, UiSnapshot};
@@ -658,6 +658,7 @@ struct Desktop {
     /// Buttons that send, buy or delete, by screen rectangle.
     blocked: Vec<(String, Rect)>,
     pointer: bool,
+    capture: RegionCapture,
 }
 
 impl Desktop {
@@ -680,7 +681,7 @@ impl Desktop {
 impl PlayIo for Desktop {
     fn frame(&mut self) -> Result<Vec<u8>> {
         let a = self.area;
-        capture_region_bgra((a.orig_left, a.orig_top, a.orig_width, a.orig_height), (a.img_width, a.img_height))
+        self.capture.frame((a.orig_left, a.orig_top, a.orig_width, a.orig_height), (a.img_width, a.img_height))
     }
 
     fn key(&mut self, key: &str, down: bool) -> Result<()> {
@@ -757,6 +758,7 @@ pub(crate) async fn on_desktop(
         hub,
         blocked,
         pointer,
+        capture: RegionCapture::default(),
     };
     let report = tokio::task::spawn_blocking(move || {
         // The user's pointer goes back where it was once, after the whole game.

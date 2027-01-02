@@ -51,8 +51,8 @@ pub use window_layout::{arrange_windows, snap_window, Layout, Monitor, Side};
 pub use screenshot::{
     capture_raw_bgra_frame, capture_region_bgra, capture_screenshot, capture_screenshot_with_som,
     capture_snippet,
-    capture_snippet_sized, RawBgraFrame, ScreenResolution, ScreenshotResult, ScreenshotScope,
-    SnippetResult,
+    capture_snippet_sized, RawBgraFrame, RegionCapture, ScreenResolution, ScreenshotResult,
+    ScreenshotScope, SnippetResult,
 };
 pub use som::{
     apply_set_of_mark, candidates_to_number_annotations, format_som_legend, stamp_set_of_mark_jpeg,

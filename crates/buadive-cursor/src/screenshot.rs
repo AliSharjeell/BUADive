@@ -13,6 +13,9 @@ mod platform;
 #[cfg(target_os = "linux")]
 #[path = "screenshot/linux.rs"]
 mod platform;
+#[cfg(windows)]
+#[path = "screenshot/duplication.rs"]
+mod duplication;
 
 pub(crate) use platform::{capture_scaled_bgra, foreground_hwnd, primary_screen, window_rect};
 #[cfg(target_os = "macos")]
@@ -259,6 +262,44 @@ pub fn capture_region_bgra(
     return capture_scaled_bgra(None, left, top, width, height, out_w, out_h);
 }
 
+/// [`capture_region_bgra`] for a loop that reads one region again and again. On Windows the GPU
+/// copies it, which takes a few milliseconds for a whole 4K screen where GDI takes about 50.
+#[derive(Default)]
+pub struct RegionCapture {
+    #[cfg(windows)]
+    gpu: Option<duplication::Duplicator>,
+    #[cfg(windows)]
+    failures: u8,
+}
+
+impl RegionCapture {
+    pub fn frame(&mut self, region: (i32, i32, i32, i32), out: (i32, i32)) -> Result<Vec<u8>> {
+        #[cfg(windows)]
+        if self.failures < 3 {
+            match self.gpu_frame(region, out) {
+                Ok(frame) => return Ok(frame),
+                Err(error) => {
+                    tracing::debug!(%error, "screen duplication failed; using GDI");
+                    self.failures += 1;
+                    self.gpu = None;
+                }
+            }
+        }
+        capture_region_bgra(region, out)
+    }
+
+    #[cfg(windows)]
+    fn gpu_frame(&mut self, region: (i32, i32, i32, i32), (w, h): (i32, i32)) -> Result<Vec<u8>> {
+        let mut gpu = match self.gpu.take().filter(|gpu| gpu.region() == region) {
+            Some(gpu) => gpu,
+            None => duplication::Duplicator::new(region)?,
+        };
+        let frame = gpu.frame(w, h)?;
+        self.gpu = Some(gpu);
+        Ok(frame)
+    }
+}
+
 /// Ultra-fast pure-Rust screenshot (96p / 144p / 240p / 360p / 480p / 720p JPEG).
 pub fn capture_screenshot(
     resolution: ScreenResolution,
@@ -470,6 +511,37 @@ pub fn capture_snippet_sized(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test -p buadive-cursor --release -- --ignored gpu_copy --nocapture`, with the screen on.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads the real screen"]
+    fn the_gpu_copy_matches_gdi() {
+        use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        // A maximized window's rect reaches past the screen on every side.
+        let (_, _, w, h) = primary_screen();
+        let (region, out) = ((-12, -12, w + 24, h - 60), (854, 480));
+        let mut capture = RegionCapture::default();
+        let gpu = capture.frame(region, out).unwrap();
+        assert!(capture.gpu.is_some(), "fell back to GDI");
+        let gdi = capture_region_bgra(region, out).unwrap();
+        let close = gpu
+            .chunks_exact(4)
+            .zip(gdi.chunks_exact(4))
+            .filter(|(a, b)| a[..3].iter().zip(&b[..3]).all(|(x, y)| x.abs_diff(*y) < 40))
+            .count();
+        let share = close as f64 / (out.0 * out.1) as f64;
+        let timed = |capture: &mut dyn FnMut()| {
+            let started = std::time::Instant::now();
+            (0..30).for_each(|_| capture());
+            started.elapsed() / 30
+        };
+        let gpu_time = timed(&mut || drop(capture.frame(region, out).unwrap()));
+        let gdi_time = timed(&mut || drop(capture_region_bgra(region, out).unwrap()));
+        println!("{region:?}: GPU {gpu_time:?}, GDI {gdi_time:?}, {:.1}% of pixels the same", share * 100.0);
+        assert!(share > 0.9, "{share}");
+    }
 
     #[test]
     fn parses_sub_480p_resolutions_and_preserves_aspect_ratio() {
