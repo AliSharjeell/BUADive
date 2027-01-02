@@ -48,6 +48,100 @@ impl VerificationCheck {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextReadback {
+    Match { control: String },
+    Mismatch {
+        control: String,
+        expected: String,
+        actual: String,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+fn normalize_text_readback(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn looks_masked(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| matches!(ch, '*' | '•' | '●' | '∙' | '·' | '◦'))
+}
+
+/// Compares a type_text request with readable UIA value data. Append mode permits
+/// surrounding existing text; clear mode requires the whole value to match.
+pub fn verify_typed_text(
+    snap: &UiSnapshot,
+    id: Option<&str>,
+    name: Option<&str>,
+    expected: &str,
+    clear: bool,
+) -> TextReadback {
+    if expected.is_empty() && !clear {
+        return TextReadback::Unavailable {
+            reason: "An empty append has no text to verify.".into(),
+        };
+    }
+    let node = snap.find_node(id, name).or_else(|| {
+        if id.is_none() && name.is_none() {
+            snap.nodes
+                .iter()
+                .find(|node| node.has_focus && matches!(node.role.as_str(), "edit" | "doc"))
+        } else {
+            None
+        }
+    });
+    let Some(node) = node else {
+        return TextReadback::Unavailable {
+            reason: "Typed-text target is not readable in the post-action UIA snapshot.".into(),
+        };
+    };
+    if node.is_protected {
+        return TextReadback::Unavailable {
+            reason: format!(
+                "Control '{}' is protected; text readback is unavailable.",
+                node.name
+            ),
+        };
+    }
+    let Some(actual) = node.value.as_deref() else {
+        return TextReadback::Unavailable {
+            reason: format!(
+                "Control '{}' does not expose a readable text value.",
+                node.name
+            ),
+        };
+    };
+    if looks_masked(actual) {
+        return TextReadback::Unavailable {
+            reason: format!("Control '{}' exposes only a masked text value.", node.name),
+        };
+    }
+
+    let expected = normalize_text_readback(expected);
+    let actual = normalize_text_readback(actual);
+    let matches = if clear {
+        actual == expected
+    } else {
+        actual.contains(&expected)
+    };
+    if matches {
+        TextReadback::Match {
+            control: node.name.clone(),
+        }
+    } else {
+        TextReadback::Mismatch {
+            control: node.name.clone(),
+            expected,
+            actual,
+        }
+    }
+}
+
 /// Strict D4.4 evidence ladder ordered from cheapest local check to full-scene fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EvidenceLevel {
@@ -475,30 +569,19 @@ pub fn verify_field_value(
     name: Option<&str>,
     expected: &str,
 ) -> VerificationCheck {
-    let Some(node) = snap.find_node(id, name) else {
-        return VerificationCheck::uncertain("Target input control is no longer visible in UIA.");
-    };
-    let want = expected.trim();
-    if let Some(ref val) = node.value {
-        if val.contains(want) {
-            return VerificationCheck::verified(format!(
-                "Verified field '{}' contains expected text ({} chars).",
-                node.name,
-                want.chars().count()
-            ));
+    match verify_typed_text(snap, id, name, expected, true) {
+        TextReadback::Match { control } => {
+            VerificationCheck::verified(format!("Verified exact text in control '{control}'."))
         }
-        return VerificationCheck::checking(format!(
-            "Field '{}' value '{}' does not yet match expected '{}'.",
-            node.name, val, want
-        ));
+        TextReadback::Mismatch {
+            control,
+            expected,
+            actual,
+        } => VerificationCheck::checking(format!(
+            "Field '{control}' value '{actual}' does not match expected '{expected}'."
+        )),
+        TextReadback::Unavailable { reason } => VerificationCheck::uncertain(reason),
     }
-    if node.name.contains(want) {
-        return VerificationCheck::verified(format!("Verified control text contains '{}'.", want));
-    }
-    VerificationCheck::uncertain(format!(
-        "Control '{}' does not expose ValuePattern readback; inspect region if confirmation is required.",
-        node.name
-    ))
 }
 
 /// Verifies an app or URL launch by inspecting process name, window title, or browser document URL.
@@ -691,6 +774,71 @@ mod tests {
 
         wa.nodes.push(node("e68", "edit", "Type a message", None, Rect { left: 500, top: 980, right: 1700, bottom: 1020 }));
         assert_eq!(verify_whatsapp_chat_ready(&wa, "Ahmed").state, VerificationState::Verified);
+    }
+
+    #[test]
+    fn type_text_readback_requires_content_equality_or_append_containment() {
+        let mut snap = UiSnapshot::default();
+        let mut field = node("e2", "edit", "Text editor", None, Rect::default());
+        field.value = Some("hello world".into());
+        snap.nodes.push(field);
+
+        assert_eq!(
+            verify_typed_text(&snap, Some("e2"), None, "hello world", true),
+            TextReadback::Match {
+                control: "Text editor".into()
+            }
+        );
+        for (expected, actual) in [
+            ("i'm ultimaterm", "i'm mmmmmmmmmm"),
+            ("hello world", "hello ddddd"),
+            ("this is me", "his is me"),
+        ] {
+            snap.nodes[0].value = Some(actual.into());
+            assert!(matches!(
+                verify_typed_text(&snap, Some("e2"), None, expected, true),
+                TextReadback::Mismatch { .. }
+            ));
+        }
+
+        snap.nodes[0].value = Some("existing text plus hello world".into());
+        assert!(matches!(
+            verify_typed_text(&snap, Some("e2"), None, "hello world", false),
+            TextReadback::Match { .. }
+        ));
+        assert!(matches!(
+            verify_typed_text(&snap, Some("e2"), None, "hello world", true),
+            TextReadback::Mismatch { .. }
+        ));
+        assert!(matches!(
+            verify_typed_text(&snap, Some("e2"), None, "", false),
+            TextReadback::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn type_text_readback_does_not_claim_masked_or_unreadable_values() {
+        let mut snap = UiSnapshot::default();
+        let mut field = node("e2", "edit", "Password", None, Rect::default());
+        field.value = Some("••••••".into());
+        snap.nodes.push(field.clone());
+        assert!(matches!(
+            verify_typed_text(&snap, Some("e2"), None, "secret", true),
+            TextReadback::Unavailable { .. }
+        ));
+
+        snap.nodes[0].value = None;
+        assert!(matches!(
+            verify_typed_text(&snap, Some("e2"), None, "secret", true),
+            TextReadback::Unavailable { .. }
+        ));
+
+        snap.nodes[0].value = Some("secret".into());
+        snap.nodes[0].is_protected = true;
+        assert!(matches!(
+            verify_typed_text(&snap, Some("e2"), None, "secret", true),
+            TextReadback::Unavailable { .. }
+        ));
     }
 
     #[test]

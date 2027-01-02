@@ -1368,7 +1368,6 @@ impl ToolExecutor {
                 summary = format!("Typing \"{}\"", short_label(text, 18));
                 let matched_node = last_snap.and_then(|s| s.find_node(id, name));
 
-
                 if let Some(node) = matched_node.filter(|n| n.role == "edit" && n.name.to_lowercase().contains("comment")) {
                     if !matches!(self.uia.verify_target(&node.id,&node.role,&node.name,node.rect).await,
                         Ok(buadive_uia::TargetVerification::Matched { center }) if center == node.center()) {
@@ -1404,7 +1403,30 @@ impl ToolExecutor {
                                 fg_hwnd,
                             );
                             if window != 0 {
-                                let _ = focus_window_by_hwnd(window);
+                                let focus_result = focus_window_by_hwnd(window);
+                                #[cfg(windows)]
+                                if fg_hwnd != Some(window) {
+                                    focus_result?;
+                                    let focused =
+                                        tokio::time::timeout(Duration::from_millis(250), async {
+                                            loop {
+                                                if foreground_window_rect()
+                                                    .is_some_and(|(fg, ..)| fg == window)
+                                                {
+                                                    break;
+                                                }
+                                                tokio::time::sleep(Duration::from_millis(10)).await;
+                                            }
+                                        })
+                                        .await;
+                                    anyhow::ensure!(
+                                        focused.is_ok(),
+                                        "Timed out waiting for the target window to receive focus before typing"
+                                    );
+                                    tokio::time::sleep(Duration::from_millis(40)).await;
+                                }
+                                #[cfg(not(windows))]
+                                let _ = focus_result;
                             }
                             if !preserve_caret {
                                 let focused = self.uia.focus(&node.id).await;

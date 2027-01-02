@@ -13,6 +13,9 @@ mod platform;
 #[path = "input/linux.rs"]
 mod platform;
 
+#[cfg(any(windows, test))]
+mod typing;
+
 #[cfg(target_os = "linux")]
 pub use platform::{independent_score_tap, independent_tap};
 
