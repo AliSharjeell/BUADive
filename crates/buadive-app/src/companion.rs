@@ -344,6 +344,7 @@ pub struct CompanionState {
     text_session: u64,
     selected_run_id: Option<String>,
     pending_clear_recent: Vec<CompletedRun>,
+    recent_search_edit: TextEdit,
     fresh_session: bool,
     details: bool,
     open_trace: Option<String>,
@@ -517,6 +518,7 @@ impl CompanionState {
             intro_seconds: 0.,
             selected_run_id: None,
             pending_clear_recent: Vec::new(),
+            recent_search_edit: TextEdit::new(""),
             toast: None,
             live_status: deps.harness.status(),
             voice_ui: deps.companion_voice(),
@@ -702,6 +704,7 @@ impl CompanionState {
             intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
             pending_clear_recent: Vec::new(),
+            recent_search_edit: TextEdit::new(""),
             toast: None,
             live_status: LiveStatus {
                 running: false,
@@ -4095,6 +4098,58 @@ mod tests {
     }
 
     #[test]
+    fn recent_activity_search_filters_titles_and_summaries_without_changing_selection() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let run = |id: &str, goal: &str, summary: Option<&str>| RunTrace {
+                run_id: id.into(),
+                success: Some(true),
+                summary: summary.map(str::to_owned),
+                ..RunTrace::new(goal, "codex", "test", "low")
+            };
+            state.runs = vec![
+                run("title", "Open YouTube", None),
+                run("summary", "Find a tutorial", Some("Found a video on YouTube.")),
+                run("selected", "Open Calculator", None),
+            ];
+            state.selected_run_id = Some("selected".into());
+            state.fresh_session = false;
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if layout::Layout::new(size).compact {
+                rt.click("mobile-recent");
+            }
+
+            rt.click_by_role("textbox", "Search recent activity");
+            rt.paste("  YOUTUBE  ");
+            rt.frame(0.1);
+            let (_, summary_y) = rt.find("run-summary").expect("summary match");
+            let (_, title_y) = rt.find("run-title").expect("title match");
+            assert!(summary_y < title_y);
+            assert!(rt.find("run-selected").is_none());
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("selected"));
+            assert_eq!(rt.state.runs.len(), 3);
+
+            rt.paste("missing");
+            rt.frame(0.1);
+            assert!(rt.find("run-summary").is_none());
+            assert!(rt.elements().iter().any(|element| {
+                element.text.as_deref() == Some("No matching runs")
+            }));
+
+            rt.click_by_role("button", "Clear search");
+            assert!(rt.state.recent_search_edit.text.is_empty());
+            assert!(rt.find("run-selected").is_some());
+
+            rt.click_by_role("textbox", "Search recent activity");
+            rt.paste("tutorial");
+            rt.frame(0.1);
+            rt.click("run-summary");
+            assert_eq!(rt.state.selected_run_id.as_deref(), Some("summary"));
+        }
+    }
+
+    #[test]
     fn recent_activity_can_scroll_to_and_open_the_oldest_run() {
         for size in [(1140., 720.), (390., 700.)] {
             let mut state = CompanionState::preview_demo();
@@ -4243,6 +4298,10 @@ mod tests {
                 rt.click("mobile-recent");
             }
             assert!(rt.find("remove-run-active").is_none());
+            if layout::Layout::new(size).compact {
+                let (x, y) = rt.find("run-active").expect("newest run");
+                rt.wheel(x, y, -10_000.);
+            }
             rt.click("remove-run-first");
             assert!(rt.find("run-first").is_none());
             assert_eq!(rt.state.selected_run_id.as_deref(), Some("second"));
