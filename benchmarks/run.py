@@ -20,7 +20,7 @@ import agent_task
 here = Path(__file__).resolve().parent
 local = Path(os.environ["LOCALAPPDATA"]) / "BUADive-Computer"
 rtbench = Path(os.environ.get("BUADIVE_RTBENCH", local / "RealtimeBench"))
-stamp = time.strftime("%Y%m%d-%H%M")
+stamp = time.strftime("%Y%m%d-%H%M%S")
 out = local / "bench-results" / stamp
 provider = os.environ.get("TASK_PROVIDER", "codex")
 model = os.environ.get("TASK_MODEL", "gpt-6.1-terra")

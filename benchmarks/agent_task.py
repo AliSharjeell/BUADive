@@ -62,7 +62,7 @@ def focus(target):
 
 def run(out, page, word, goal):
     """Runs the task and returns {"seconds", "titles", "log"}."""
-    out = Path(out)
+    out, page = Path(out), str(page)
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, RUST_LOG="warn")
     if os.environ.get("TASK_CODEX_HOME"):
