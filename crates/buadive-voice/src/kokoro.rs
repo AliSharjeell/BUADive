@@ -131,9 +131,11 @@ impl Kokoro {
         );
         let phonemizer = Espeak::shared()?;
         let env = ensure_ort_env(&model)?;
+        // Keep the two-thread default on smaller systems. Leave room for recognition.
+        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4));
         let session = Session::builder(&env)
             .map_err(|error| anyhow!("creating Kokoro ONNX session: {error}"))?
-            .with_intra_threads(2)
+            .with_intra_threads(threads)
             .map_err(|error| anyhow!("setting Kokoro intra-op threads: {error}"))?
             .with_inter_threads(1)
             .map_err(|error| anyhow!("setting Kokoro inter-op threads: {error}"))?
@@ -190,6 +192,7 @@ impl Kokoro {
                 remaining = &remaining[1..];
             }
         }
+        pcm.drain(..leading_padding(&pcm));
         Ok(pcm)
     }
 
@@ -223,6 +226,16 @@ impl Kokoro {
         );
         Ok(())
     }
+}
+
+// Kokoro often emits ~300 ms of near-silence. At 24 kHz, keep 50 ms
+// ahead of the first sample above -66 dBFS, and never trim inside speech.
+fn leading_padding(pcm: &[i16]) -> usize {
+    const PREROLL: usize = 24 * 50;
+    const LIMIT: usize = 24 * 300;
+    pcm.iter()
+        .position(|sample| sample.unsigned_abs() > 16)
+        .map_or(0, |first| first.saturating_sub(PREROLL).min(LIMIT))
 }
 
 fn chunk_end(tokens: &[i64], space: i64) -> usize {
@@ -387,6 +400,20 @@ fn preserve_punctuation(character: char, previous: Option<char>, next: Option<ch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_leading_padding_is_trimmed_and_soft_attacks_have_preroll() {
+        assert_eq!(leading_padding(&[]), 0);
+        assert_eq!(leading_padding(&[i16::MIN]), 0);
+        let mut samples = vec![5; 24 * 500];
+        assert_eq!(leading_padding(&samples), 0);
+        samples[24 * 450] = 500;
+        assert_eq!(leading_padding(&samples), 24 * 300);
+        samples[24 * 310] = -17;
+        assert_eq!(leading_padding(&samples), 24 * 260);
+        samples[24] = 18;
+        assert_eq!(leading_padding(&samples), 0);
+    }
 
     #[test]
     fn chunks_fit_the_model_and_prefer_word_boundaries() {
