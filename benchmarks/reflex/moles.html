@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bua-moles</title>
+<body style="margin:0;background:#4d7c0f">
+<canvas id="c" width="800" height="440" aria-label="game"></canvas>
+<script src="common.js"></script>
+<script>
+const DURATION = 20000, HOLES = [];
+for (let row = 0; row < 3; row++) for (let col = 0; col < 3; col++) HOLES.push({ x: 220 + col * 180, y: 110 + row * 130, mole: 0, hit: 0 });
+let score = 0, escaped = 0, misses = 0, nextAt = 0;
+setup('moles', {
+  start() { nextAt = 200; },
+  down(p) {
+    const h = HOLES.find(h => h.mole && Math.hypot(p.x - h.x, p.y - (h.y - 30)) < 40);
+    if (h) { score++; h.mole = 0; h.hit = performance.now(); } else misses++;
+  },
+  step(dt, t) {
+    const now = performance.now();
+    if (t >= nextAt) {
+      const free = HOLES.filter(h => !h.mole);
+      if (free.length) free[Math.floor(Math.random() * free.length)].mole = now;
+      nextAt = t + 450;
+    }
+    for (const h of HOLES) if (h.mole && now - h.mole > 900) { h.mole = 0; escaped++; }
+    if (t >= DURATION) finish({ score, escaped, misses });
+  },
+  draw(now) {
+    g.fillStyle = '#65a30d'; g.fillRect(0, 0, W, H);
+    for (const h of HOLES) {
+      g.fillStyle = '#1c1917'; g.beginPath(); g.ellipse(h.x, h.y, 55, 18, 0, 0, 7); g.fill();
+      if (h.mole) {
+        g.fillStyle = '#8b5a2b'; g.beginPath(); g.ellipse(h.x, h.y - 30, 34, 38, 0, 0, 7); g.fill();
+        g.fillStyle = '#fff'; g.beginPath(); g.arc(h.x - 11, h.y - 42, 7, 0, 7); g.arc(h.x + 11, h.y - 42, 7, 0, 7); g.fill();
+        g.fillStyle = '#000'; g.beginPath(); g.arc(h.x - 11, h.y - 42, 3, 0, 7); g.arc(h.x + 11, h.y - 42, 3, 0, 7); g.fill();
+        g.fillStyle = '#f9a8d4'; g.beginPath(); g.arc(h.x, h.y - 28, 7, 0, 7); g.fill();
+      } else if (now - h.hit < 200) { g.fillStyle = '#fde047'; g.font = 'bold 22px sans-serif'; g.textAlign = 'center'; g.fillText('+1', h.x, h.y - 40); }
+    }
+    if (!game.running && !game.over) hint('Click to start, then hit the moles');
+  },
+});
+</script>

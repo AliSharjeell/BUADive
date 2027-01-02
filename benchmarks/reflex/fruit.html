@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bua-fruit</title>
+<body style="margin:0;background:#3f2d20">
+<canvas id="c" width="800" height="440" aria-label="game"></canvas>
+<script src="common.js"></script>
+<script>
+const DURATION = 20000, COLOURS = ['#dc2626', '#f97316', '#84cc16', '#facc15'];
+let things = [], sliced = 0, dropped = 0, bombs = 0, nextAt = 0, trail = [];
+function launch() {
+  const bomb = Math.random() < 0.18;
+  things.push({ x: 120 + Math.random() * 560, y: H + 30, vx: (Math.random() - 0.5) * 2.4, vy: -(11 + Math.random() * 2.2),
+    r: bomb ? 24 : 28, bomb, colour: bomb ? '#111111' : COLOURS[Math.floor(Math.random() * COLOURS.length)] });
+}
+// Whether the stroke from a to b passes within r of c.
+function crosses(a, b, c) {
+  const dx = b.x - a.x, dy = b.y - a.y, len = dx * dx + dy * dy;
+  const t = len ? Math.max(0, Math.min(1, ((c.x - a.x) * dx + (c.y - a.y) * dy) / len)) : 0;
+  return Math.hypot(a.x + t * dx - c.x, a.y + t * dy - c.y) < c.r;
+}
+setup('fruit', {
+  start() { nextAt = 100; },
+  move(from, to) {
+    if (!to.down) return;
+    trail.push({ x: to.x, y: to.y, at: performance.now() });
+    for (const o of things) if (!o.gone && crosses(from, to, o)) { o.gone = true; if (o.bomb) bombs++; else sliced++; }
+  },
+  step(dt, t) {
+    if (t >= nextAt) { launch(); if (Math.random() < 0.3) launch(); nextAt = t + 900; }
+    for (const o of things) { o.x += o.vx * dt; o.y += o.vy * dt; o.vy += 0.18 * dt; }
+    for (const o of things) if (!o.gone && o.y > H + 60 && o.vy > 0) { o.gone = true; if (!o.bomb) dropped++; }
+    things = things.filter(o => !o.gone);
+    if (t >= DURATION) finish({ sliced, dropped, bombs });
+  },
+  draw(now) {
+    g.fillStyle = '#5b4030'; g.fillRect(0, 0, W, H);
+    for (const o of things) {
+      g.fillStyle = o.colour; g.beginPath(); g.arc(o.x, o.y, o.r, 0, 7); g.fill();
+      if (o.bomb) {
+        g.strokeStyle = '#ef4444'; g.lineWidth = 6; g.beginPath();
+        g.moveTo(o.x - 10, o.y - 10); g.lineTo(o.x + 10, o.y + 10); g.moveTo(o.x + 10, o.y - 10); g.lineTo(o.x - 10, o.y + 10); g.stroke();
+      } else { g.fillStyle = '#166534'; g.beginPath(); g.ellipse(o.x + 8, o.y - o.r, 10, 5, -0.6, 0, 7); g.fill(); }
+    }
+    trail = trail.filter(p => now - p.at < 100);
+    if (trail.length > 1) { g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); trail.forEach((p, i) => i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)); g.stroke(); }
+    if (!game.running && !game.over) hint('Click to start, then drag through fruit. Never through a bomb');
+  },
+});
+</script>

@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bua-flights searching nothing yet</title>
+<style>
+  body { font: 18px system-ui; margin: 40px; }
+  label { display: block; margin: 14px 0; }
+  input[type=text] { font-size: 18px; padding: 6px; width: 260px; }
+  button { font-size: 18px; padding: 8px 22px; }
+  #results { margin-top: 24px; font-size: 20px; }
+</style>
+<h1>Flight search</h1>
+<form id="f">
+  <label>From <input type="text" id="from" value="Lahore" aria-label="From"></label>
+  <label>To <input type="text" id="to" placeholder="City" aria-label="To"></label>
+  <label><input type="checkbox" id="direct"> Direct flights only</label>
+  <button>Search flights</button>
+</form>
+<div id="results"></div>
+<script>
+const searches = [];
+document.getElementById('f').addEventListener('submit', e => {
+  e.preventDefault();
+  const to = document.getElementById('to').value.trim();
+  const direct = document.getElementById('direct').checked;
+  searches.push(`${to}${direct ? '+direct' : ''}`);
+  document.title = `bua-flights last=${to} direct=${direct} all=${searches.join(',')}`;
+  document.getElementById('results').textContent =
+    `${direct ? 'Direct flights' : 'Flights'} from Lahore to ${to}: 3 results`;
+});
+</script>

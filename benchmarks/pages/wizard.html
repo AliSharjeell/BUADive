@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bua-wizard ready</title>
+<body style="font:16px sans-serif;margin:24px">
+<div id="app"></div>
+<script>
+const app = document.getElementById('app');
+let plan = '', name = '';
+// Each screen appears a little after the click, as real apps do.
+const show = (html, wire) => setTimeout(() => { app.innerHTML = html; wire && wire(); }, 350);
+function start() {
+  show('<h2>Welcome</h2><button id="go">Start setup</button>', () => go.onclick = plans);
+}
+function plans() {
+  const row = p => `<tr><td>${p}</td><td>${p === 'Pro' ? '$12' : p === 'Team' ? '$30' : '$0'}</td><td><button data-plan="${p}">Choose</button></td></tr>`;
+  show('<h2>Pick a plan</h2><table>' + ['Basic', 'Pro', 'Team'].map(row).join('') + '</table>', () =>
+    app.querySelectorAll('button').forEach(b => b.onclick = () => { plan = b.dataset.plan; details(); }));
+}
+function details() {
+  show('<h2>Your details</h2><label>Name <input id="nm" aria-label="Name"></label> <label><input type="checkbox" id="news"> Newsletter</label> <button id="next">Continue</button>',
+    () => next.onclick = () => { name = nm.value; const n = news.checked; confirm_(n); });
+}
+function confirm_(news) {
+  show('<h2>Almost done</h2><button id="back">Back</button> <button id="fin">Finish setup</button>', () => {
+    back.onclick = details;
+    fin.onclick = () => { document.title = `bua-wizard done plan=${plan} name=${name} news=${news}`; app.innerHTML = '<h2>All set</h2>'; };
+  });
+}
+start();
+</script>
+</body>
