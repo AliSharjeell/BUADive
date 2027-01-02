@@ -2399,6 +2399,11 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
             state.permissions = settings::permissions::Permissions::preview(screen == "permissions");
         }
         "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
+        "language-menu" => {
+            state.tab = ActiveTab::Models;
+            state.settings_page = 2;
+            state.language_picker.open();
+        }
         "byok" | "trace-engine" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 0;
