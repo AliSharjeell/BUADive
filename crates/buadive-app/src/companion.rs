@@ -1077,17 +1077,17 @@ impl CompanionState {
         self.commit_custom_stt_settings();
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else {
             self.custom_stt_test_status =
-                Some((false, "Connection test is unavailable in preview mode.".into()));
+                Some((false, tr(self.lang(), "Connection test is unavailable in preview mode.").into()));
             return;
         };
         let config = self.cfg_snapshot.voice.custom_stt_api.clone();
-        self.custom_stt_test_status = Some((false, "Testing endpoint and API key…".into()));
+        self.custom_stt_test_status = Some((false, tr(self.lang(), "Testing endpoint and API key…").into()));
         deps.runtime.spawn(async move {
             let result = buadive_voice::custom_stt::test_connection(&config).await;
             handle.update(move |state, _| {
                 state.custom_stt_test_status = Some(match result {
-                    Ok(()) => (true, "Connection successful".into()),
-                    Err(error) => (false, format!("Connection failed: {error:#}")),
+                    Ok(()) => (true, tr(state.lang(), "Connection successful").into()),
+                    Err(error) => (false, format!("{} {error:#}", tr(state.lang(), "Connection failed:"))),
                 });
             });
         });
