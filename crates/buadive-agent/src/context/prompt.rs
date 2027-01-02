@@ -77,7 +77,7 @@ The script is Rhai (Rust-like: let, if, while, loop, for i in 0..n, arrays, #{ma
 - find(c,x,y,w,h[,tol]) and find_other(...) give patches [#{x,y,w,h,n,color}], largest first, x,y = centre, color = the patch's average (tells a bomb from a fruit better than one pixel)
 - screen colours can differ from what you expect by 40+ (colour profiles): take them from print(color(x,y)) or a patch's color, or search for what differs from the background
 - positions judged by eye from the picture can be tens of pixels off: have the script find things by colour rather than typing their coordinates
-- a box that watches for something coming must start ahead of your own character where it is once the game runs (many games move it at the start) and find nothing while nothing is coming: start the game, look, print what the box finds, and move it if it already finds something
+- a box that watches for something coming must never hold your own character, and many games move it when play starts: find your character in each frame (or read its front edge once it is running) and begin the box a margin past that edge, not at a number typed in advance. It finds nothing while nothing is coming: print what it finds after starting, and fix it if that is not so
 - get past menus, adverts and tutorial prompts with the ordinary tools first, then have the script react to what it sees: pressing keys on a timer without looking loses. Where things come at you on a busy or 3D background, find them with objects()
 - changed(x,y,w,h): how many pixels changed since the last look(); moved(x,y,w,h): the changed patches, as find() gives them
 - grid(x,y,w,h,cols,rows): rows of cell colours, for boards
