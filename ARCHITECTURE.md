@@ -64,7 +64,8 @@ picture about 60 times a second. It reads pixels (colour patches, board cells, w
 and presses game keys or the mouse, in the coordinates of the newest screenshot. It cannot
 press Ctrl, Alt, Windows or Escape, or click a send, buy or delete button. It ends on Stop,
 when the window loses focus, when the picture stops changing or at its time limit, and
-returns its report with the final picture. On Windows `play` reads that picture through Desktop
+returns its report with the final picture. Dive-Vision's background reads pause meanwhile:
+on a laptop GPU they slowed the script from 70 frames a second to 11. On Windows `play` reads that picture through Desktop
 Duplication (`buadive-cursor/src/screenshot/duplication.rs`): the GPU copies the game's part of
 the screen and only the pixels of the smaller picture are read, about 1 ms for a whole 4K screen
 where GDI takes about 50. GDI remains the fallback. A click takes about 50 ms to show on a

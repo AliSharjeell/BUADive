@@ -18,6 +18,7 @@ use rhai::{Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map, Position
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const MIN_FRAME: Duration = Duration::from_millis(12);
@@ -722,6 +723,29 @@ impl PlayIo for Desktop {
 }
 
 /// Plays `script` on the frame described by `area`, which must be part of `snap`'s window.
+static PLAYING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a script is playing. The local eyes wait meanwhile: on a laptop GPU their reads
+/// slowed a game loop from 70 frames a second to 11.
+pub(crate) fn playing() -> bool {
+    PLAYING.load(Ordering::Acquire) > 0
+}
+
+struct Playing;
+
+impl Playing {
+    fn begin() -> Self {
+        PLAYING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        PLAYING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(crate) async fn on_desktop(
     script: String,
     seconds: u64,
@@ -762,7 +786,10 @@ pub(crate) async fn on_desktop(
         pointer,
         capture: RegionCapture::default(),
     };
+    let playing = Playing::begin();
     let report = tokio::task::spawn_blocking(move || {
+        // Held by the script's own thread, which runs on even if the wait for it is dropped.
+        let _playing = playing;
         // The user's pointer goes back where it was once, after the whole game.
         let _pointer = BatchCursorScope::enter();
         let size = (desktop.area.img_width, desktop.area.img_height);

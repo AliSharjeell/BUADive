@@ -389,6 +389,11 @@ impl ObservationRing {
                     ring.visual_enabled.store(false, Ordering::SeqCst);
                     continue;
                 }
+                // A script has the screen: leave it the GPU.
+                if crate::play::playing() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
                 let target = ring.target();
                 let luma_res = tokio::task::spawn_blocking(move || {
                     buadive_cursor::cv_watch::capture_cv_frame(target)
