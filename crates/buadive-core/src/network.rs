@@ -156,11 +156,20 @@ pub fn diagnose_provider_error(
         "unauthorized",
         "sign in",
         "not authenticated",
+        "authentication required",
+        "authenticate failed",
+        "not logged in",
+        "please log in",
+        "please login",
+        "login required",
         "invalid api key",
         "invalid_api_key",
         "api key not valid",
         "api_key_invalid",
         "api key is empty",
+        "api key first",
+        "missing api key",
+        "no api key",
         "invalid x-api-key",
         "incorrect api key",
         "authentication failed",
@@ -173,6 +182,26 @@ pub fn diagnose_provider_error(
         return (
             FailureDiagnosis::AuthRequired,
             format!("Sign in again or update credentials for {model_label} in Settings."),
+        );
+    }
+
+    if low.contains("not found in path") {
+        return (
+            FailureDiagnosis::AuthRequired,
+            format!("{provider_name} CLI is not installed. Install or connect {provider_name} in Settings."),
+        );
+    }
+
+    if raw.starts_with("Install Node.js for the Codebuff SDK")
+        || raw.starts_with("Install @codebuff/sdk")
+    {
+        return (FailureDiagnosis::AuthRequired, raw.to_string());
+    }
+
+    if low.contains("failed to spawn ") {
+        return (
+            FailureDiagnosis::InvalidModel,
+            format!("{provider_name} CLI failed to start. Check {provider_name} in Settings."),
         );
     }
 
@@ -280,8 +309,18 @@ pub fn diagnose_provider_error(
         };
     }
 
-    // "HTTP 403 Forbidden: reason": the provider's own words say what to fix.
-    let reason = raw.split_once("HTTP ").and_then(|(_, r)| r.split_once(": ")).map(|(_, r)| r.trim());
+    if raw.starts_with("Codebuff request failed.") {
+        return (FailureDiagnosis::InvalidModel, raw.to_string());
+    }
+
+    // "HTTP 403 Forbidden: reason" or structured CLI errors: the provider's own words say what to fix.
+    let reason = raw
+        .split_once("HTTP ")
+        .and_then(|(_, r)| r.split_once(": "))
+        .or_else(|| raw.split_once("Codex turn failed: "))
+        .or_else(|| raw.split_once("Claude error: "))
+        .or_else(|| raw.split_once("Provider error: "))
+        .map(|(_, r)| r.trim());
     if let Some(reason) = reason.filter(|r| !r.is_empty()) {
         let short: String = reason.chars().take(200).collect();
         return (
@@ -771,6 +810,64 @@ mod tests {
             &offline,
         );
         assert_eq!(kind, FailureDiagnosis::Offline);
+    }
+
+    #[test]
+    fn cli_auth_missing_binary_and_structured_errors_do_not_misreport_invalid_model() {
+        let healthy = NetworkSnapshot {
+            status: NetworkStatus::Healthy { rtt_ms: 25 },
+            ..Default::default()
+        };
+
+        for raw in [
+            "Antigravity ACP authenticate failed — run `agy login`",
+            "Grok ACP authenticate failed — run `grok login` or set XAI_API_KEY",
+            "Authentication required",
+            "Not logged in",
+            "Enter a Codebuff API key first",
+        ] {
+            let (kind, msg) = diagnose_provider_error(raw, "Gemini Helium", "Antigravity", &healthy);
+            assert_eq!(kind, FailureDiagnosis::AuthRequired, "{raw}");
+            assert!(msg.contains("Sign in again or update credentials"), "{raw} -> {msg}");
+        }
+
+        let (kind, msg) = diagnose_provider_error(
+            "CLI 'agy' not found in PATH",
+            "Gemini Helium",
+            "Antigravity",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::AuthRequired);
+        assert!(msg.contains("CLI is not installed"), "{msg}");
+        assert!(!msg.contains("Choose a working model"), "{msg}");
+
+        let (kind, msg) = diagnose_provider_error(
+            "Install @codebuff/sdk in ~/.buadive/freebuff (see README)",
+            "google/gemini-3.1-flash-lite",
+            "Freebuff",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::AuthRequired);
+        assert!(msg.contains("@codebuff/sdk"), "{msg}");
+
+        let (kind, msg) = diagnose_provider_error(
+            "failed to spawn grok agent --no-leader stdio",
+            "grok-4.6",
+            "Grok",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::InvalidModel);
+        assert!(msg.contains("CLI failed to start"), "{msg}");
+
+        for (raw, provider, expected) in [
+            ("Codex turn failed: workspace access paused", "Codex", "workspace access paused"),
+            ("Claude error: organization blocked", "Claude Code", "organization blocked"),
+            ("Provider error: unsupported parameter", "OpenAI", "unsupported parameter"),
+        ] {
+            let (kind, msg) = diagnose_provider_error(raw, "demo-model", provider, &healthy);
+            assert_eq!(kind, FailureDiagnosis::InvalidModel, "{raw}");
+            assert!(msg.contains(&format!("{provider} says: {expected}")), "{raw} -> {msg}");
+        }
     }
 
     #[tokio::test]
