@@ -41,7 +41,8 @@ pub(crate) fn approval_label(
             let main = parts.pop()?;
             let held = |names: &[&str]| parts.iter().any(|p| names.contains(p));
             let cmd = held(&["cmd", "command", "win", "super", "meta", "lwin"]);
-            let alt = held(&["alt", "option", "opt"]);
+            // Every name the input backends send as Alt/Option: "menu" is VK_MENU on Windows.
+            let alt = held(&["alt", "option", "opt", "menu"]);
             match main {
                 "enter" | "return" if cmd || held(&["ctrl", "control"]) => Some(keys.clone()),
                 "enter" | "return" if parts.is_empty() => message_field(args, snap).or_else(|| focused_button(snap)),
@@ -523,6 +524,7 @@ mod tests {
         for args in [
             json!({"keys": "Ctrl + Enter"}), json!({"combo": "command+return"}), json!({"keys": ["cmd", "enter"]}),
             json!({"keys": "shift+del"}), json!({"keys": "option+cmd+backspace"}),
+            json!({"keys": "cmd+menu+backspace"}), json!({"keys": ["menu", "command", "delete"]}),
         ] {
             assert!(ask("hotkey", args.clone(), &s).is_some(), "{args}");
         }
