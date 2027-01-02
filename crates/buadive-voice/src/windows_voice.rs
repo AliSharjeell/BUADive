@@ -78,6 +78,24 @@ pub fn readable(reply: &str) -> String {
     out
 }
 
+/// A speech voice installed in Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledVoice {
+    pub id: String,
+    pub name: String,
+    pub language: String,
+}
+
+impl InstalledVoice {
+    pub fn label(&self) -> String {
+        if self.language.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} ({})", self.name, self.language)
+        }
+    }
+}
+
 /// Primary language tags of the installed voices, such as `en` and `he`.
 pub fn spoken_languages() -> Vec<String> {
     // The caller may be the window's thread, which has COM rules of its own.
@@ -88,6 +106,23 @@ pub fn spoken_languages() -> Vec<String> {
             tracing::warn!("Could not list the Windows voices: {e:#}");
             Vec::new()
         })
+}
+
+/// Speech voices installed in Windows, with the system default voice first.
+pub fn installed_voices() -> Vec<InstalledVoice> {
+    std::thread::spawn(list_voices)
+        .join()
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("voice lookup stopped")))
+        .unwrap_or_else(|e| {
+            tracing::warn!("Could not list the Windows voices: {e:#}");
+            Vec::new()
+        })
+}
+
+/// Whether `voice_id` matches a voice currently installed in Windows.
+pub fn has_voice(voice_id: &str) -> bool {
+    let voice_id = voice_id.trim();
+    !voice_id.is_empty() && installed_voices().iter().any(|voice| voice.id == voice_id)
 }
 
 /// Without this, calls sometimes fail with "CoInitialize has not been called". It is kept until
@@ -106,6 +141,33 @@ fn primary(voice: &VoiceInformation) -> Option<String> {
     tag.split('-').next().map(str::to_owned)
 }
 
+fn list_voices() -> Result<Vec<InstalledVoice>> {
+    keep_com();
+    let default_id = SpeechSynthesizer::DefaultVoice()
+        .ok()
+        .and_then(|v| v.Id().ok())
+        .map(|id| id.to_string());
+    let mut found = Vec::new();
+    for voice in SpeechSynthesizer::AllVoices()? {
+        let Ok(id) = voice.Id() else { continue };
+        let Ok(name) = voice.DisplayName() else { continue };
+        let language = voice.Language().map(|l| l.to_string()).unwrap_or_default();
+        let id = id.to_string();
+        let name = name.to_string();
+        if !id.is_empty() && !name.is_empty() {
+            found.push(InstalledVoice { id, name, language });
+        }
+    }
+    found.sort_by(|a, b| {
+        let a_default = default_id.as_deref() == Some(a.id.as_str());
+        let b_default = default_id.as_deref() == Some(b.id.as_str());
+        (!a_default, a.name.to_lowercase(), a.language.to_lowercase(), a.id.as_str())
+            .cmp(&(!b_default, b.name.to_lowercase(), b.language.to_lowercase(), b.id.as_str()))
+    });
+    found.dedup_by(|a, b| a.id == b.id);
+    Ok(found)
+}
+
 fn languages() -> Result<Vec<String>> {
     keep_com();
     let mut found: Vec<_> = SpeechSynthesizer::AllVoices()?.into_iter().filter_map(|v| primary(&v)).collect();
@@ -114,19 +176,9 @@ fn languages() -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// 16 kHz mono samples of the text at `rate` times the voice's pace, or `None` when Windows has no
-/// voice for the language. Blocks.
-pub fn synthesize(text: &str, language: &str, rate: f32) -> Result<Option<Vec<i16>>> {
-    keep_com();
-    let speaks = |v: &VoiceInformation| primary(v).as_deref() == Some(language);
-    let default = SpeechSynthesizer::DefaultVoice().ok().filter(speaks);
-    let voice = match default {
-        Some(voice) => Some(voice),
-        None => SpeechSynthesizer::AllVoices()?.into_iter().find(speaks),
-    };
-    let Some(voice) = voice else { return Ok(None) };
+fn synthesize_with(voice: &VoiceInformation, text: &str, rate: f32) -> Result<Vec<i16>> {
     let synth = SpeechSynthesizer::new()?;
-    synth.SetVoice(&voice)?;
+    synth.SetVoice(voice)?;
     if rate != 1.0 {
         synth.Options()?.SetSpeakingRate(f64::from(rate))?;
     }
@@ -136,7 +188,46 @@ pub fn synthesize(text: &str, language: &str, rate: f32) -> Result<Option<Vec<i1
     reader.LoadAsync(size)?.get()?;
     let mut wav = vec![0; size as usize];
     reader.ReadBytes(&mut wav)?;
-    samples(&wav).context("unexpected sound format").map(Some)
+    samples(&wav).context("unexpected sound format")
+}
+
+/// 16 kHz mono samples using `preferred_voice_id` when installed (and matching `required_language`
+/// when one is required), otherwise falling back to an installed voice for `required_language`.
+/// Blocks.
+pub fn synthesize_for(
+    text: &str,
+    preferred_voice_id: Option<&str>,
+    required_language: Option<&str>,
+    rate: f32,
+) -> Result<Option<Vec<i16>>> {
+    keep_com();
+    let preferred = preferred_voice_id.map(str::trim).filter(|id| !id.is_empty());
+    let voices: Vec<VoiceInformation> = SpeechSynthesizer::AllVoices()?.into_iter().collect();
+    let by_id = |id: &str| {
+        voices
+            .iter()
+            .find(|v| v.Id().ok().is_some_and(|vid| vid.to_string() == id))
+            .cloned()
+    };
+    let voice = match required_language {
+        Some(language) => {
+            let speaks = |v: &VoiceInformation| primary(v).as_deref() == Some(language);
+            preferred
+                .and_then(by_id)
+                .filter(speaks)
+                .or_else(|| SpeechSynthesizer::DefaultVoice().ok().filter(speaks))
+                .or_else(|| voices.into_iter().find(speaks))
+        }
+        None => preferred.and_then(by_id),
+    };
+    let Some(voice) = voice else { return Ok(None) };
+    synthesize_with(&voice, text, rate).map(Some)
+}
+
+/// 16 kHz mono samples of the text at `rate` times the voice's pace, or `None` when Windows has no
+/// voice for the language. Blocks.
+pub fn synthesize(text: &str, language: &str, rate: f32) -> Result<Option<Vec<i16>>> {
+    synthesize_for(text, None, Some(language), rate)
 }
 
 /// Reads 16-bit PCM and brings it to one channel at 16 kHz.
@@ -234,6 +325,22 @@ mod tests {
             assert!(sound.len() > 8_000 && sound.iter().any(|x| x.unsigned_abs() > 500));
             let faster = synthesize(text, language, 1.5).unwrap().unwrap();
             assert!(faster.len() < sound.len(), "{} >= {}", faster.len(), sound.len());
+        }
+        assert!(synthesize_for("Hello.", Some("missing-voice-id"), None, 1.0).unwrap().is_none());
+        let voices = installed_voices();
+        if let Some(first) = voices.first() {
+            assert!(has_voice(&first.id));
+            assert!(!has_voice("missing-voice-id"));
+            let picked = synthesize_for("Opened the calculator.", Some(&first.id), None, 1.0)
+                .unwrap()
+                .unwrap();
+            assert!(picked.len() > 8_000 && picked.iter().any(|x| x.unsigned_abs() > 500));
+            if let Some(second) = voices.get(1) {
+                let other = synthesize_for("Opened the calculator.", Some(&second.id), None, 1.0)
+                    .unwrap()
+                    .unwrap();
+                assert!(other.len() > 8_000 && other != picked);
+            }
         }
     }
 }
