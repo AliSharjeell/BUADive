@@ -73,6 +73,31 @@ pub fn has_meaningful_ui_change(prev: &UiSnapshot, curr: &UiSnapshot) -> bool {
     prev_sigs != curr_sigs
 }
 
+/// Whether `curr` is another screen than `prev`: controls or text came or went. A field filled in
+/// or a box ticked leaves the screen what it was.
+pub fn has_other_controls(prev: &UiSnapshot, curr: &UiSnapshot) -> bool {
+    let named = |snap: &UiSnapshot| {
+        snap.nodes
+            .iter()
+            .filter(|n| n.is_interactive() || !is_clock_like_text(&n.name))
+            .map(|n| (n.role.clone(), n.name.trim().to_string()))
+            .collect::<Vec<_>>()
+    };
+    prev.window.hwnd != curr.window.hwnd || prev.window.title != curr.window.title || named(prev) != named(curr)
+}
+
+#[test]
+fn filling_a_screen_in_does_not_make_it_another() {
+    let node = |id: &str, role: &str, name: &str| UiNode { id: id.into(), role: role.into(), name: name.into(), ..Default::default() };
+    let before = UiSnapshot { nodes: vec![node("e1", "edit", "Name"), node("e2", "btn", "Continue")], ..Default::default() };
+    let mut after = before.clone();
+    after.nodes[0].value = Some("Sam Lee".into());
+    after.nodes[1].has_focus = true;
+    assert!(has_meaningful_ui_change(&before, &after) && !has_other_controls(&before, &after));
+    after.nodes.push(node("e3", "btn", "Finish setup"));
+    assert!(has_other_controls(&before, &after));
+}
+
 // No bare "m" or "h": they also mean metres and millions.
 const TIME_UNITS: [&str; 11] =
     ["s", "sec", "secs", "second", "seconds", "min", "mins", "minute", "minutes", "hr", "hours"];

@@ -150,8 +150,8 @@ const ONEJEV_FILES: [PinnedFile; 2] = [
 
 /// Pinned immutable Hugging Face files for unified 5-mode `Dive-Vision-0.8B v2.5`
 /// (A100 full-param BF16 unfrozen ViT, 90.7% zero-shot ScreenSpot, 92.5% Live Eyes, 100% OneJev;
-/// domain-imatrix Q4_K_M + fine-tuned mmproj-Q8_0 + RIL GBNF, 620 MiB total).
-const DIVE_VISION_FILES: [PinnedFile; 3] = [
+/// domain-imatrix Q4_K_M + fine-tuned mmproj-Q8_0 + RIL GBNF + driver adapter, 670 MiB total).
+const DIVE_VISION_FILES: [PinnedFile; 4] = [
     (
         buadive_providers::onejev::DIVE_VISION_MODEL_FILE,
         "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/08b515f82767d32fde8d02672fb1822b109b6902/dive-vision-0.8b-Q4_K_M.gguf",
@@ -170,9 +170,16 @@ const DIVE_VISION_FILES: [PinnedFile; 3] = [
         1_336,
         "01a4677b990a95a840b891a2aaed4a3476f0e0f471175ed41f62880ef9cad5c3",
     ),
+    // The `drive` tool's adapter, loaded beside the model and applied to its requests only.
+    (
+        buadive_providers::DRIVER_ADAPTER_FILE,
+        "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/e2c66a374e30f2d84ae01a8201ad19ab52e42257/dive-vision-0.8b-v2.5-driver-lora-f16.gguf",
+        52_786_112,
+        "1059f995bea40b4ce51ea6166494641b3967cfdb4c480b7d7182908327dbe090",
+    ),
 ];
 
-/// Download size of the pinned unified `Dive-Vision-0.8B` pack in MiB (~620 MiB).
+/// Download size of the pinned unified `Dive-Vision-0.8B` pack in MiB (~670 MiB).
 pub fn vision_download_mb() -> u64 {
     DIVE_VISION_FILES.iter().map(|f| f.2).sum::<u64>() >> 20
 }
@@ -182,24 +189,57 @@ pub fn onejev_download_mb() -> u64 {
     ONEJEV_FILES.iter().map(|f| f.2).sum::<u64>() >> 20
 }
 
+/// Size of the ONNX Runtime download the play detector still needs, or 0 when the library is where
+/// the voice pack puts it.
+#[cfg(any(not(target_os = "linux"), target_arch = "x86_64", target_arch = "aarch64"))]
+fn play_runtime_missing_bytes() -> u64 {
+    if folder().is_ok_and(|dir| dir.join(ONNX_LIB).is_file()) { 0 } else { ONNX.2 }
+}
+
+#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn play_runtime_missing_bytes() -> u64 {
+    0
+}
+
+/// Size of the `files` that `dir` does not hold in full. Downloading them checks their hashes.
+fn missing_bytes(dir: &Path, files: &[PinnedFile]) -> u64 {
+    files
+        .iter()
+        .filter(|file| !std::fs::metadata(dir.join(file.0)).is_ok_and(|on_disk| on_disk.len() == file.2))
+        .map(|file| file.2)
+        .sum()
+}
+
+/// MiB that this version adds to local models an earlier one installed: what an installed, current
+/// Dive-Vision pack lacks, and the runtime of the play detector. 0 for anyone without that pack.
+pub fn local_update_mb() -> u64 {
+    let Some(dir) = buadive_providers::vision_pack_dir() else { return 0 };
+    let vision = buadive_providers::discover_dive_vision();
+    if !vision.is_current() || !vision.model_path.is_some_and(|model| model.starts_with(&dir)) {
+        return 0;
+    }
+    (missing_bytes(&dir, &DIVE_VISION_FILES) + play_runtime_missing_bytes()).div_ceil(1 << 20)
+}
+
 /// Total missing download size in MiB for Ultra-Fast local models.
-/// Satisfied by either the current `Dive-Vision-0.8B v2.5` pack (620 MiB) or both legacy
+/// Satisfied by either the current `Dive-Vision-0.8B v2.5` pack (670 MiB) or both legacy
 /// Reflex + OneJev packs. Returns `vision_download_mb()` when an outdated `v1` Dive-Vision pack
 /// is installed so users are clearly prompted to upgrade to `v2.5`.
 pub fn ultra_fast_missing_mb() -> u64 {
     let vision = buadive_providers::discover_dive_vision();
     if vision.is_current() {
-        return 0;
+        return local_update_mb();
     }
+    let runtime = play_runtime_missing_bytes().div_ceil(1 << 20);
     if vision.needs_update {
-        return vision_download_mb();
+        return vision_download_mb() + runtime;
     }
     if buadive_providers::discover_local_reflex().model_path.is_some()
         && buadive_providers::discover_onejev().is_installed()
     {
         return 0;
     }
-    vision_download_mb()
+    vision_download_mb() + runtime
 }
 
 fn build_download_client(https_only: bool) -> Result<reqwest::Client> {
@@ -672,12 +712,42 @@ pub async fn download_dive_vision(progress: impl FnMut(u8) + Send) -> Result<Pat
     Ok(dir)
 }
 
-/// Downloads the unified `Dive-Vision-0.8B v2.5` Ultra-Fast local pack (620 MiB) with SHA-256 verification.
-pub async fn download_ultra_fast_packs(progress: impl FnMut(u8) + Send) -> Result<()> {
+/// Downloads the unified `Dive-Vision-0.8B v2.5` Ultra-Fast local pack (670 MiB) with SHA-256 verification.
+pub async fn download_ultra_fast_packs(mut progress: impl FnMut(u8) + Send) -> Result<()> {
     if ultra_fast_missing_mb() == 0 {
         return Ok(());
     }
-    download_dive_vision(progress).await?;
+    // The runtime comes last, as the small end of the bar.
+    let models = if play_runtime_missing_bytes() == 0 { 100 } else { 96 };
+    download_dive_vision(|percent| progress((u32::from(percent) * models / 100) as u8)).await?;
+    download_play_runtime(|percent| progress((models + u32::from(percent) * (100 - models) / 100) as u8)).await?;
+    // The runtime's own count stops short of the end: unpacking it comes after.
+    progress(100);
+    Ok(())
+}
+
+/// ONNX Runtime for the play detector, put where the voice pack puts it so the two share it.
+#[cfg(any(not(target_os = "linux"), target_arch = "x86_64", target_arch = "aarch64"))]
+async fn download_play_runtime(mut progress: impl FnMut(u8) + Send) -> Result<()> {
+    if play_runtime_missing_bytes() == 0 {
+        return Ok(());
+    }
+    let dir = folder()?;
+    tokio::fs::create_dir_all(&dir).await?;
+    let (name, url, size, hash) = ONNX;
+    // A name of its own, so a voice pack installing at the same time keeps its download.
+    let stage = dir.join(format!("play-{name}.part"));
+    let client = build_download_client(true)?;
+    download_one_verified(&client, name, url, size, Some(hash), &stage, 0, size, RANGE_THRESHOLD, &mut progress).await?;
+    let (source, root) = (stage.clone(), dir.clone());
+    tokio::task::spawn_blocking(move || unpack(&source, &root)).await??;
+    tokio::fs::remove_file(stage).await?;
+    ensure!(dir.join(ONNX_LIB).is_file(), "Missing {ONNX_LIB} in the downloaded runtime");
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+async fn download_play_runtime(_progress: impl FnMut(u8) + Send) -> Result<()> {
     Ok(())
 }
 
@@ -986,7 +1056,7 @@ fn every_speech_model_has_a_pinned_download() {
     assert_eq!(download_mb(SpeechModel::WhisperHebrew, true), 845);
     assert_eq!(onejev_download_mb(), 751);
     assert_eq!(reflex_download_mb(), 378);
-    assert_eq!(vision_download_mb(), 620);
+    assert_eq!(vision_download_mb(), 670);
     for (name, url, size, hash) in ONEJEV_FILES.into_iter().chain(REFLEX_FILES) {
         assert!(url.starts_with("https://huggingface.co/") && url.ends_with(name) && !url.contains("/main/"));
         assert!(size > 0 && hash.len() == 64);
@@ -1009,6 +1079,39 @@ fn macho_arch_check_rejects_mismatched_single_arch_dylibs() {
     assert!(!macho_header_matches_arch(&x86_64, false));
     assert!(macho_header_matches_arch(&universal, true));
     assert!(macho_header_matches_arch(&universal, false));
+}
+
+#[test]
+fn an_older_pack_is_only_asked_for_what_it_lacks() {
+    let dir = std::env::temp_dir().join(format!("buadive-missing-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("kept"), b"12345").unwrap();
+    std::fs::write(dir.join("half"), b"1").unwrap();
+    let files: [PinnedFile; 3] = [("kept", "", 5, ""), ("half", "", 2, ""), ("new", "", 7, "")];
+    assert_eq!(missing_bytes(&dir, &files), 9);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The real download behind the button, for a new user (an empty folder) or an upgrader (one that
+/// holds an earlier pack). Point `LOCALAPPDATA` (Windows) at the folder and name it here.
+#[tokio::test]
+#[ignore = "downloads up to 690 MB from Hugging Face into BUADIVE_INSTALL_TEST"]
+async fn one_click_gets_a_folder_ready() {
+    let root = PathBuf::from(std::env::var("BUADIVE_INSTALL_TEST").expect("BUADIVE_INSTALL_TEST"));
+    assert_eq!(buadive_core::paths::local_data_root(), Some(root), "the app must use that folder");
+    println!("before: {} MB missing, {} MB of it an update", ultra_fast_missing_mb(), local_update_mb());
+    assert!(ultra_fast_missing_mb() > 0);
+    let mut last = 0;
+    download_ultra_fast_packs(|percent| {
+        assert!(percent >= last, "progress went back from {last} to {percent}");
+        last = percent;
+    })
+    .await
+    .unwrap();
+    assert_eq!((last, ultra_fast_missing_mb(), local_update_mb()), (100, 0, 0));
+    assert!(buadive_providers::discover_dive_vision().is_current());
+    assert!(buadive_providers::driver_adapter().is_some());
+    assert!(folder().unwrap().join(ONNX_LIB).is_file());
 }
 
 #[tokio::test]

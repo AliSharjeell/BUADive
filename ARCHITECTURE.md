@@ -38,8 +38,18 @@ for the next actions, checks them, performs them and looks again.
    window run that way too, so drawing starts while the plan is still arriving. Every
    desktop action passes `gate.rs` (current cancel generation, never replayed) and
    `consent.rs` (confirm consequential actions by the control actually hit).
+
+   A step can name a control it has not seen, `click {"find": "Reply on Dana's message"}`.
+   `resolve.rs` matches the label, role, ordinal and row text against the screen the step
+   runs on, before consent sees the control. The step before it is observed first, so a
+   control of the same name on the old screen is not taken for it. A screen still arriving
+   gets up to 2.5 s, and no more once it has held still for 1.2 s. Several matches or none
+   stop the batch and go back to the planner. So one reply can carry steps for screens it
+   has not seen.
 6. `executor.rs` performs the tool, waits for the screen to settle (`settle.rs`),
-   and returns what changed. The loop repeats until `done`, a stop, or a failure.
+   and returns what changed. When a batch ends on a button or link and the same controls
+   are still showing, the harness gives the next screen up to 600 ms to arrive, so the planner
+   isn't asked about the old one. The loop repeats until `done`, a stop, or a failure.
 
 A drawing request is not finished while nothing has marked the canvas: the harness
 refuses that `done` twice at most. Excalidraw goes back to the selection tool after
@@ -50,8 +60,71 @@ drawn over the screen with `annotate_screen` instead of in an app: the prompt ge
 short diagram guide, and that tool counts as drawing.
 
 Games, video and canvas pages have no controls to read. The harness finds the picture
-(`media_region`), sends frames of just that region, and caps waits at 3 seconds,
-because a game does not wait for the model.
+(`media_region`: an image filling a quarter of a page with few controls, or a twelfth when
+nothing else is written there, as a fixed-size game in a maximized window), sends frames of
+just that region, and caps waits at 3 seconds, because a game does not wait for the model.
+
+A model call per move is far too slow for a moving or timed game, so the planner writes a
+short [Rhai](https://rhai.rs) script once and `play` (`play.rs`) runs it on the game
+picture about 60 times a second. It reads pixels (colour patches, board cells, what moved)
+and the things a small detector finds, and presses game keys or the mouse, in the coordinates of the newest screenshot. It cannot
+press Ctrl, Alt, Windows or Escape, or click a send, buy or delete button. It ends on Stop,
+when the window loses focus, when the picture stops changing or at its time limit, and
+returns its report with the final picture. Dive-Vision's background reads pause meanwhile:
+on a laptop GPU they slowed the script from 70 frames a second to 11. On Windows `play` reads that picture through Desktop
+Duplication (`buadive-cursor/src/screenshot/duplication.rs`): the GPU copies the game's part of
+the screen and only the pixels of the smaller picture are read, about 1 ms for a whole 4K screen
+where GDI takes about 50. GDI remains the fallback. A click takes about 50-100 ms to show on a
+desktop (350 ms on an Android emulator), and play assumes 100 until it has seen. A click first moves the pointer and waits a frame
+when the spot moves or reacts to it, since some games act on what the pointer was over on their
+last frame; after three still spots clicks go straight through. The look after a click or a
+short swipe waits until one of the clicked spots changes (a spot that never changes, such as an icon, must not hold the
+game up) and learns the delay as it goes; otherwise a script hits the same target again. Clicks and drags on points that
+another window or the taskbar covers are not sent. There are no per-game solvers: the
+script is the model's. The guide asks for a script only when the model can state the rule for
+every move before the game starts; otherwise (Pingus, tower defence, strategy) it plays move by
+move, since each move needs a look that a script cannot give.
+
+Where colour cannot separate things from a busy background, a script calls `objects()`.
+`detect.rs` runs a network of 224,000 weights (`crates/buadive-agent/models/play_detector.onnx`,
+built into the program) on the CPU through ONNX Runtime. It says where the things in the picture
+are, not what they are. Things that look alike share a `kind` (by their colours), and each keeps
+an `id` and a speed from one frame to the next. `training/play_detector` trains it only on scenes
+drawn in code, so the benchmark games test it honestly. ONNX Runtime comes with the voice pack;
+without it `objects()` says so and the other functions work as before. A process may have one
+ONNX Runtime environment, so voice detection and the detector share
+`buadive_voice::onnx_environment`.
+
+Placing windows is also one call: `window_control` snaps, tiles and moves them between
+monitors natively (`buadive-cursor/src/window_layout.rs`, Windows only), so the model never
+drags a window or uses Win+arrows. "Snap this left" and "move this to the other monitor"
+run with no model at all (`local.rs`).
+
+### Talking while it works
+
+The microphone stays open during a task, and speech arrives as partial sentences while it
+is still being said. The harness reads them between steps, during a model turn and during a
+running action:
+
+- A new request or "stop", "never mind", "open X instead" replaces or ends the task
+  (`agenda::route`).
+- A correction ("actually, make that London", "no, the other one"; `is_correction` in
+  `buadive-core`) cancels the model turn and the actions still queued, and the next plan gets
+  the request with the correction added. The steering hub counts corrections itself, so a
+  drag, held key, drawing or `play` script stops mid-way.
+- Anything else ("and only direct flights") is added to the request without stopping the
+  current step. A `play` script cannot take new instructions, so it stops once the sentence
+  is finished and the planner writes a new one.
+
+Nothing is typed into a drawing, and nothing is declared done, while a sentence is still
+being spoken. `buadive run --steer-after "..."` replays this without a microphone.
+
+While a reply is read aloud, speaking over it stops it, as long as the reply can't come back
+through the microphone (`buadive-voice/src/reply_echo.rs`): headphones or a headset, macOS
+voice processing, or a microphone whose driver cancels echo (checked with Windows' list of
+effects; what slips through is matched against the words being spoken). With speakers and no
+echo cancelling, and on Linux, only commands about the reply ("shush", "hide the output") are
+heard until it finishes, so the agent does not take its own voice as a command.
 
 ## Models
 
@@ -83,11 +156,51 @@ The 0.8B vision model runs in `llama-server` (`local/onejev.rs`, pack in
 is its local eyes:
 
 - Live Eyes: a background observer (`observer.rs`) keeps a one-line description of the
-  screen ready for the next prompt.
+  screen ready for the next prompt. It is not given the goal (v2.5 reports a goal back as
+  something it can see), so a change of goal keeps the description; a change of window or
+  title drops it.
 - Visual grounding: `click {"visual": "...", "in": "<id>"}` finds a target in pixels,
   in a low-resolution pass and then a zoomed crop.
 - Local reflex and stream reflex (the latter in shadow mode only, via
   `BUADIVE_STREAM_SHADOW`).
+- The driver: with `dive-vision-0.8b-v2.5-driver-lora-f16.gguf` in the pack, the planner gets a
+  `drive {"steps": [...]}` tool (`drive.rs`) for routine steps that cross screens. Two ways
+  carry them out:
+  1. While a step names one control on screen outright (`Click Submit ticket`,
+     `Type London into To`, `Tick Direct only`), it is done as written with no model, waiting
+     up to a second for a screen that is still loading.
+  2. From the first step that needs looking, Dive-Vision reads the control tree
+     (`to_driver_prompt`, which leaves out labels that repeat a field's name) and answers with
+     every command that screen allows, joined by ";":
+     field edits, then at most one click, since a click may change the screen. Before each
+     later command the harness re-finds its control and looks afresh if a menu or dialog came
+     up.
+
+  Either way, after a click the harness waits for the screen to change and then hold still for
+  250 ms (focus moving doesn't count; 1.5 s at most), since a browser fills its tree bit by
+  bit. A field whose text was replaced is read back and typed once more if the text isn't
+  there; if it still isn't, the planner gets the task back.
+
+  The adapter is a LoRA used only for driver requests; the server switches it off after
+  starting, since it otherwise applies it to every request. The grammar lets it name only
+  controls on screen, it may type only words from the request or the steps and only into edit
+  and combo fields, each action goes
+  through the same approval as the planner's, and it hands back on a missing control, a
+  changed window, a repeated reply or a change of mind. It also hands back when it is slower
+  than the planner would be: three looks in a row that each press one control (a dropdown it
+  keeps reopening), or two more looks than there are steps. It is trained on generated practice
+  apps (`training/dive_vision/driver_data.py`, `train_driver.py`), never on user screens.
+
+  llama.cpp cannot reuse part of a prompt for this model (half its layers are recurrent), so
+  each look re-reads the whole prompt: on Iris Xe about 1.8 ms a token with the adapter, then
+  23 ms for each token it writes, which is why the system prompt is one line and why one
+  look gives many commands. Speculative (drafted) decoding runs but made replies slower.
+
+One download fills the pack (`install.rs`): model, projector, grammar and driver adapter,
+each pinned by size and SHA-256, then ONNX Runtime for `detect.rs` unless the voice pack
+already brought it. A pack from version 6 lacks only the last two, so Settings and the
+welcome page offer **Update your local models**, which fetches just what is missing and
+leaves the user's switches as they were (`local_update_mb`).
 
 ### Speech models
 

@@ -424,7 +424,11 @@ impl ObservationRing {
             if *slot != new_goal {
                 *slot = new_goal;
                 drop(slot);
-                self.bump_epoch(&mut self.visual.write());
+                // Live Eyes reads the screen without the goal, so a new goal leaves its
+                // observation valid. The two-frame shadow predicts for a goal, so it must not.
+                if stream_shadow::shadow_enabled() {
+                    self.bump_epoch(&mut self.visual.write());
+                }
             }
         }
     }
@@ -457,6 +461,11 @@ impl ObservationRing {
                 }
                 if !buadive_providers::discover_dive_vision().has_vision() {
                     ring.visual_enabled.store(false, Ordering::SeqCst);
+                    continue;
+                }
+                // A script has the screen: leave it the GPU.
+                if crate::play::playing() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 }
                 let (ticket, epoch, target) = {
@@ -559,9 +568,11 @@ impl ObservationRing {
                             if ring.accepts(ticket) && epoch == ring.epoch() && !buadive_providers::shared_onejev().is_foreground_busy() {
                                 if let Ok(Ok(eye)) = tokio::time::timeout(
                                     Duration::from_millis(4500),
+                                    // No goal: Dive-Vision 2.5 reports a goal back as
+                                    // something it can see, even when nothing matches it.
                                     buadive_providers::shared_onejev().describe_screen_live(
                                         &win_title,
-                                        &goal,
+                                        "",
                                         &shot.base64_data,
                                     ),
                                 )
@@ -774,16 +785,16 @@ mod tests {
     }
 
     #[test]
-    fn prompt_requires_bound_window_and_full_goal_match() {
+    fn prompt_requires_bound_window_and_survives_a_new_goal() {
         let ring = ObservationRing::new(SteeringHub::new());
-        let prefix = "a".repeat(96);
-        ring.update_visual_goal(&format!("{prefix} left"));
+        ring.update_visual_goal("open the left panel");
         ring.record_visual_eyes(ring.ticket(), eyes(&ring, 7, Duration::ZERO));
         assert!(matches!(verdict(&ring, 0, Duration::from_secs(1)), EyesVerdict::WindowChanged));
         assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
-        ring.update_visual_goal(&format!("{prefix} right"));
-        assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::EpochChanged));
-        ring.record_visual_eyes(ring.ticket(), eyes(&ring, 8, Duration::ZERO));
+        // Half a sentence of speech changes the goal, not what is on screen.
+        ring.update_visual_goal("open the right panel");
+        assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
+        ring.record_visual_eyes(ring.ticket(), eyes(&ring, 0, Duration::ZERO));
         assert!(matches!(verdict(&ring, 7, Duration::from_secs(1)), EyesVerdict::WindowChanged));
     }
 
@@ -800,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn goal_or_focus_or_route_change_voids_earlier_observation() {
+    fn focus_or_route_change_voids_earlier_observation() {
         let ring = ObservationRing::new(SteeringHub::new());
         let mut a = UiSnapshot::default();
         a.window.hwnd = 7;
@@ -826,11 +837,11 @@ mod tests {
         ring.record_observed(&mut ring.visual.write(), stamped(c));
         assert!(matches!(verdict(&ring, 8, Duration::from_secs(1)), EyesVerdict::EpochChanged));
 
-        // Goal change.
+        // A new goal alone keeps it.
         ring.record_visual_eyes(ring.ticket(), eyes(&ring, 8, Duration::ZERO));
         assert!(matches!(verdict(&ring, 8, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
         ring.set_visual_eyes_active(false, "a different goal");
-        assert!(matches!(verdict(&ring, 8, Duration::from_secs(1)), EyesVerdict::EpochChanged));
+        assert!(matches!(verdict(&ring, 8, Duration::from_secs(1)), EyesVerdict::Fresh(_)));
     }
 
     #[test]

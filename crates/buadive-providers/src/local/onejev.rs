@@ -93,14 +93,14 @@ impl OneJevStatus {
             (Some(_), _, None) => "Installed, but llama-server not found (install ggml.llamacpp)".into(),
             (None, _, Some(_)) => {
                 if self.is_unified_vision {
-                    format!("Not installed (620 MB · {DIVE_VISION_DISPLAY_NAME} offline vision, Live Eyes + reflex)")
+                    format!("Not installed (670 MB · {DIVE_VISION_DISPLAY_NAME} offline vision, Live Eyes + reflex)")
                 } else {
                     "Not installed (752 MB · offline voice filter + visual verifier)".into()
                 }
             }
             (None, _, None) => {
                 if self.is_unified_vision {
-                    format!("Not installed (620 MB · {DIVE_VISION_DISPLAY_NAME} requires llama-server)")
+                    format!("Not installed (670 MB · {DIVE_VISION_DISPLAY_NAME} requires llama-server)")
                 } else {
                     "Not installed (752 MB · requires llama-server)".into()
                 }
@@ -328,6 +328,12 @@ struct RunningOneJevServer {
     has_vision: bool,
     media_marker: String,
     backend: Option<ServerBackend>,
+    /// Answering and set up. Until then a caller finishes starting it, so none meets it loading.
+    ready: bool,
+    /// Its startup log so far, for classifying the backend.
+    startup: Arc<Mutex<Option<String>>>,
+    image_max_tokens: String,
+    driver: bool,
 }
 
 /// Compute backend the local `llama-server` actually loaded onto (parsed from its startup log).
@@ -497,6 +503,9 @@ impl OneJevClient {
         let mut guard = self.server.lock().await;
         if let Some(ref mut srv) = *guard {
             if srv.model_path == model_path && srv.child.try_wait().ok().flatten().is_none() {
+                if !srv.ready {
+                    self.finish_start(srv).await?;
+                }
                 return Ok((srv.port, srv.has_vision, srv.media_marker.clone()));
             }
             let _ = srv.child.kill().await;
@@ -532,6 +541,14 @@ impl OneJevClient {
             "4".into(),
             "--no-webui".into(),
         ];
+        // Loaded but switched off once it is up: only a driver request turns it on.
+        let adapter = crate::local::driver::driver_adapter();
+        let driver = adapter.is_some();
+        if let Some(adapter) = adapter {
+            args.push("--lora".into());
+            args.push(adapter.to_string_lossy().into_owned());
+            args.push("--lora-init-without-apply".into());
+        }
         let has_vision = if let Some(ref mm) = status.mmproj_path {
             args.push("--mmproj".into());
             args.push(mm.to_string_lossy().into_owned());
@@ -576,23 +593,33 @@ impl OneJevClient {
                 }
             });
         }
-        *guard = Some(RunningOneJevServer {
+        // Kept from the start, so a caller that gives up doesn't kill a server still loading.
+        let srv = guard.insert(RunningOneJevServer {
             child,
             port,
             model_path,
             has_vision,
             media_marker: "<__media__>".into(),
             backend: None,
+            ready: false,
+            startup,
+            image_max_tokens: max_img_tokens_log,
+            driver,
         });
-        drop(guard);
+        self.finish_start(srv).await?;
+        Ok((port, has_vision, srv.media_marker.clone()))
+    }
 
+    /// Waits until a started server answers, then sets it up.
+    async fn finish_start(&self, srv: &mut RunningOneJevServer) -> Result<()> {
+        let port = srv.port;
         let props_url = format!("http://127.0.0.1:{port}/props");
         let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             if let Ok(r) = self.http.get(&props_url).send().await {
                 if r.status().is_success() {
                     let props: Value = r.json().await.unwrap_or(Value::Null);
-                    let marker = props
+                    srv.media_marker = props
                         .get("media_marker")
                         .and_then(|v| v.as_str())
                         .unwrap_or("<__media__>")
@@ -602,19 +629,31 @@ impl OneJevClient {
                         .ok()
                         .and_then(|v| v.trim().parse().ok())
                         .unwrap_or(99);
-                    let log = startup.lock().await.take().unwrap_or_default();
-                    let backend = parse_backend_log(&log, requested_ngl, &max_img_tokens_log);
+                    let log = srv.startup.lock().await.take().unwrap_or_default();
+                    let backend = parse_backend_log(&log, requested_ngl, &srv.image_max_tokens);
                     if backend.cpu_fallback {
                         tracing::warn!(?backend, "llama-server runs on CPU although GPU offload was requested; Live Eyes will be slow");
                     } else {
                         tracing::info!(?backend, "llama-server backend");
                     }
-                    if let Some(ref mut srv) = *self.server.lock().await {
-                        srv.media_marker = marker.clone();
-                        srv.backend = Some(backend);
+                    srv.backend = Some(backend);
+                    // The server applies a loaded adapter to every request unless told otherwise
+                    // (`--lora-init-without-apply` doesn't stop it).
+                    if srv.driver {
+                        self.http
+                            .post(format!("http://127.0.0.1:{port}/lora-adapters"))
+                            .json(&json!([{"id": 0, "scale": 0.0}]))
+                            .send()
+                            .await
+                            .and_then(|r| r.error_for_status())
+                            .context("could not switch the driver adapter off")?;
                     }
-                    return Ok((port, has_vision, marker));
+                    srv.ready = true;
+                    return Ok(());
                 }
+            }
+            if srv.child.try_wait().ok().flatten().is_some() {
+                return Err(anyhow!("local OneJev-0.8B llama-server exited while starting"));
             }
             tokio::time::sleep(Duration::from_millis(75)).await;
         }
@@ -752,6 +791,30 @@ impl OneJevClient {
     }
 
     /// Mode A (`Dive-Vision-0.8B`): zero-image UIA DOM -> RIL v2 desktop reflex on the shared server.
+    /// The commands for the planner's steps on this screen, from the driver adapter. Names only
+    /// `ids` and types only into `fields`.
+    pub async fn infer_driver(&self, request: &str, ids: &[&str], fields: &[&str]) -> Result<crate::local::driver::DriverReply> {
+        let _fg = self.acquire_foreground();
+        let (port, _, _) = self.ensure_running().await?;
+        let started = Instant::now();
+        let body = json!({
+            "prompt": crate::local::driver::driver_prompt(request),
+            // Eight actions with their text fit well within this.
+            "n_predict": 192,
+            "temperature": 0.0,
+            "top_k": 1,
+            "cache_prompt": true,
+            "id_slot": 0,
+            "grammar": crate::local::driver::driver_grammar(ids, fields),
+            "stop": ["»", "<|im_end|>"],
+            "lora": [{"id": 0, "scale": 1.0}]
+        });
+        let raw_ril = self.complete_ril(port, body).await?;
+        let commands =
+            crate::local::driver::driver_commands(&raw_ril).map_err(|e| anyhow!("invalid Dive-Vision RIL: {e}"))?;
+        Ok(crate::local::driver::DriverReply { commands, raw_ril, elapsed_ms: started.elapsed().as_millis() as u64 })
+    }
+
     pub async fn infer_dom_ril(
         &self,
         speech: &str,
@@ -949,6 +1012,12 @@ impl OneJevClient {
             .map(|pt| (pt, reply.elapsed_ms)))
     }
 
+    /// Starts the server if needed and waits until it answers, so a timed request doesn't pay
+    /// for loading the model.
+    pub async fn ready(&self) -> Result<()> {
+        self.ensure_running().await.map(|_| ())
+    }
+
     /// Pre-warms the shared server and pins the DOM system prompt into KV cache slot 0
     /// so the very first voice/reflex turn avoids cold-load and system-prompt prefill latency.
     pub async fn warm_up(&self) -> Result<()> {
@@ -971,13 +1040,8 @@ impl OneJevClient {
         Ok(())
     }
 
-    async fn post_ril_completion(
-        &self,
-        port: u16,
-        body: Value,
-        started: Instant,
-        scale_rect: Option<(i32, i32, i32, i32)>,
-    ) -> Result<crate::local_reflex::LocalReflexReply> {
+    /// The reply to a completion request, as one `«…»` command line.
+    async fn complete_ril(&self, port: u16, body: Value) -> Result<String> {
         let resp = self
             .http
             .post(format!("http://127.0.0.1:{port}/completion"))
@@ -996,11 +1060,17 @@ impl OneJevClient {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        let raw_ril = if content.ends_with('»') {
-            format!("«{content}")
-        } else {
-            format!("«{content}»")
-        };
+        Ok(if content.ends_with('»') { format!("«{content}") } else { format!("«{content}»") })
+    }
+
+    async fn post_ril_completion(
+        &self,
+        port: u16,
+        body: Value,
+        started: Instant,
+        scale_rect: Option<(i32, i32, i32, i32)>,
+    ) -> Result<crate::local_reflex::LocalReflexReply> {
+        let raw_ril = self.complete_ril(port, body).await?;
         let mut decision =
             crate::ril::parse_reflex_ril(&raw_ril).map_err(|e| anyhow!("invalid Dive-Vision RIL: {e}"))?;
         if let Some(rect) = scale_rect {

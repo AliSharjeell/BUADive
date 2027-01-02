@@ -103,6 +103,12 @@ fn same_process_hwnd(a: HWND, b: HWND) -> bool {
     pid_a != 0 && pid_a == pid_b
 }
 
+/// Whether (x, y) is on `window` or one of its own popups, not on the taskbar or another
+/// window lying over it.
+pub fn on_window(window: isize, x: i32, y: i32) -> bool {
+    PointerTarget::at(window, x, y).is_ok()
+}
+
 /// The taskbar or desktop that would take a click meant for `window` at (x, y), as
 /// (left, top, right, bottom). None when the window itself, or one of its popups, is hit.
 pub fn shell_covering(window: isize, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
@@ -446,9 +452,11 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     let have_saved = !in_batch && unsafe { GetCursorPos(&mut saved).is_ok() };
 
     let is_3d_or_mod = use_relative || button != MouseButton::Left || !mod_vks.is_empty();
+    // A quick swipe still spans two screen frames, so a game that samples the mouse sees it.
+    let quick = opts.quick && !is_3d_or_mod;
     let hold_ms = opts
         .hold_ms
-        .unwrap_or(if is_3d_or_mod { 36 } else { 14 })
+        .unwrap_or(if is_3d_or_mod { 36 } else if quick { 6 } else { 14 })
         .clamp(6, 500);
     let dist = (((tx - fx) as f64).hypot((ty - fy) as f64)).max(1.0);
     let default_steps = if is_3d_or_mod {
@@ -456,7 +464,11 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     } else {
         ((dist / 14.0).ceil() as i32).clamp(12, 36)
     };
-    let steps = opts.steps.unwrap_or(default_steps).clamp(4, 120);
+    let default_steps = match opts.duration_ms {
+        Some(dur) if quick => (dur / 8).clamp(3, 48) as i32,
+        _ => default_steps,
+    };
+    let steps = opts.steps.unwrap_or(default_steps).clamp(3, 120);
     let step_ms = if let Some(dur) = opts.duration_ms {
         (dur.clamp(20, 4000) / steps.max(1) as u64).clamp(2, 60)
     } else {
@@ -471,7 +483,7 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     unsafe {
         let _ = SetCursorPos(fx, fy);
     }
-    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 18 } else { 8 }));
+    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 18 } else if quick { 2 } else { 8 }));
 
     // 2. Press optional modifiers (tracked + RAII guard guarantees release on error/cancel/focus-loss)
     let _mod_guard = if !mod_vks.is_empty() {
@@ -537,9 +549,9 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     }
 
     // 5. Dwell briefly so final frame processes, then send PURE button-up event
-    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 24 } else { 10 }));
+    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 24 } else if quick { 2 } else { 10 }));
     btn_guard.release_now()?;
-    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 16 } else { 10 }));
+    std::thread::sleep(Duration::from_millis(if is_3d_or_mod { 16 } else if quick { 5 } else { 10 }));
     drop(_mod_guard);
 
     if have_saved {
@@ -561,6 +573,18 @@ pub(super) fn release(keys: &[u16], buttons: &[MouseButton]) {
         inputs.push(vk_input(VIRTUAL_KEY(vk), true));
     }
     let _ = send_inputs_raw(&inputs);
+}
+
+pub(super) fn set_key(key: &str, down: bool) -> Result<()> {
+    let vk = parse_vk(key).ok_or_else(|| anyhow!("unknown key '{key}'"))?;
+    if down {
+        super::ensure_not_confirm_dialog(0)?;
+        track_key_down(vk.0);
+    } else {
+        untrack_key(vk.0);
+    }
+    // A release must get through even if a confirm dialog has just opened.
+    send_inputs_raw(&[vk_input(vk, !down)])
 }
 
 /// Bounded keyboard hold gesture (`duration_ms` clamped to `20..=5000` ms) with tracked

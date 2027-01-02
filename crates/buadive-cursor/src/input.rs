@@ -26,7 +26,7 @@ pub use platform::type_unicode_text_interruptible;
 pub use platform::{
     draw_paced, foreground_window_rect, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, mouse_scroll,
-    relative_move, send_hotkey, shell_covering, type_unicode_text, window_tap,
+    on_window, relative_move, send_hotkey, shell_covering, type_unicode_text, window_tap,
 };
 
 #[cfg(target_os = "macos")]
@@ -159,6 +159,16 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Presses or releases one key without waiting, tracked so Stop releases it. For a loop that
+/// times its own holds; checking focus is the caller's job.
+pub fn set_key(key: &str, down: bool) -> Result<()> {
+    let parts = split_combo(key)?;
+    let [name] = parts.as_slice() else {
+        return Err(anyhow!("'{key}' is not a single key"));
+    };
+    platform::set_key(name, down)
 }
 
 /// Physical pointer position on the desktop.
@@ -308,6 +318,8 @@ pub struct DragOptions<'a> {
     /// Use pure relative `MOUSEEVENTF_MOVE` deltas while button is held (essential for
     /// Blender/3D viewport Continuous Grab orbit, pan, zoom, and camera rotation).
     pub relative: bool,
+    /// A game swipe: no pauses for a slow target to settle (Windows).
+    pub quick: bool,
 }
 
 /// Splits a total `(dx, dy)` drag into `steps` integer relative deltas whose exact sum equals `(dx, dy)`.

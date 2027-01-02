@@ -356,17 +356,27 @@ fn capture_window_snapshot(
             )
             .or_else(|_| automation.CreateTrueCondition())?
     };
-    let all_elements = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req) };
+    let all_elements = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req) }.ok();
+    let raw_len = all_elements.as_ref().map_or(0, |arr| unsafe { arr.Length().unwrap_or(0) });
+    // The rescues below pick from this walk rather than walking the page again, which doubled
+    // the time of a heavy page. Only on-screen elements are kept either way.
+    let of_roles = |roles: &[&str], limit: usize| -> Vec<IUIAutomationElement> {
+        let wanted: Vec<i32> = roles.iter().filter_map(|r| role_to_control_type_id(r)).collect();
+        let Some(arr) = all_elements.as_ref() else { return Vec::new() };
+        (0..raw_len)
+            .filter_map(|i| unsafe { arr.GetElement(i) }.ok())
+            .filter(|elem| unsafe { elem.CachedControlType() }.is_ok_and(|t| wanted.contains(&t.0)))
+            .take(limit)
+            .collect()
+    };
 
     let mut nodes: Vec<UiNode> = Vec::new();
     element_cache.clear();
 
     let mut idx = 1usize;
-    let mut hit_scan_cap = false;
+    let hit_scan_cap = raw_len >= 2400;
 
-    if let Ok(arr) = all_elements {
-        let raw_len = unsafe { arr.Length().unwrap_or(0) };
-        hit_scan_cap = raw_len >= 2400;
+    if let Some(arr) = all_elements.as_ref() {
         let len = raw_len.min(2400);
         let mut filter = NodeFilter::new(max_nodes);
 
@@ -407,23 +417,15 @@ fn capture_window_snapshot(
     let missing_composer =
         !nodes.iter().any(|n| matches!(n.role.as_str(), "edit" | "combo"));
     if hit_scan_cap || (missing_composer && is_browser_process(&win_info.process_name)) {
-        if let Ok(cond) = build_roles_condition(automation, &["edit", "combo"]) {
-            if let Ok(editors) = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req) } {
-                let elen = unsafe { editors.Length().unwrap_or(0) }.min(32);
-                for i in 0..elen {
-                    let Ok(elem) = (unsafe { editors.GetElement(i) }) else {
-                        continue;
-                    };
-                    if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
-                        let dup = nodes.iter().any(|n| {
-                            n.role == node.role && n.rect == node.rect && n.name == node.name
-                        });
-                        if !dup {
-                            element_cache.insert(node.id.clone(), (elem, rect));
-                            nodes.push(node);
-                            idx += 1;
-                        }
-                    }
+        for elem in of_roles(&["edit", "combo"], 32) {
+            if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
+                let dup = nodes
+                    .iter()
+                    .any(|n| n.role == node.role && n.rect == node.rect && n.name == node.name);
+                if !dup {
+                    element_cache.insert(node.id.clone(), (elem, rect));
+                    nodes.push(node);
+                    idx += 1;
                 }
             }
         }
@@ -431,31 +433,24 @@ fn capture_window_snapshot(
 
     // Guarantee visible document links & Download buttons on heavy web portals survive the 2400-element scan cap!
     if hit_scan_cap && is_browser_process(&win_info.process_name) {
-        if let Ok(cond) = build_roles_condition(automation, &["link", "btn"]) {
-            if let Ok(cands) = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req) } {
-                let clen = unsafe { cands.Length().unwrap_or(0) }.min(400);
-                let mut rescued = 0usize;
-                for i in 0..clen {
-                    if rescued >= 20 {
-                        break;
-                    }
-                    let Ok(elem) = (unsafe { cands.GetElement(i) }) else {
-                        continue;
-                    };
-                    if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
-                        if !is_document_or_download_node(&node) {
-                            continue;
-                        }
-                        let dup = nodes.iter().any(|n| {
-                            n.role == node.role && n.rect == node.rect && n.name == node.name
-                        });
-                        if !dup {
-                            element_cache.insert(node.id.clone(), (elem, rect));
-                            nodes.push(node);
-                            idx += 1;
-                            rescued += 1;
-                        }
-                    }
+        let mut rescued = 0usize;
+        // No scan limit: a document link can be anywhere, and these are already read.
+        for elem in of_roles(&["link", "btn"], usize::MAX) {
+            if rescued >= 20 {
+                break;
+            }
+            if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
+                if !is_document_or_download_node(&node) {
+                    continue;
+                }
+                let dup = nodes
+                    .iter()
+                    .any(|n| n.role == node.role && n.rect == node.rect && n.name == node.name);
+                if !dup {
+                    element_cache.insert(node.id.clone(), (elem, rect));
+                    nodes.push(node);
+                    idx += 1;
+                    rescued += 1;
                 }
             }
         }

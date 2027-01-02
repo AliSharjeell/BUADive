@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bua-birds</title>
+<body style="margin:0;background:#1e293b">
+<canvas id="c" width="800" height="440" aria-label="game"></canvas>
+<script src="common.js"></script>
+<script>
+// A scenic background, so the birds cannot be found as "anything not plain".
+const scene = document.createElement('canvas'); scene.width = W; scene.height = H;
+{
+  const s = scene.getContext('2d');
+  const sky = s.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#7dd3fc'); sky.addColorStop(0.55, '#fbcfe8'); sky.addColorStop(0.7, '#fdba74'); sky.addColorStop(1, '#1e3a8a');
+  s.fillStyle = sky; s.fillRect(0, 0, W, H);
+  for (let i = 0; i < 14; i++) { s.fillStyle = 'rgba(255,255,255,0.35)'; s.beginPath(); s.ellipse(Math.random() * W, 40 + Math.random() * 200, 40 + Math.random() * 60, 10 + Math.random() * 12, 0, 0, 7); s.fill(); }
+  for (const [colour, base, amp] of [['#6d5f8a', 300, 70], ['#334155', 340, 40], ['#14532d', 380, 24]]) {
+    s.fillStyle = colour; s.beginPath(); s.moveTo(0, H);
+    for (let x = 0; x <= W; x += 40) s.lineTo(x, base - Math.random() * amp);
+    s.lineTo(W, H); s.fill();
+  }
+}
+const WAVES = 5;
+let wave = 0, birds = [], shots = 0, downed = 0;
+function next() {
+  wave++; shots = 4;
+  birds = [0, 1].map(i => ({ x: i ? W + 30 : -30, y: 60 + Math.random() * 220, vx: (i ? -1 : 1) * (2.6 + Math.random() * 1.6), phase: Math.random() * 7, vy: (Math.random() - 0.5) * 1.6 }));
+}
+setup('birds', {
+  start() { next(); },
+  down(p) {
+    if (shots <= 0) return;
+    shots--;
+    const b = birds.find(b => !b.gone && Math.hypot(p.x - b.x, (p.y - b.y) * 1.4) < 30);
+    if (b) { b.gone = true; downed++; }
+  },
+  step(dt, t) {
+    for (const b of birds) {
+      b.x += b.vx * dt; b.y += b.vy * dt;
+      if ((b.x < 20 && b.vx < 0) || (b.x > W - 20 && b.vx > 0)) b.vx = -b.vx;
+      if (b.y < 40 || b.y > 290) b.vy = -b.vy;
+    }
+    if (birds.every(b => b.gone)) {
+      if (wave === WAVES) finish({ waves: wave, downed, time: ((performance.now() - game.start) / 1000).toFixed(2) + 's' });
+      else next();
+    } else if (shots <= 0 || t > 30000) {
+      finish({ waves: wave - 1, downed, time: ((performance.now() - game.start) / 1000).toFixed(2) + 's' });
+    }
+  },
+  draw(now) {
+    g.drawImage(scene, 0, 0);
+    for (const b of birds) {
+      if (b.gone) continue;
+      const flap = Math.sin(now / 70 + b.phase) * 12;
+      g.fillStyle = '#292524'; g.beginPath(); g.ellipse(b.x, b.y, 22, 11, 0, 0, 7); g.fill();
+      g.beginPath(); g.moveTo(b.x - 6, b.y); g.lineTo(b.x, b.y - 10 - flap); g.lineTo(b.x + 10, b.y); g.fill();
+      g.fillStyle = '#15803d'; g.beginPath(); g.arc(b.x + (b.vx > 0 ? 22 : -22), b.y - 5, 8, 0, 7); g.fill();
+    }
+    g.fillStyle = '#fff'; g.font = '16px sans-serif'; g.textAlign = 'left';
+    if (game.running) g.fillText(`Wave ${wave}/${WAVES}   Shots ${shots}`, 12, 22);
+    else if (!game.over) hint('Click to start. Shoot every bird; 4 shots a wave, 5 waves');
+  },
+});
+</script>

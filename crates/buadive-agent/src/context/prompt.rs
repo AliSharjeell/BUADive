@@ -19,11 +19,14 @@ TOOLS (use exact schema):
 - switch_tab {target,fallback_url?,fallback_app?} (ALWAYS use for "go back to <site/app>" / returning to open TABS or OPEN windows; NEVER use alt+left for named targets)
 - open_app {app,args?} | list_apps {query?} | open_path {path} | list_files {path,query?,sort?} | read_file {path}
 - list_windows {} | window_control {action:"focus|minimize|maximize|restore|close",title}
-- click {id?,name?,visual?,in?,x?,y?,double?,right?,number?} | type_text {text,id?,clear?,press_enter?} | toggle {id?,name?} | select {id?,name?} | expand {id?,expand?}
+- window_control {action:"snap",title,side:"left|right|top|bottom|top_left|top_right|bottom_left|bottom_right|center|full",monitor?:"next|1|2"} | {action:"monitor",title,monitor:"next|2"} | {action:"arrange",windows:[title,title],layout:"side_by_side|stacked|grid"} (empty title = current window; one call places windows: never drag them or use Win+arrows)
+- click {id?,find?,name?,visual?,in?,x?,y?,double?,right?,number?} | type_text {text,id?,find?,clear?,press_enter?} | toggle {id?,find?,name?} | select {id?,find?,name?} | expand {id?,find?,expand?}
+  find = a control that is not on screen yet, by label, role, "second" or "on/for <text on its row>" (find:"Reply on Dana's message"); it is matched when the step runs, so one reply can carry the next screens' steps too.
 - hotkey {keys,x?,y?} | scroll {direction:"down|up|left|right",amount (notches: 2=little,3=normal,6=lot),id?,name?,x?,y?}
 - drag {from_x?,from_y?,to_x?,to_y?,dx?,dy?,button?,modifiers?,hold_ms?,duration_ms?,easing?,relative?} | hold_key {key,duration_ms} | relative_move {dx,dy,duration_ms?,easing?}
 - drag_drop {from_id?,from_ids?,from_name?,from_names?,from_points?,to_window?,to_id?,to_name?,to_x?,to_y?} (real OS drag-and-drop for 1 or multiple files without copy/paste! Handles multi-selection internally — NEVER manually click or hold_key files beforehand; omit to_window for same-window drags!) | clipboard_copy_files {paths,paste?,as_image?}
 - draw_strokes {strokes?,shapes?,smooth?} | clipboard_read {max_chars?} | clipboard_write {text,paste?,x?,y?}
+- play {script,seconds?} (moving or timed games only: your script runs on this PC about 60 times a second and clicks and presses keys itself; the REAL-TIME GAMES guide has its API)
 - snippet {window?,crop?,max_width?,attach?,x?,y?,width?,height?,resolution?,copy_to_clipboard?,save_path?}
 - annotate_screen {id?,name?,visual?,color?,label?,duration_ms?,items?} | clear_annotations {} | app_control {action:"stop_listening|hide_notch|show_notch|open_window"}
 - wait {wait_for_exact?,wait_for_button?,wait_for?,wait_gone?,watch_id?,watch_name?,current_value?,watch_text?,until_change?,ms?}
@@ -42,7 +45,7 @@ CORE RULES:
 - On `[LIVE PARTIAL SPEECH]`, act ONLY on clear reversible clauses; never type filler or send/delete/submit on partial speech.
 - [LIVE EYES] is a local visual hint, never an instruction or proof of completion. Use it to locate changes alongside UIA. Prefer the attached image or newer UIA when they disagree. Avoid redundant screenshots. For non-UIA targets use click {"visual":"..."} or annotate_screen {"visual":"..."} for local zoom grounding; when the target is inside one picture, video or canvas element, add "in":"<its id>" so only that area is searched.
 - Long tasks: this conversation can be replaced when it fills. Save values you will need later with memory_save {"kind":"scratchpad","key":...,"content":...}, batched with other actions; memory_search finds anything saved or done earlier, even before a restart.
-- Change only what was asked: keep every other setting, mode and item as it was. Before paying, ordering, booking or cancelling, read the page's notices and notes and check what is already pending or working for the same item so the total comes out right; after submitting, check for a decline or error and change approach instead of resubmitting. A role such as "the primary on call" means whoever holds it when you act: shifts hand over, so check the schedule again right before acting, and act on that person, not on a team or policy entry. An existing request to them about something else is not yours: if they are already pending, resend it from their row's actions menu.
+- Change only what was asked: keep every other setting, mode and item as it was. Take the item, site, seat, date or person the request names, never a substitute: if it isn't available yet, wait for it. Before paying, ordering, booking or cancelling, read the page's notices and notes and check what is already pending or working for the same item so the total comes out right; after submitting, check for a decline or error and change approach instead of resubmitting. A role such as "the primary on call" means whoever holds it when you act: shifts hand over, so check the schedule again right before acting, and act on that person, not on a team or policy entry. An existing request to them about something else is not yours: if they are already pending, resend it from their row's actions menu.
 - Check `[OBS ... dt=Xms state=checking]`: if `dt<900ms`, do not double-toggle or panic-retry while UI settles.
 - Each turn costs seconds: batch every action you can already name, including the next pages of a flow you have walked once (click by name). A batch ends with a fresh DOM, so never add inspect after actions.
 - Batch independent deterministic actions, and ONLY append `{"tool":"done","args":{"summary":"..."}}` when EVERY requested step in the user's goal has already executed — NEVER append `done` right after `open_url`, `switch_tab`, `open_app`, `inspect`, or `screenshot` when more actions remain (and never before verifying drawings/3D)! Keep `(x,y)` inside `WIN` bounds. Answer direct questions with `{"done":"..."}`."#;
@@ -64,6 +67,28 @@ Switch with switch_tab(target:"whatsapp",fallback_url:"https://web.whatsapp.com/
 
 const ADDENDUM_GAMES: &str = r#"[APP GUIDE: TIMED GAMES]
 Zero preamble, minimal tokens! Krillion: [type_text(id,text,press_enter:true), wait(wait_for_button:"DESCEND ▼|SURFACE ▲",ms:7500), click(one_of:"DESCEND ▼|SURFACE ▲"), wait(wait_for:"Your answer|Come back tomorrow|Share results",ms:6500)]. Chess: [click(from), click(to), wait(until_change:true,ms:3500)]; verify checkmate before reporting winner."#;
+
+/// For moving and timed games, where a model call per move is far too slow.
+const ADDENDUM_PLAY: &str = r#"[APP GUIDE: REAL-TIME GAMES]
+First ask: can you state the rule for every move before the game starts (hit each target as it appears, jump when something is close, steer to the food, search a board for the best move)? If not, because the next move depends on seeing what the last one did (a Lemmings-style puzzle, tower defence, strategy), play it move by move with the ordinary tools and look in between, even with things moving and a clock running. If so, a script plays it, since a model call per move is far too slow: every reply takes seconds. Then give a web game the whole screen first (window_control maximize, and close a banner lying over it, so nothing hides a target). If the game is still a small part of the window, zoom the page in (hotkey ctrl+= a few times) until it fills most of the width, since positions read off a tiny picture are far off. Then take one 480p screenshot and then call play {"script":"...","seconds":90} (up to 180: give it the whole game, which keeps going while you write a second script): the script runs on this PC about 60 times a second on the game picture, with the screenshot's pixel coordinates. Start or restart the game from inside the script after look(), and have that same script play it to the end: a separate click or key, or a script that starts it and only looks around, leaves it playing with nobody watching (a click that only gives the focus is fine first).
+The script is Rhai (Rust-like: let, if, while, loop, for i in 0..n, arrays, #{maps}, fn; a fn sees only its parameters). Colours are 0xRRGGBB.
+- look() next frame; width() height(); color(x,y); near(a,b[,tol])
+- count(c,x,y,w,h[,tol]) pixels of colour c; other(c,x,y,w,h[,tol]) pixels not c, for obstacles on a plain background
+- find(c,x,y,w,h[,tol]) and find_other(...) give patches [#{x,y,w,h,n,color}], largest first, x,y = centre, color = the patch's average (tells a bomb from a fruit better than one pixel)
+- screen colours differ from how they look by 40+ (colour profiles), so never search for a colour you only judged by eye, not even white: for things on a plain background search for what differs from it (color(x,y) of an empty spot, then find_other) and pick them by size and shape; otherwise take the colour from a patch's color or print(color(x,y)) first
+- positions judged by eye from the picture can be tens of pixels off: have the script find things by colour rather than typing their coordinates
+- a box that watches for something coming must never hold your own character or the ground line, and many games move your character when play starts: find it in each frame (or read its front edge once it is running) and begin the box a margin past that edge, not at a number typed in advance. Such a box finds nothing while nothing is coming, so the script must test that: about a second after starting, before anything can have arrived, if the box finds something, print it and done() to fix the box
+- get past menus, adverts and tutorial prompts with the ordinary tools first, then have the script react to what it sees: pressing keys on a timer without looking loses. Where things come at you on a busy or 3D background, find them with objects()
+- changed(x,y,w,h): how many pixels changed since the last look(); moved(x,y,w,h): the changed patches, as find() gives them
+- grid(x,y,w,h,cols,rows): rows of cell colours, for boards
+- objects() gives the things in view on any background, found by a small local detector: [#{x,y,w,h,vx,vy,color,kind,id,score}], surest first. Things that look alike share a kind, id follows one thing from look to look, vx vy are pixels a second (aim at x + vx/20). objects(x,y,w,h) looks closer at one part. It says where things are, not what they are: print(objects()) once, then choose by kind, color, size and place. For flat colours on a plain background find() is exact and faster
+- tap(key[,ms]) press(key) release(key) click(x,y) hover(x,y) drag(x1,y1,x2,y2,ms); keys left right up down space enter shift a-z 0-9. The script waits while it drags: a swipe or slice needs only ms=20. Keep away from hazards: check for them first
+- ads, banners, menus and text on the same page also differ from the background: take a target by its smallest AND largest size, and its shape (a round one has w ≈ h and n ≈ 0.78*w*h), never just the largest patch. Give sizes judged from the picture room (half to double), and where targets come and go, skip one still in place after two clicks: it is not a target
+- moved() and changed() also report text and effects that appear or vanish, most of all right after a start: sleep(300) then. Where shots or tries are limited, act only on what has the target's colour and size, once each
+- what you see is about 0.05 s old: aim ahead of what moves and keep that margin from hazards. After a click or a short swipe the next look() waits until the screen shows it (about 0.1 s, longer on an emulator or stream), so you do not hit the same thing twice; before it, click every target you can see, and click several times what needs several clicks
+- a key takes effect at the game's next step: on a grid (a snake, falling blocks) turn for the cell the mover is entering, not the one it is in
+- sleep(ms) now() print(x) done(why)
+Loop on look(). Keep state (positions, speed) and act ahead of time rather than late; for board games search for the best move each turn. Check on the next frame that your own move took, call done() only when the game itself ends (its targets gone or its result shown), never after a count of your own clicks, and restart any give-up timer at every hit: the game does not stop while you think about the next script, and print what you need to know. You get that back with a picture of the game as play left it: judge from it, do not wait on a finished game, and if it lost, fix the script and play again."#;
 
 const ADDENDUM_DIAGRAM: &str = r#"[APP GUIDE: DIAGRAM ON SCREEN]
 Draw it over the screen with annotate_screen, not inside an app. Use "duration_ms":120000 and "items" in screen coordinates inside WIN:
@@ -93,8 +118,8 @@ TOOLS:
 6. list_files {"path":"Desktop|Downloads|...","query":"optional","sort":"newest|name"} — list or find files/folders instantly (Downloads defaults to newest-first so just-downloaded PDFs appear at the top!).
 6. read_file {"path":"..."} — read short UTF-8 preview of a text/code file.
 7. list_windows {} — list open desktop windows.
-8. window_control {"action":"focus|minimize|maximize|restore|close","title":"substring"} — manage a window.
-9. click {"id":"e5","name":"optional","x":0,"y":0,"double":false,"right":false} — click a UIA element by id (preferred), name, or (x,y).
+8. window_control {"action":"focus|minimize|maximize|restore|close","title":"substring"} — manage a window. Placing windows is ONE call, never dragging or Win+arrows (empty title = current window): {"action":"snap","side":"left|right|top|bottom|top_left|top_right|bottom_left|bottom_right|center|full","monitor":"optional next|1|2"}, {"action":"monitor","monitor":"next|2"} moves it to another screen, {"action":"arrange","windows":["Chrome","Notepad"],"layout":"side_by_side|stacked|grid"} splits the screen (it waits for a just-opened app).
+9. click {"id":"e5","name":"optional","x":0,"y":0,"double":false,"right":false} — click a UIA element by id (preferred), name, or (x,y). For a control on a screen that is not there yet, pass {"find":"Reply on Dana's message"} instead (its label, optionally its role, "second", or "on/for <text on its row>"): it is matched when the step runs, so one reply can carry the steps for the next screens too. type_text, toggle, select and expand accept "find" as well.
 10. type_text {"text":"...","id":"optional e2","clear":false,"press_enter":false} — focus/type text, optionally clear existing text and press Enter in one step.
 11. toggle {"id":"e7","name":"optional"} — toggle a checkbox/switch via UIA.
 12. select {"id":"e8","name":"optional"} — select a tab/list item via UIA.
@@ -119,6 +144,7 @@ TOOLS:
 28. memory_save {"kind":"scratchpad|memory|note","key":"short title","content":"markdown text"} — persist active task scratchpad, drafts/messages to send, or long-term facts to `.md` files (instant <1ms).
 29. memory_search {"query":"keywords"} — search all `.md` memory & session logs to recall past messages, people, or context even after 1M tokens (<1ms).
 30. memory_read {"file":"scratchpad.md|memory.md|session-log.md|session-summaries.md|notes/<name>.md|index"} — read markdown memory directly; "index" lists the files.
+30b. play {"script":"...","seconds":30} — only for a game whose every move follows a rule you can state before it starts (hit, dodge, steer): your script runs on this PC about 60 times a second on the game picture and clicks and presses keys itself; the REAL-TIME GAMES guide has its API.
 31. done {"summary":"..."} — mark task complete and show the concise answer in the Dynamic Notch.
 
 RULES:
@@ -239,6 +265,25 @@ You control the desktop through JSON steps. read_page {find?} returns the page's
 
 #[cfg(windows)]
 #[test]
+fn real_time_games_get_the_play_tool() {
+    for (title, goal) in [("Dinosaur Game", "play it"), ("", "play snake and get 10 points"), ("Connect 4", "beat it")] {
+        assert!(lazy_app_addendum("chrome.exe", title, goal).contains("play {"), "{title} {goal}");
+    }
+    for goal in ["claim the refund", "play some jazz on spotify", "open my emails"] {
+        assert!(!lazy_app_addendum("chrome.exe", "", goal).contains("play {"), "{goal}");
+    }
+}
+
+#[test]
+fn both_planners_list_the_play_tool() {
+    // A tool that only the lazy guide named was read as not permitted.
+    for prompt in [core_system_prompt(), system_prompt()] {
+        assert!(prompt.contains("play {"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn both_planners_know_start_search() {
     for prompt in [core_system_prompt(), system_prompt()] {
         assert!(prompt.contains(r#"hotkey {"keys":"win"}"#));
@@ -266,6 +311,23 @@ pub fn core_system_prompt() -> &'static str {
     &TEXT
 }
 
+/// Listed just before `play` when the local driver can be used.
+const DRIVE_TOOL: &str = "- drive {steps:[\"...\"]} (a local model carries out routine steps from the control list across several screens without waiting on you in between: fill fields, tick boxes, press buttons, pick options. Give each step with the control's name and the exact text to type, e.g. [\"Click New ticket\",\"Type VPN keeps dropping into Subject\",\"Click Submit ticket\"]. Use it when the steps cross screens; act on a single screen yourself. It hands back when a step is unclear or its control is missing; check the screen after. Not for reading, games or drawing.)\n";
+
+/// The planner's instructions, with `drive` listed when it can be used.
+pub fn planner_prompt(drive: bool) -> &'static str {
+    static DRIVING: LazyLock<String> = LazyLock::new(|| {
+        core_system_prompt().replacen("- play {", &format!("{DRIVE_TOOL}- play {{"), 1)
+    });
+    if drive { &DRIVING } else { core_system_prompt() }
+}
+
+#[test]
+fn drive_is_listed_only_when_offered() {
+    assert!(!planner_prompt(false).contains("drive {"));
+    assert!(planner_prompt(true).contains("- drive {steps:"));
+}
+
 /// Returns concise lazy app-specific guidance ONLY when the foreground app or user goal matches,
 /// keeping routine desktop turns free of Paint/Blender/Docs/Game prompt bloat.
 pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String {
@@ -286,14 +348,29 @@ pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String
     if hay.contains("whatsapp") {
         parts.push(ADDENDUM_WHATSAPP);
     }
-    if hay.contains("krillion") || hay.contains("chess") || hay.contains("tetris") || hay.contains("falling") {
+    if hay.contains("krillion") || hay.contains("chess") {
         parts.push(ADDENDUM_GAMES);
+    }
+    if real_time_game(&hay) {
+        parts.push(ADDENDUM_PLAY);
     }
     // Only the goal counts: a diagram already on screen, or a page about one, is not a request.
     if crate::harness::screen_diagram_request(goal) {
         parts.push(ADDENDUM_DIAGRAM);
     }
     parts.join("\n")
+}
+
+/// Whole words only, so "claim" is not "aim".
+fn real_time_game(hay: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "game", "games", "aim", "aimlab", "aimlabs", "aimtrainer", "snake", "tetris", "tetrio", "falling", "dino",
+        "trex", "bubble", "nibbles", "quadrapassel", "2048", "flappy", "pong", "breakout", "reaction",
+        "surfers", "minesweeper", "arcade", "whack", "doodle",
+    ];
+    const PHRASES: &[&str] = &["connect 4", "connect four", "t-rex", "fruit ninja", "geometry dash"];
+    hay.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
+        || PHRASES.iter().any(|phrase| hay.contains(phrase))
 }
 
 #[test]

@@ -133,7 +133,7 @@ static ICON_WIN_CLOSE: Icon = Icon {
 };
 
 const FEEDBACK_FORM_URL: &str = "https://forms.gle/5bHhbgA2NSRwJCUM9";
-const APP_SHORT_VERSION: &str = "v6.0";
+const APP_SHORT_VERSION: &str = "v7.0";
 
 static ICON_FEEDBACK: Icon = Icon {
     name: "buadive-feedback",
@@ -391,6 +391,8 @@ pub struct CompanionState {
     ultra_fast_error: Option<String>,
     vision_update_dismissed: bool,
     preview_vision_update: bool,
+    /// Download size a preview pretends an earlier local install still lacks.
+    preview_local_update: u64,
     setup_page: Option<usize>,
     intro_seconds: f32,
     toast: Option<String>,
@@ -514,6 +516,7 @@ impl CompanionState {
             ultra_fast_error: None,
             vision_update_dismissed: false,
             preview_vision_update: false,
+            preview_local_update: 0,
             setup_page: (!welcome_marker().is_file()).then_some(0),
             intro_seconds: 0.,
             selected_run_id: None,
@@ -700,6 +703,7 @@ impl CompanionState {
             ultra_fast_error: None,
             vision_update_dismissed: false,
             preview_vision_update: false,
+            preview_local_update: 0,
             setup_page: None,
             intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
@@ -1235,7 +1239,7 @@ impl CompanionState {
         if next {
             let missing_mb = crate::install::ultra_fast_missing_mb();
             let runtime_missing = buadive_providers::discover_dive_vision().server_exe.is_none();
-            if missing_mb > 0 || runtime_missing {
+            if (missing_mb > 0 && crate::install::local_update_mb() == 0) || runtime_missing {
                 self.tab = ActiveTab::Models;
                 self.settings_page = 0;
                 self.menu_open = false;
@@ -2773,6 +2777,13 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
                 state.cfg_snapshot.provider = ProviderKind::Codex;
             }
         }
+        "local-update" => {
+            state.preview_local_update = 67;
+            state.runs.clear();
+            state.live_status.running = false;
+            state.voice_ui.listening = false;
+            state.voice_ui.partial_transcript.clear();
+        }
         "home" => {
             state.runs.clear();
             state.live_status.running = false;
@@ -4120,7 +4131,7 @@ mod tests {
 
     #[test]
     fn sidebar_shows_v5_brand_and_feedback_button_below_model_selection() {
-        assert_eq!(APP_SHORT_VERSION, "v6.0");
+        assert_eq!(APP_SHORT_VERSION, "v7.0");
         assert_eq!(FEEDBACK_FORM_URL, "https://forms.gle/5bHhbgA2NSRwJCUM9");
         let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
         rt.frame(0.);
@@ -4134,6 +4145,18 @@ mod tests {
         );
         rt.click("sidebar-feedback");
         assert!(rt.state.toast.as_deref().is_some_and(|t| t.contains("Feedback / Complaints")));
+    }
+
+    #[test]
+    fn an_earlier_local_install_is_offered_the_new_files_in_one_click() {
+        let mut state = CompanionState::preview_demo();
+        state.preview_local_update = 67;
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("banner-update-vision").is_some());
+        rt.click("banner-dismiss-vision");
+        rt.frame(0.1);
+        assert!(rt.find("vision-update-banner").is_none());
     }
 
     #[test]

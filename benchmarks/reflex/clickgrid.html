@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bua-grid</title>
+<body style="margin:0;background:#0f172a">
+<canvas id="c" width="800" height="440" aria-label="game"></canvas>
+<script src="common.js"></script>
+<script>
+const N = 16, SIZE = 26, LEFT = (W - N * SIZE) / 2, TOP = (H - N * SIZE) / 2, DURATION = 15000;
+let cell = 0, spawned = 0, hits = 0, misses = 0, times = [];
+function next(now) { let c; do { c = Math.floor(Math.random() * N * N); } while (c === cell); cell = c; spawned = now; }
+setup('grid', {
+  start() { next(performance.now()); },
+  down(p) {
+    const cx = Math.floor((p.x - LEFT) / SIZE), cy = Math.floor((p.y - TOP) / SIZE);
+    if (cx === cell % N && cy === Math.floor(cell / N)) { hits++; times.push(performance.now() - spawned); next(performance.now()); }
+    else misses++;
+  },
+  step(dt, t) {
+    if (t >= DURATION) finish({ cpm: Math.round(hits * 60000 / DURATION), hits, misses,
+      avg: Math.round(times.reduce((a, b) => a + b, 0) / Math.max(1, times.length)) + 'ms' });
+  },
+  draw() {
+    g.fillStyle = '#0f172a'; g.fillRect(0, 0, W, H);
+    g.strokeStyle = '#334155';
+    for (let i = 0; i <= N; i++) {
+      g.beginPath(); g.moveTo(LEFT + i * SIZE, TOP); g.lineTo(LEFT + i * SIZE, TOP + N * SIZE); g.stroke();
+      g.beginPath(); g.moveTo(LEFT, TOP + i * SIZE); g.lineTo(LEFT + N * SIZE, TOP + i * SIZE); g.stroke();
+    }
+    if (game.running) { g.fillStyle = '#38bdf8'; g.fillRect(LEFT + (cell % N) * SIZE + 2, TOP + Math.floor(cell / N) * SIZE + 2, SIZE - 4, SIZE - 4); }
+    else if (!game.over) hint('Click to start, then click the blue square each time it moves');
+  },
+});
+</script>

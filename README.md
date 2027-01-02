@@ -118,7 +118,7 @@ Keys are stored in Windows Credential Manager, macOS Keychain or a Linux Secret 
 
 | Option | What it does |
 | --- | --- |
-| “Open Downloads” | The [local command router](crates/buadive-agent/src/local.rs) recognizes a clear destination and opens it locally after the model check. |
+| “Open Downloads” | The [local command router](crates/buadive-agent/src/decision/local.rs) recognizes a clear destination and opens it locally after the model check. |
 | “Select the Save button” | [Windows UI Automation](crates/buadive-uia/src/types.rs) gives the model a compact, DOM-like list of controls with short IDs, positions, state and supported actions. Rust can invoke the control directly. |
 | “Wait until Uploading disappears” | [Semantic waits](crates/buadive-agent/src/executor.rs) check a specific element, value or phrase locally. The model can move on as soon as the condition is observed, without spending turns asking if the screen changed. |
 | “Draw a house with a red roof” | The [agent loop](crates/buadive-agent/src/harness.rs) batches drawing commands, skips redundant checks between strokes, then sends a 360p verification frame so the model can spot and repair mistakes. |
@@ -135,7 +135,10 @@ Open **Settings → Voice → Voice and pointer**. Point at a button, label or w
 - **Read replies aloud** is off by default. On Windows x64, choose **Install and enable** for the local English Piper Lessac voice and runtime (86 MB download). During playback, speech recognition uses the mic for local controls even when wake is off. Say **“quiet”** or **“shush”**, or click the stop button next to **Reading aloud**. This leaves the answer visible. If your speakers drown out your voice, try headphones.
 - **Read at your own pace.** The notch keeps the latest reply visible. On Windows, click the notch text area and press **Up Arrow** to reopen a hidden reply or look back at the preceding reply. **Down Arrow** returns to the newer reply or closes the drawer. Your draft stays untouched. Use **Previous** and **Next** on long answers. Click **Hide**, type **“hide the output”**, or say **“done reading”** while listening or in wake standby. This dismisses the reply.
 
-### Interrupt a task and come back to it
+### Speed settings
+
+| Setting | What it does |
+| --- | --- |
 | **Ultra-fast mode** | Less reasoning, no cursor glide, early navigation |
 | **Real-time mode** | No cursor glide, and actions start while the model is still replying |
 | **Codex Fast** (`--fast`) | Priority processing on supported Codex models. Can use more credits |
@@ -200,7 +203,9 @@ The provider always receives your original words. The app itself is available in
 
 [Dive-Vision 0.8B](https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf) is a small vision model that runs on your own machine beside your main model. It keeps a short description of the screen ready, finds targets that have no accessible name (canvases and games, for example) and handles some quick reactions. Your main model still makes the decisions.
 
-Turn it on in the model settings under **Local models** (about 620 MB). It needs [llama.cpp](https://github.com/ggml-org/llama.cpp), which on Windows is `winget install ggml.llamacpp`.
+Turn it on in the model settings under **Local models** (about 690 MB). It needs [llama.cpp](https://github.com/ggml-org/llama.cpp), which on Windows is `winget install ggml.llamacpp`.
+
+The same download brings two things new in BUA Dive 7: a small drive adapter, so the local model can carry out routine steps such as filling in fields without waiting on your main model between them, and ONNX Runtime for the built-in game detector. If you already have the local models from version 6, the app offers **Update your local models** (about 67 MB) in one click.
 
 ## Use it from other agents (MCP)
 

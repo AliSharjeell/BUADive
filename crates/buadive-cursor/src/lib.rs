@@ -18,6 +18,7 @@ mod placement;
 pub mod screenshot;
 pub mod som;
 pub mod typography;
+pub mod window_layout;
 
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
@@ -39,7 +40,7 @@ pub use input::{
     generate_ellipse_points, generate_star_points, held_inputs_count, hold_key, hover_point,
     is_confirm_dialog_protected, is_synthetic_escape_active, manage_window_hwnd, mouse_click,
     mouse_drag, mouse_drag_cancellable, mouse_drag_drop, mouse_drag_ext, mouse_draw_strokes,
-    mouse_scroll, relative_move, send_hotkey, set_confirm_dialog_hwnd, shell_covering,
+    mouse_scroll, on_window, relative_move, send_hotkey, set_confirm_dialog_hwnd, set_key, shell_covering,
     subdivide_polyline, type_unicode_text, BatchCursorScope, DragOptions, EaseCurve, MouseButton,
     WindowAction,
 };
@@ -47,10 +48,12 @@ pub use lens::{
     classify_lens_stroke, DiveLensStore, LensGesture, LensMode, LensSelection, MonitorBinding,
 };
 pub use overlay::{CursorAnimator, CursorState};
+pub use window_layout::{arrange_windows, snap_window, Layout, Monitor, Side};
 pub use screenshot::{
-    capture_raw_bgra_frame, capture_screenshot, capture_screenshot_with_som, capture_snippet,
-    capture_snippet_sized, RawBgraFrame, ScreenResolution, ScreenshotResult, ScreenshotScope,
-    SnippetResult,
+    capture_raw_bgra_frame, capture_region_bgra, capture_screenshot, capture_screenshot_with_som,
+    capture_snippet,
+    capture_snippet_sized, RawBgraFrame, RegionCapture, ScreenResolution, ScreenshotResult,
+    ScreenshotScope, SnippetResult,
 };
 pub use som::{
     apply_set_of_mark, candidates_to_number_annotations, format_som_legend, stamp_set_of_mark_jpeg,

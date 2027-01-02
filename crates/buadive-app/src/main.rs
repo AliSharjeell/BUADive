@@ -90,9 +90,10 @@ enum Commands {
         #[cfg(target_os = "linux")]
         #[arg(long, conflicts_with = "steer_after")]
         live_input: bool,
-        /// Simulate a mid-flight 3-word voice steer after N milliseconds
+        /// Simulate speech N milliseconds into the run; repeat it for more, each N ms later.
+        /// After a goal that ends a sentence it is a new sentence, otherwise it finishes the goal.
         #[arg(long)]
-        steer_after: Option<String>,
+        steer_after: Vec<String>,
         #[arg(long, default_value_t = 1200)]
         steer_delay_ms: u64,
         #[arg(long)]
@@ -890,7 +891,7 @@ async fn run_cli_task(
     local_reflex: bool,
     no_cursor: bool,
     #[cfg(target_os = "linux")] live_input: bool,
-    steer_after: Option<String>,
+    steer_after: Vec<String>,
     steer_delay_ms: u64,
     trace_out: Option<String>,
     fresh: bool,
@@ -956,6 +957,7 @@ async fn run_cli_task(
     let session = harness.load_session();
 
     let mut events = hub.subscribe();
+    let words = goal.split_whitespace().count();
     #[cfg(target_os = "linux")]
     let speaker = (cfg.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent)
         .then(|| {
@@ -985,30 +987,34 @@ async fn run_cli_task(
             }
         })?;
     }
-    let initial_event = if let Some(extra_steer) = steer_after {
-        let hub_s = hub.clone();
-        let initial_goal = goal.clone();
-        let session = 1u64;
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(steer_delay_ms)).await;
-            let full = if extra_steer
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with(&initial_goal.trim().to_ascii_lowercase())
-            {
-                extra_steer.trim().to_string()
-            } else {
-                format!("{} {}", initial_goal.trim(), extra_steer.trim())
-            };
-            let words = full.split_whitespace().count();
-            println!(">>> [SIMULATED 3-WORD MID-FLIGHT STEER @ {}ms]: \"{}\"", steer_delay_ms, full);
-            hub_s.send(SteerEvent::voice_final(full, words).in_session(session).in_utterance(1));
-        });
-        let wc = goal.split_whitespace().count();
-        SteerEvent::voice_partial(&goal, &goal, wc).in_session(1).in_utterance(1)
+    let initial_event = if steer_after.is_empty() {
+        SteerEvent::text_final(&goal, words)
     } else {
-        let wc = goal.split_whitespace().count();
-        SteerEvent::text_final(&goal, wc)
+        let hub_s = hub.clone();
+        let initial_goal = goal.trim().to_string();
+        let finished = initial_goal.ends_with(['.', '!', '?']);
+        tokio::spawn(async move {
+            for (index, said) in steer_after.iter().enumerate() {
+                tokio::time::sleep(Duration::from_millis(steer_delay_ms)).await;
+                let said = said.trim();
+                let cumulative = said.to_ascii_lowercase().starts_with(&initial_goal.to_ascii_lowercase());
+                let (text, utterance) = if finished && !cumulative {
+                    (said.to_string(), index as u64 + 2)
+                } else if cumulative {
+                    (said.to_string(), 1)
+                } else {
+                    (format!("{initial_goal} {said}"), 1)
+                };
+                let words = text.split_whitespace().count();
+                println!(">>> [SIMULATED SPEECH @ {}ms]: \"{text}\"", steer_delay_ms * (index as u64 + 1));
+                hub_s.send(SteerEvent::voice_final(text, words).in_session(1).in_utterance(utterance));
+            }
+        });
+        if finished {
+            SteerEvent::voice_final(&goal, words).in_session(1).in_utterance(1)
+        } else {
+            SteerEvent::voice_partial(&goal, &goal, words).in_session(1).in_utterance(1)
+        }
     };
 
     println!(
@@ -1021,7 +1027,11 @@ async fn run_cli_task(
 
     let outcome = harness
         .run_with_events(initial_event, cfg, None, session.as_ref(), &mut events)
-        .await?;
+        .await;
+    // Its error output is read on a blocking thread, so a server left running keeps the
+    // command from exiting.
+    buadive_providers::shared_onejev().shutdown().await;
+    let outcome = outcome?;
     drop(watcher);
     #[cfg(target_os = "linux")]
     if let Some(speaker) = speaker {

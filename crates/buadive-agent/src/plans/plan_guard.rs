@@ -594,6 +594,16 @@ pub fn blocks_click_for_highlight_goal(
         return None;
     }
     let low = goal.trim().to_ascii_lowercase().replace('’', "'");
+    const FORBID_PHRASES: &[&str] = &[
+        "without clicking",
+        "do not click",
+        "don't click",
+        "not click",
+        "never click",
+        "no click",
+    ];
+    // "Click Play, then close the advert without clicking it" asks for clicks too.
+    let asked = FORBID_PHRASES.iter().fold(low.clone(), |rest, phrase| rest.replace(phrase, " "));
     let has_nav_or_other_action = [
         "open ",
         "go to ",
@@ -608,7 +618,10 @@ pub fn blocks_click_for_highlight_goal(
         "select ",
     ]
     .iter()
-    .any(|v| low.contains(v));
+    .any(|v| asked.contains(v))
+        || asked
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "click" | "press" | "tap" | "play" | "start" | "close"));
 
     let matched_node = {
         let id = step.args.get("id").and_then(|v| v.as_str());
@@ -638,14 +651,6 @@ pub fn blocks_click_for_highlight_goal(
     .iter()
     .any(|kw| tlow == kw.trim() || tlow.starts_with(kw) || tlow.contains(&format!(" {kw}")));
 
-    const FORBID_PHRASES: &[&str] = &[
-        "without clicking",
-        "do not click",
-        "don't click",
-        "not click",
-        "never click",
-        "no click",
-    ];
     if let Some(phrase) = FORBID_PHRASES.iter().find(|p| low.contains(**p)) {
         if !has_nav_or_other_action {
             return Some(
@@ -934,6 +939,9 @@ mod tests {
         assert!(blocks_click_for_highlight_goal("Yeah, highlight how many stars it has.", &click_unstar, Some(&snap)).is_some());
         // Explicit "not click" blocks any click
         assert!(blocks_click_for_highlight_goal("I told you to highlight and not click.", &click_unstar_id, Some(&snap)).is_some());
+        // A goal that also asks for clicks only forbids the thing it names
+        let game = "Play the game: click Play now and get past the advert without clicking it";
+        assert!(blocks_click_for_highlight_goal(game, &click_repo, Some(&snap)).is_none());
         // Compound goal still allows clicking the repo link, while blocking clicking Unstar!
         let compound = "go to my repos and click on my recent repo and highlight how many stars it has";
         assert!(blocks_click_for_highlight_goal(compound, &click_repo, Some(&snap)).is_none());

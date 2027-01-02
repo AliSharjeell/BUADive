@@ -4,9 +4,9 @@ use ort::session::Session;
 use ort::value::Tensor;
 use ort::environment::Environment;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-static ORT_ENV: OnceLock<std::result::Result<Environment, String>> = OnceLock::new();
+static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 
 #[cfg(not(windows))]
 fn find_onnxruntime_dll(model: &Path) -> Option<PathBuf> {
@@ -25,22 +25,23 @@ fn find_onnxruntime_dll(model: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-pub(crate) fn ensure_ort_env(model: &Path) -> Result<Environment> {
-    let res = ORT_ENV.get_or_init(|| {
-        let Some(dll) = find_onnxruntime_dll(model) else {
-            return Err("ONNX Runtime is missing. Install the voice pack in Settings.".to_string());
-        };
-        let env = ort::init_from(&dll)
-            .map_err(|e| format!("ort::init_from({}): {e}", dll.display()))?
-            .build()
-            .map_err(|e| format!("ort::EnvironmentBuilder::build: {e}"))?;
-        tracing::info!("Loaded native ONNX Runtime dynamically from {}", dll.display());
-        Ok(env)
-    });
-    match res {
-        Ok(env) => Ok(env.clone()),
-        Err(msg) => Err(anyhow!("{msg}")),
+/// The process's ONNX Runtime. Only one environment is allowed per process, so everything that
+/// runs an ONNX model gets it here. The library is looked for beside `model` first.
+pub fn onnx_environment(model: &Path) -> Result<Environment> {
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env.clone());
     }
+    // A failure is not kept: another caller may know where the library is.
+    let dll = find_onnxruntime_dll(model)
+        .ok_or_else(|| anyhow!("ONNX Runtime is missing. Install the local models or the voice pack in Settings."))?;
+    let env = ort::init_from(&dll)
+        .map_err(|e| anyhow!("ort::init_from({}): {e}", dll.display()))?
+        .build()
+        .map_err(|e| anyhow!("ort::EnvironmentBuilder::build: {e}"))?;
+    tracing::info!("Loaded native ONNX Runtime dynamically from {}", dll.display());
+    Ok(ORT_ENV.get_or_init(|| env).clone())
 }
 
 /// Real neural Silero VAD (`silero_vad.onnx`) running locally on CPU via `onnxruntime.dll`.
@@ -62,7 +63,7 @@ impl SileroVad {
         if !model_path.is_file() {
             return Err(anyhow!("silero_vad.onnx not found at {}", model_path.display()));
         }
-        let env = ensure_ort_env(model_path)?;
+        let env = onnx_environment(model_path)?;
         let session = Session::builder(&env)
             .map_err(|e| anyhow!("Session::builder: {e}"))?
             .with_intra_threads(2)

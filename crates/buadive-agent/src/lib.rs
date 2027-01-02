@@ -39,8 +39,11 @@ pub use decision::controller;
 pub(crate) use decision::jev_navigation;
 pub(crate) use decision::local;
 pub use decision::numbers;
+pub use decision::resolve;
+pub(crate) use decision::drive;
 
-pub(crate) use games::{bot, search};
+pub(crate) use games::{bot, detect, search};
+pub use games::play;
 #[cfg(target_os = "linux")]
 pub(crate) use games::{linux_blocks, linux_board, linux_gameplay};
 pub use games::tictactoe;

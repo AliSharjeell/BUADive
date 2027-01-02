@@ -311,6 +311,11 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
     perform_click(x, y, false, false)
 }
 
+/// Whether (x, y) is on `window`.
+pub fn on_window(window: isize, x: i32, y: i32) -> bool {
+    check_target(window, x, y).is_ok()
+}
+
 /// The Dock is not clicked through by mistake here; see the Windows version.
 pub fn shell_covering(_window: isize, _x: i32, _y: i32) -> Option<(i32, i32, i32, i32)> {
     None
@@ -392,6 +397,21 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     drop(held);
     pause(16);
     Ok(())
+}
+
+pub(super) fn set_key(key: &str, down: bool) -> Result<()> {
+    let &[code] = parse_keys(key)?.as_slice() else {
+        bail!("unknown key '{key}'");
+    };
+    let flags = if down {
+        require_access()?;
+        track_key_down(code);
+        modifier_flag(code).unwrap_or(CGEventFlags(0))
+    } else {
+        untrack_key(code);
+        CGEventFlags(0)
+    };
+    key_event(code, down, flags)
 }
 
 /// Holds a key combination for `duration_ms`, clamped to 20..=5000. Returns the time held.

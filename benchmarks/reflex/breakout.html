@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bua-breakout</title>
+<body style="margin:0;background:#111827">
+<canvas id="c" width="800" height="440" aria-label="game"></canvas>
+<script src="common.js"></script>
+<script>
+const DURATION = 25000, PW = 110, PY = H - 24, ROWS = ['#ef4444', '#f59e0b', '#10b981', '#38bdf8'];
+let paddle = W / 2, ball, bricks = [], broken = 0, missed = 0, catches = 0;
+for (let r = 0; r < 4; r++) for (let c = 0; c < 10; c++) bricks.push({ x: 22 + c * 76, y: 40 + r * 24, w: 70, h: 18, colour: ROWS[r] });
+function serve() { ball = { x: paddle, y: PY - 40, vx: (Math.random() < 0.5 ? -1 : 1) * 3.5, vy: -5, r: 8 }; }
+setup('breakout', {
+  start() { serve(); },
+  move(_, to) { paddle = Math.max(PW / 2, Math.min(W - PW / 2, to.x)); },
+  key(code) { if (code === 'ArrowLeft') paddle = Math.max(PW / 2, paddle - 40); if (code === 'ArrowRight') paddle = Math.min(W - PW / 2, paddle + 40); },
+  step(dt, t) {
+    for (let i = 0; i < 2; i++) {
+      ball.x += ball.vx * dt / 2; ball.y += ball.vy * dt / 2;
+      if (ball.x < ball.r || ball.x > W - ball.r) { ball.vx = -ball.vx; ball.x = Math.max(ball.r, Math.min(W - ball.r, ball.x)); }
+      if (ball.y < ball.r) { ball.vy = Math.abs(ball.vy); }
+      const brick = bricks.find(b => ball.x > b.x - ball.r && ball.x < b.x + b.w + ball.r && ball.y > b.y - ball.r && ball.y < b.y + b.h + ball.r);
+      if (brick) { bricks = bricks.filter(b => b !== brick); ball.vy = -ball.vy; broken++; }
+      if (ball.vy > 0 && ball.y + ball.r >= PY && ball.y < PY + 12 && Math.abs(ball.x - paddle) < PW / 2 + ball.r) {
+        ball.vy = -Math.abs(ball.vy); ball.vx = (ball.x - paddle) / (PW / 2) * 5 || 1; catches++;
+      }
+      if (ball.y > H + 20) { missed++; serve(); }
+    }
+    if (t >= DURATION || missed >= 3 || !bricks.length) finish({ bricks: broken, catches, missed });
+  },
+  draw() {
+    g.fillStyle = '#111827'; g.fillRect(0, 0, W, H);
+    for (const b of bricks) { g.fillStyle = b.colour; g.fillRect(b.x, b.y, b.w, b.h); }
+    g.fillStyle = '#93c5fd'; g.fillRect(paddle - PW / 2, PY, PW, 12);
+    if (game.running) { g.fillStyle = '#ffffff'; g.beginPath(); g.arc(ball.x, ball.y, ball.r, 0, 7); g.fill(); }
+    else if (!game.over) hint('Click to start; the paddle follows the mouse (or arrow keys)');
+  },
+});
+</script>

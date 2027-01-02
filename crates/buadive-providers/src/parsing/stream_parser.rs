@@ -579,6 +579,8 @@ pub fn is_allowed_tool(tool: &str) -> bool {
             | "drag"
             | "drag_drop"
             | "hold_key"
+            | "play"
+            | "drive"
             | "relative_move"
             | "clipboard_copy_files"
             | "clipboard_read"
@@ -649,6 +651,16 @@ pub fn validate_tool_schema(tool: &str, args: &Value) -> Result<(), String> {
                 return Err("app_control requires action stop_listening, hide_notch, show_notch or open_window".into());
             }
         }
+        "drive" => {
+            if args.get("steps").and_then(|v| v.as_array()).is_none_or(|s| s.is_empty()) {
+                return Err("drive requires a non-empty 'steps' list".into());
+            }
+        }
+        "play" => {
+            if args.get("script").and_then(|v| v.as_str()).is_none_or(|s| s.trim().is_empty()) {
+                return Err("play requires non-empty 'script'".into());
+            }
+        }
         "hold_key" => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("").trim();
             if key.is_empty() {
@@ -691,7 +703,7 @@ pub fn is_reversible_early_stream_tool(tool: &str, args: &Value) -> bool {
                 .unwrap_or("focus")
                 .trim()
                 .to_ascii_lowercase();
-            matches!(act.as_str(), "focus" | "restore" | "maximize")
+            matches!(act.as_str(), "focus" | "restore" | "maximize" | "snap" | "monitor" | "arrange")
         }
         "scroll" => {
             let dir = args

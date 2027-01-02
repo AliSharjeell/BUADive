@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bua-aim</title>
+<body style="margin:0;background:#1f2937">
+<canvas id="c" width="800" height="440" aria-label="game"></canvas>
+<script src="common.js"></script>
+<script>
+const R = 22, TOTAL = 30;
+let target = null, spawned = 0, times = [], misses = 0;
+function next() { target = { x: R + Math.random() * (W - 2 * R), y: R + Math.random() * (H - 2 * R) }; spawned = performance.now(); }
+setup('aim', {
+  start() { next(); },
+  down(p) {
+    if (Math.hypot(p.x - target.x, p.y - target.y) > R) { misses++; return; }
+    times.push(performance.now() - spawned);
+    if (times.length === TOTAL) finish({ avg: Math.round(times.reduce((a, b) => a + b, 0) / TOTAL) + 'ms', misses });
+    else next();
+  },
+  draw() {
+    g.fillStyle = '#1f2937'; g.fillRect(0, 0, W, H);
+    if (game.running) {
+      for (const [r, c] of [[R, '#ef4444'], [R * 0.66, '#fff'], [R * 0.33, '#ef4444']]) {
+        g.fillStyle = c; g.beginPath(); g.arc(target.x, target.y, r, 0, 7); g.fill();
+      }
+    } else if (!game.over) hint('Click to start, then hit 30 targets');
+  },
+});
+</script>

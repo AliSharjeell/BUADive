@@ -1,4 +1,4 @@
-use crate::silero::ensure_ort_env;
+use crate::silero::onnx_environment;
 use anyhow::{Context, Result, anyhow, ensure};
 use libloading::Library;
 use ort::{session::Session, value::Tensor};
@@ -130,7 +130,7 @@ impl Kokoro {
             model.display()
         );
         let phonemizer = Espeak::shared()?;
-        let env = ensure_ort_env(&model)?;
+        let env = onnx_environment(&model)?;
         let session = Session::builder(&env)
             .map_err(|error| anyhow!("creating Kokoro ONNX session: {error}"))?
             .with_intra_threads(2)

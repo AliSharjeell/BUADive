@@ -1,6 +1,6 @@
 use crate::agenda::{self, Change, Paused, PausedTaskStatus};
 use crate::controller::{self, ControllerDecision, EvidenceNeed};
-use crate::executor::{ToolExecutor, VIEW_NODES};
+use crate::executor::{ExecutedAction, ToolExecutor, VIEW_NODES};
 use crate::gate::{ActionKey, DispatchCheck, ExecutionGate, GateVerdict, WindowBinding};
 use crate::lens_flow::resolve_lens_selection;
 use crate::prepare::SessionPreparer;
@@ -10,8 +10,8 @@ use crate::verify::VerificationTracker;
 use anyhow::Result;
 use buadive_core::{
     diagnose_provider_error, diagnose_slow_turn, fnv1a_64, AppConfig, AttemptOutcome, AttemptSpan,
-    CorrelationIds, FailureDiagnosis, ImageSourceKind, ImageTelemetry, NetworkMonitor, RunTrace, SteerEvent,
-    SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore, VerificationState,
+    is_correction, CorrelationIds, FailureDiagnosis, ImageSourceKind, ImageTelemetry, NetworkMonitor, RunTrace,
+    SteerEvent, SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore, VerificationState,
 };
 use buadive_cursor::{emergency_release_all_inputs, DiveLensStore};
 use buadive_providers::{
@@ -549,6 +549,67 @@ impl AgentHarness {
         self.run_with_events(initial, cfg, pinned_hwnd, None, &mut events).await
     }
 
+    /// The control a step describes, waiting briefly for a screen that is still arriving.
+    async fn find_control(
+        &self,
+        wanted: &str,
+        pinned: Option<isize>,
+        last_snap: &mut Option<UiSnapshot>,
+    ) -> crate::resolve::Resolved {
+        use crate::resolve::Resolved;
+        let deadline = Instant::now() + Duration::from_millis(2_500);
+        // A screen that has held still this long has arrived: waiting longer shows nothing more.
+        let mut still_since = Instant::now();
+        loop {
+            let found = last_snap.as_ref().map_or(Resolved::Missing, |snap| crate::resolve::resolve(snap, wanted));
+            if found != Resolved::Missing
+                || Instant::now() >= deadline
+                || still_since.elapsed() >= Duration::from_millis(1_200)
+                || self.hub.is_cancelled()
+            {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let fresh = match pinned {
+                Some(hwnd) => self.executor.uia.snapshot_window(hwnd, 160).await,
+                None => self.executor.uia.snapshot_foreground(160).await,
+            };
+            if let Ok(snap) = fresh {
+                if last_snap.as_ref().is_none_or(|seen| crate::settle::has_other_controls(seen, &snap)) {
+                    still_since = Instant::now();
+                }
+                *last_snap = Some(snap);
+            }
+        }
+    }
+
+    /// A button or link often brings its screen a moment after the click, and a planner shown the
+    /// old one spends a turn waiting or looking again. While the same controls are showing, gives the
+    /// next screen up to 600 ms to arrive and hold still.
+    async fn await_next_screen(&self, before: &UiSnapshot, mut now: UiSnapshot, pinned: Option<isize>) -> UiSnapshot {
+        if crate::settle::has_other_controls(before, &now) {
+            return now;
+        }
+        let until = Instant::now() + Duration::from_millis(600);
+        let mut changed: Option<Instant> = None;
+        while Instant::now() < until && !self.hub.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let fresh = match pinned {
+                Some(hwnd) => self.executor.uia.snapshot_window(hwnd, 90).await,
+                None => self.executor.uia.snapshot_foreground(VIEW_NODES).await,
+            };
+            let Ok(fresh) = fresh else { break };
+            if crate::settle::has_other_controls(&now, &fresh) {
+                changed = Some(Instant::now());
+            }
+            now = fresh;
+            if changed.is_some_and(|at| at.elapsed() >= Duration::from_millis(150)) {
+                break;
+            }
+        }
+        now
+    }
+
     pub async fn run_with_events(
         &self, mut input: SteerEvent, cfg: AppConfig, pinned_hwnd: Option<isize>,
         resume: Option<&AgentRunOutcome>, steer_rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
@@ -893,6 +954,8 @@ impl AgentHarness {
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
         let mut task_actions_taken = 0usize;
+        // Set once play has run, or once the model has been told to use it.
+        let mut game_hinted = false;
         let mut task_drew = false;
         let mut empty_canvas_rejects = 0usize;
         let mut committed_prefix = String::new();
@@ -908,6 +971,11 @@ impl AgentHarness {
             cfg.local_reflex_enabled && buadive_providers::discover_dive_vision().has_vision(),
             &input.text,
         );
+        if crate::drive::offered(&cfg) {
+            // Loading the model takes seconds: do it while the planner thinks, not on the
+            // first `drive` step.
+            tokio::spawn(async { buadive_providers::shared_onejev().warm_up().await });
+        }
 
         let mut account = cfg.account_id(&cfg.provider);
         let mut providers = self.providers.for_account(account).with_cli_isolation(cfg.cli_isolation_enabled());
@@ -1643,11 +1711,14 @@ impl AgentHarness {
                 }
             }
             // Wait locally for a missing object instead of sending an incomplete drawing
-            // prompt and burning model turns inspecting an unchanged window.
+            // prompt and burning model turns inspecting an unchanged window. A correction
+            // has already stopped the work; the next plan waits until it is said in full.
             while matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial)
                 && (agenda::unfinished_request(&input.text)
-                    || (!input.is_final && last_snap.as_ref().is_some_and(|s|
-                        crate::local::competing_menu_scopes(&input.text, s)))) {
+                    || (!input.is_final && ((!committed_prefix.is_empty()
+                            && is_correction(latest_clause(&input.text, &committed_prefix)))
+                        || last_snap.as_ref().is_some_and(|s|
+                            crate::local::competing_menu_scopes(&input.text, s))))) {
                 self.live_status.write().activity = Activity::Watching;
                 tokio::select! {
                     biased;
@@ -2283,7 +2354,7 @@ impl AgentHarness {
                                         transition = Some(change);
                                         continue 'planning;
                                     }
-                                    if is_explicit_correction(&ev.text) {
+                                    if is_correction(&ev.text) {
                                         let _ = emergency_release_all_inputs();
                                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                         task_record.ingest_utterance(&input);
@@ -3200,10 +3271,13 @@ impl AgentHarness {
                 tail_dom_block.push_str("\nCURRENT SCREEN UIA DOM:\n");
                 tail_dom_block.push_str(&snap.to_compact_prompt(if progress.replan_used { 240 } else { VIEW_NODES }));
             }
+            // Said after the screen listing, so the last thing read is how to answer it. A model
+            // that ended on the listing acted on it without reading the page further.
+            let mut closing = String::new();
             if cfg.realtime_mode || cfg.reasoning_effort == buadive_core::ReasoningEffort::None {
-                turn_prompt.push_str("\n[REAL-TIME FAST PATH]: Keep reasoning near zero and emit {\"steps\":[...]} immediately. Do not add precautionary wait or snippet/screenshot calls after routine typing or keypresses; batch only deterministic actions. For continuously moving scenes, make the shortest grounded input sequence then request a fresh frame immediately. Avoid settling waits and blind moves across unpredictable changes. Preserve explicit timing constraints. Keep the current live session intact. Never reload, reset or restart a timed activity unless the user explicitly requests it. Use only the allowed controls.");
+                closing.push_str("\n[REAL-TIME FAST PATH]: Keep reasoning near zero and emit {\"steps\":[...]} immediately. Do not add precautionary wait or snippet/screenshot calls after routine typing or keypresses; batch only deterministic actions. For continuously moving scenes, make the shortest grounded input sequence then request a fresh frame immediately. Avoid settling waits and blind moves across unpredictable changes. Preserve explicit timing constraints. Keep the current live session intact. Never reload, reset or restart a timed activity unless the user explicitly requests it. Use only the allowed controls.");
             }
-            turn_prompt.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
+            closing.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
 
             // Dive 5 Phase D5.2b — Tier 0.5 Local Sub-1B CPU Reflex Bridge (`Dive-Reflex-0.6B`).
             // Strictly gated by `reflex_guard`: pre-bypasses complex/conversational/self-window
@@ -3693,9 +3767,10 @@ impl AgentHarness {
                 chat.merge(self, &mut transcript, &mut prior_history, &mut total_history_turns, &mut turn_prompt);
                 chat.observe(&transcript);
             }
-            // The screen listing goes last: history drops everything from it on.
+            // The screen listing goes after everything history should keep: it drops the rest.
             if !reviewing_paint {
                 turn_prompt.push_str(&tail_dom_block);
+                turn_prompt.push_str(&closing);
             }
             let req = TurnRequest {
                 system_prompt: if native_form {
@@ -3705,7 +3780,7 @@ impl AgentHarness {
                 } else if paint_plan {
                     crate::prompt::PAINT_PLAN.to_string()
                 } else {
-                    let base = model_profile.build_system_prompt(crate::prompt::core_system_prompt());
+                    let base = model_profile.build_system_prompt(crate::prompt::planner_prompt(crate::drive::offered(&cfg)));
                     if cfg.shows_answers_on_screen() { base + crate::prompt::ON_SCREEN_ANSWERS } else { base }
                 },
                 prompt: turn_prompt,
@@ -4003,6 +4078,8 @@ impl AgentHarness {
                         if s_act.is_consequential
                             || violates_draft_hold(&input.text, &s_act.step.tool, &s_act.step.args)
                             || blocks_automatic_reload(&input.text, &s_act.step.tool, &s_act.step.args, last_snap.as_ref()).is_some()
+                            // Found on screen only when its turn comes, and later steps wait for it.
+                            || s_act.step.args.get("find").is_some()
                             || streamed_in_turn >= chain_limit
                             || crate::plan_guard::blocks_click_for_highlight_goal(
                                 &input.text,
@@ -4310,7 +4387,7 @@ impl AgentHarness {
                                     }
                                     end
                                 };
-                                let correction = !unchanged_end && is_explicit_correction(&ev.text);
+                                let correction = !unchanged_end && is_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
                                     // D4.1 §4: Publish latest intent generation BEFORE awaiting provider cancel!
@@ -5362,6 +5439,9 @@ impl AgentHarness {
                                 let next_needs_dom = next.args.get("id").is_some()
                                     || next.args.get("one_of").is_some()
                                     || next.args.get("name").is_some()
+                                    // Matched against the screen this step leads to, so read that
+                                    // one: the old screen may hold a control of the same name.
+                                    || next.args.get("find").is_some()
                                     || matches!(next.tool.as_str(), "screenshot" | "snippet" | "read_page");
                                 next_needs_dom || curr_navigates
                             }
@@ -5389,6 +5469,26 @@ impl AgentHarness {
                         };
                         if exec_gate.already_executed(&step_key) {
                             continue;
+                        }
+                        // A step may name a control on a screen the model has not seen yet.
+                        if matches!(planned.tool.as_str(), "click" | "type_text" | "toggle" | "select" | "expand")
+                            && let Some(wanted) = planned.args.get("find").and_then(|v| v.as_str())
+                                .filter(|w| !w.trim().is_empty()).map(str::to_string)
+                        {
+                            let found = self.find_control(&wanted, pinned_hwnd, &mut last_snap).await;
+                            if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
+                            match found {
+                                crate::resolve::Resolved::Found(id) => planned.args["id"] = id.into(),
+                                other => {
+                                    let why = match other {
+                                        crate::resolve::Resolved::Ambiguous(ids) =>
+                                            format!("\"{wanted}\" fits several controls ({}); pick one by id", ids.join(", ")),
+                                        _ => format!("nothing on screen matches \"{wanted}\""),
+                                    };
+                                    batch_reports.push(format!("- {}: {why}, so it and the steps after it did not run.", planned.tool));
+                                    break;
+                                }
+                            }
                         }
                         if let Some((seq, hwnd, at)) = navigation_snapshot.take()
                             && seq + 1 == step_seq && idx + 1 == batch_len
@@ -5527,7 +5627,7 @@ impl AgentHarness {
                                 if self.seal_input(&mut input, &ev) {
                                     continue;
                                 }
-                                if is_explicit_correction(&ev.text) {
+                                if is_correction(&ev.text) {
                                     hard_redirect = true;
                                     self.hub.bump_intent_generation();
                                 }
@@ -5585,13 +5685,20 @@ impl AgentHarness {
                                 break;
                             }
                             if planned.tool == "done" {
-                                recovery_note = format!(
-                                    "The user is still speaking. Cumulative goal so far: \"{}\". Do NOT call done yet; act on the latest chunk or continue.",
-                                    input.text
-                                );
+                                recovery_note = if input.is_final {
+                                    format!(
+                                        "The request changed while this plan ran. It is now: \"{}\". Do what is new before calling done.",
+                                        input.text
+                                    )
+                                } else {
+                                    format!(
+                                        "The user is still speaking. Cumulative goal so far: \"{}\". Do NOT call done yet; act on the latest chunk or continue.",
+                                        input.text
+                                    )
+                                };
                                 break;
                             }
-                            if planned.tool == "wait" {
+                            if planned.tool == "wait" && !input.is_final {
                                 if let Ok(Ok(ev)) = tokio::time::timeout(
                                     std::time::Duration::from_millis(140),
                                     steer_rx.recv(),
@@ -5784,21 +5891,8 @@ impl AgentHarness {
                             break;
                         }
 
-                        // If this is step 2+ of a batch and references an ID from pre_batch_snap,
-                        // enrich with its exact element name so re-lookup survives DOM shifts!
-                        if idx > 0 {
-                            if let (Some(pre), Some(obj)) = (&pre_batch_snap, planned.args.as_object_mut()) {
-                                if !obj.contains_key("name") {
-                                    if let Some(id_str) = obj.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
-                                        if let Some(orig) = pre.find_node(Some(&id_str), None) {
-                                            if !orig.name.is_empty() {
-                                                obj.insert("name".into(), serde_json::Value::String(orig.name.clone()));
-                                                obj.remove("id");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        if idx > 0 && let Some(seen) = &pre_batch_snap {
+                            name_the_target(&mut planned.args, seen);
                         }
 
                         // Block accidental click on highlight-only / "not click" goals (e.g. clicking
@@ -5818,6 +5912,15 @@ impl AgentHarness {
                                 ),
                             );
                             recovery_note = block_reason;
+                            break;
+                        }
+                        // A model tends to start a live game with a click or a key and then chase it one
+                        // reply at a time, so the first one on a game picture is held once.
+                        if !game_hinted
+                            && last_snap.as_ref().is_some_and(|s| plays_live_game_by_hand(&planned.tool, &planned.args, s, &input.text))
+                        {
+                            game_hinted = true;
+                            batch_reports.push(format!("- {} not sent: this looks like a live game, where one click or key per reply arrives too late. You have a play tool for this (see the REAL-TIME GAMES guide): take a 480p screenshot if you have none, then call play and start the game from inside the script. If your next move depends on seeing what this one does, send it again.", planned.tool));
                             break;
                         }
                         // Catch empty `click {}` hallucinations cleanly before executor dispatch.
@@ -6088,17 +6191,29 @@ impl AgentHarness {
                             continue 'planning;
                         }
                         let exec_res = {
-                            let exec_fut = self.executor.execute_batch_step(
-                                &planned.tool,
-                                &planned.args,
-                                last_snap.as_ref(),
-                                &cfg,
-                                observe_after,
-                                Some(self.hub.clone()),
-                                key_frame_batch && idx + 1 < batch_len,
-                                idx == 0 || step_needs_observe[idx - 1],
-                            );
+                            let drive_goal = (planned.tool == "drive").then(|| input.text.clone());
+                            let exec_fut = async {
+                                match &drive_goal {
+                                    Some(goal) => self.drive(&run_id, step, &planned.args, goal, &cfg).await,
+                                    None => {
+                                        self.executor
+                                            .execute_batch_step(
+                                                &planned.tool,
+                                                &planned.args,
+                                                last_snap.as_ref(),
+                                                &cfg,
+                                                observe_after,
+                                                Some(self.hub.clone()),
+                                                key_frame_batch && idx + 1 < batch_len,
+                                                idx == 0 || step_needs_observe[idx - 1],
+                                            )
+                                            .await
+                                    }
+                                }
+                            };
                             tokio::pin!(exec_fut);
+                            // Set while play runs and the user is adding to the request.
+                            let mut told_more = false;
                             loop {
                                 tokio::select! {
                                     biased;
@@ -6114,9 +6229,12 @@ impl AgentHarness {
                                         break None;
                                     }
                                     Some(ev) = next_user_intent(steer_rx, &input) => {
-                                        if agenda::is_stale_revision(&input, &ev)
-                                            || self.queue_follow_up(&run_id, step, &mut pending, &input, &ev)
-                                            || self.seal_input(&mut input, &ev) {
+                                        let sealed = self.seal_input(&mut input, &ev);
+                                        if sealed && !(told_more && input.is_final) {
+                                            continue;
+                                        }
+                                        if !sealed && (agenda::is_stale_revision(&input, &ev)
+                                            || self.queue_follow_up(&run_id, step, &mut pending, &input, &ev)) {
                                             continue;
                                         }
                                         if is_watch_tool {
@@ -6129,16 +6247,41 @@ impl AgentHarness {
                                             }
                                             continue 'planning;
                                         }
+                                        // Bumping the intent generation stops a script that play
+                                        // runs on its own thread.
                                         if let Some(change) = agenda::route(&input, &ev) {
+                                            self.hub.bump_intent_generation();
                                             let _ = emergency_release_all_inputs();
                                             transition = Some(change);
                                             continue 'planning;
                                         }
-                                        if is_explicit_correction(&ev.text) {
+                                        if is_correction(&ev.text) {
+                                            self.hub.bump_intent_generation();
                                             let _ = emergency_release_all_inputs();
                                             self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                             recovery_note = format!(
                                                 "User redirected mid-action to: \"{}\". Act immediately on this updated goal.",
+                                                input.text
+                                            );
+                                            continue 'planning;
+                                        }
+                                        // A script cannot take new instructions in: it plays on while
+                                        // they are spoken and stops once the sentence is finished.
+                                        if planned.tool == "play" {
+                                            if !sealed {
+                                                if agenda::is_standalone_acknowledgment(&ev.text) {
+                                                    continue;
+                                                }
+                                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                                told_more = true;
+                                            }
+                                            if !(told_more && input.is_final) {
+                                                continue;
+                                            }
+                                            self.hub.bump_intent_generation();
+                                            let _ = emergency_release_all_inputs();
+                                            recovery_note = format!(
+                                                "The user added to the request while play ran: \"{}\". Write the script again to do it.",
                                                 input.text
                                             );
                                             continue 'planning;
@@ -6206,6 +6349,7 @@ impl AgentHarness {
                                 if is_non_nav_interaction_tool(&exec.tool) {
                                     non_nav_actions_executed += 1;
                                 }
+                                game_hinted |= exec.tool == "play";
                                 if matches!(exec.tool.as_str(), "annotate_screen" | "highlight") {
                                     annotation_succeeded = true;
                                 }
@@ -6455,7 +6599,14 @@ impl AgentHarness {
                                     }
                                     (_, fresh) => fresh,
                                 };
-                                if let Some(new_snap) = observed {
+                                if let Some(mut new_snap) = observed {
+                                    // The planner is asked again after the batch's last step.
+                                    if idx + 1 == batch_len
+                                        && let Some(before) = &last_snap
+                                        && brings_a_screen(&planned, before)
+                                    {
+                                        new_snap = self.await_next_screen(before, new_snap, pinned_hwnd).await;
+                                    }
                                     self.record_snapshot_visit(&new_snap);
                                     // D4.2: Observe live browser URL/tab/window so switching tabs or
                                     // sites inside the same browser HWND immediately invalidates
@@ -7062,6 +7213,23 @@ impl AgentHarness {
         false
     }
 
+    /// The planner's steps done by the local driver, with each command it gave in the trace.
+    async fn drive(&self, run_id: &str, step: usize, args: &serde_json::Value, goal: &str, cfg: &AppConfig) -> Result<ExecutedAction> {
+        anyhow::ensure!(crate::drive::offered(cfg), "drive needs Dive-Vision switched on and its driver adapter");
+        let steps = crate::drive::steps(args)?;
+        let started = Instant::now();
+        let confirm = self.confirm_handler.clone();
+        let report = crate::drive::run(&self.executor, confirm, cfg, &self.hub, goal, &steps, |command, ms| {
+            let event = TraceEvent::new(step, TraceEventKind::LocalDecision, format!("Dive-Vision drive ({ms} ms)"), command);
+            self.traces.push_event(run_id, event);
+        })
+        .await?;
+        let snapshot = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok();
+        let acted = report.done.iter().filter(|action| *action != "wait").count();
+        let summary = format!("Filled in {acted} actions for {} steps", steps.len());
+        Ok(ExecutedAction::from_local("drive", summary, report.to_string(), started.elapsed(), acted > 0, snapshot))
+    }
+
     fn apply_steer_event(
         &self,
         run_id: &str,
@@ -7219,10 +7387,12 @@ fn apply_cumulative_voice_update(
 ) {
     let same_session = ev.session.is_some() && ev.session == input.session;
     let same_utterance = same_session && ev.utterance.is_some() && ev.utterance == input.utterance;
-    let replace = is_explicit_correction(&ev.text);
+    // A self-contained correction ("actually, open Spotify") replaces the request. A short one
+    // ("actually, make that London") only means something beside the request it corrects.
+    let correction = is_correction(&ev.text);
+    let replace = correction && matches!(agenda::route(input, ev), Some(Change::Replace(_)));
     #[cfg(target_os = "linux")]
-    let replace = replace && (matches!(agenda::route(input, ev), Some(Change::Replace(_)))
-        || !buadive_voice::audience::follow_up(&ev.text));
+    let replace = replace || (correction && !buadive_voice::audience::follow_up(&ev.text));
     if replace {
         committed_prefix.clear();
         *input = ev.clone();
@@ -7254,27 +7424,13 @@ fn apply_cumulative_voice_update(
     }
 }
 
-fn is_explicit_correction(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
-    [
-        "actually ",
-        #[cfg(target_os = "linux")]
-        "actually, ",
-        #[cfg(target_os = "linux")]
-        "i meant ",
-        #[cfg(target_os = "linux")]
-        "i said ",
-        "instead ",
-        "never mind",
-        "nevermind",
-        "scratch that",
-        "forget that",
-        "wait no",
-        "no, ",
-        "no ",
-    ]
-    .iter()
-    .any(|p| lower.starts_with(p))
+/// What was said after the earlier clauses of a request.
+fn latest_clause<'a>(request: &'a str, earlier: &str) -> &'a str {
+    let earlier = earlier.trim().trim_end_matches(['.', '!', '?', ',']);
+    request
+        .strip_prefix(earlier)
+        .unwrap_or(request)
+        .trim_start_matches([' ', '.', ',', '!', '?'])
 }
 
 fn merge_voice_clauses(existing: &str, addition: &str) -> String {
@@ -7674,6 +7830,41 @@ pub(crate) fn chess_board_rect(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
         })
 }
 
+/// Whether the step pressed something that often opens another screen a moment later.
+fn brings_a_screen(step: &PlannedStep, before: &UiSnapshot) -> bool {
+    let arg = |key: &str| step.args.get(key).and_then(|v| v.as_str());
+    matches!(step.tool.as_str(), "click" | "select")
+        && before.find_node(arg("id"), arg("name")).is_some_and(|n| matches!(n.role.as_str(), "btn" | "link" | "tab" | "item"))
+}
+
+/// A later step of a batch holds an id from the screen the model saw. Swaps it for the control's
+/// name, which survives that screen shifting. An id `find` has just taken from a newer screen is
+/// left alone: on the old screen it belongs to some other control.
+fn name_the_target(args: &mut serde_json::Value, seen: &UiSnapshot) {
+    let Some(args) = args.as_object_mut() else { return };
+    if args.contains_key("name") || args.contains_key("find") {
+        return;
+    }
+    let target = args.get("id").and_then(|v| v.as_str()).and_then(|id| seen.find_node(Some(id), None));
+    if let Some(node) = target.filter(|n| !n.name.is_empty()) {
+        args.insert("name".into(), node.name.clone().into());
+        args.remove("id");
+    }
+}
+
+#[test]
+fn only_an_id_from_the_seen_screen_is_swapped_for_its_name() {
+    let node = buadive_uia::UiNode { id: "e10".into(), role: "group".into(), name: "Basic".into(), ..Default::default() };
+    let seen = UiSnapshot { nodes: vec![node], ..Default::default() };
+    let mut args = serde_json::json!({"id": "e10"});
+    name_the_target(&mut args, &seen);
+    assert_eq!(args, serde_json::json!({"name": "Basic"}));
+    let found = serde_json::json!({"id": "e10", "find": "Name", "text": "Sam Lee"});
+    let mut args = found.clone();
+    name_the_target(&mut args, &seen);
+    assert_eq!(args, found);
+}
+
 fn can_reuse_navigation(step: &PlannedStep, age: Duration, hwnd: isize, active: Option<isize>) -> bool {
     step.tool == "inspect" && step.args.as_object().is_some_and(|o| o.is_empty())
         && age <= Duration::from_millis(200) && hwnd != 0 && active == Some(hwnd)
@@ -7932,6 +8123,13 @@ pub(crate) fn media_region(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
     if controls.count() > 8 {
         return None;
     }
+    // A game whose canvas does not grow with the window is a small part of a maximized one. A
+    // page with next to nothing else written on it is still read from the picture.
+    let words = snap.nodes.iter().filter(|n| {
+        let (x, y) = n.center();
+        n.role == "text" && page.contains_point(x, y)
+    });
+    let smallest_share = if words.count() <= 4 { 12 } else { 4 };
     snap.nodes
         .iter()
         .filter(|n| n.role == "img")
@@ -7941,8 +8139,74 @@ pub(crate) fn media_region(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
             right: n.rect.right.min(page.right),
             bottom: n.rect.bottom.min(page.bottom),
         })
-        .filter(|r| r.width() >= 320 && r.height() >= 240 && r.area() * 4 >= page.area())
+        .filter(|r| r.width() >= 320 && r.height() >= 240 && r.area() * smallest_share >= page.area())
         .max_by_key(buadive_uia::Rect::area)
+}
+
+/// Whether the step plays a real-time game one input at a time: a click on its picture, or an
+/// arrow or space press.
+fn plays_live_game_by_hand(tool: &str, args: &serde_json::Value, snap: &UiSnapshot, goal: &str) -> bool {
+    if tool == "click" {
+        return clicks_live_game(args, snap, goal);
+    }
+    let game_key = |name: &str| {
+        args.get(name).and_then(serde_json::Value::as_str).is_some_and(|k| {
+            let k = k.trim().to_ascii_lowercase();
+            matches!(k.strip_prefix("arrow").unwrap_or(&k), "left" | "right" | "up" | "down" | "space")
+        })
+    };
+    matches!(tool, "hotkey" | "hold_key")
+        && (game_key("keys") || game_key("key"))
+        && crate::prompt::lazy_app_addendum(&snap.window.process_name, &snap.window.title, goal).contains("REAL-TIME GAMES")
+        && media_region(snap).is_some()
+}
+
+/// Whether a click lands on the picture of a real-time game.
+fn clicks_live_game(args: &serde_json::Value, snap: &UiSnapshot, goal: &str) -> bool {
+    if !crate::prompt::lazy_app_addendum(&snap.window.process_name, &snap.window.title, goal).contains("REAL-TIME GAMES") {
+        return false;
+    }
+    let Some(picture) = media_region(snap) else { return false };
+    let number = |key: &str| args.get(key).and_then(serde_json::Value::as_i64).map(|v| v as i32);
+    // Image pixels are given on the screenshot, which shows the picture.
+    if args.get("ix").is_some() {
+        return true;
+    }
+    let point = number("x").zip(number("y")).or_else(|| {
+        snap.find_node(args.get("id").and_then(serde_json::Value::as_str), args.get("name").and_then(serde_json::Value::as_str))
+            .map(|n| n.center())
+    });
+    point.is_some_and(|(x, y)| picture.contains_point(x, y))
+}
+
+#[test]
+fn the_first_click_on_a_live_game_is_recognised() {
+    use buadive_uia::{Rect, UiAction, UiNode, WindowInfo};
+    let node = |id: &str, role: &str, left, top, right, bottom| UiNode {
+        id: id.into(),
+        role: role.into(),
+        rect: Rect { left, top, right, bottom },
+        actions: vec![UiAction::Invoke],
+        is_enabled: true,
+        ..Default::default()
+    };
+    let snap = UiSnapshot {
+        window: WindowInfo { rect: Rect { left: 0, top: 0, right: 1600, bottom: 1000 }, title: "bua-moles ready".into(), ..Default::default() },
+        nodes: vec![node("e1", "doc", 0, 100, 1600, 1000), node("e2", "img", 200, 200, 1400, 900), node("e3", "btn", 10, 10, 90, 60)],
+        ..Default::default()
+    };
+    let click = |args: serde_json::Value| clicks_live_game(&args, &snap, "Play the game in this window");
+    assert!(click(serde_json::json!({"id": "e2"})));
+    assert!(click(serde_json::json!({"x": 700, "y": 500})));
+    assert!(click(serde_json::json!({"ix": 10, "iy": 10})));
+    assert!(!click(serde_json::json!({"id": "e3"})));
+    assert!(!clicks_live_game(&serde_json::json!({"id": "e2"}), &UiSnapshot { window: WindowInfo { title: "Photos".into(), ..snap.window.clone() }, ..snap.clone() }, "open the picture"));
+    let key = |tool: &str, args: serde_json::Value| plays_live_game_by_hand(tool, &args, &snap, "Play the game in this window");
+    assert!(key("hotkey", serde_json::json!({"keys": "left"})));
+    assert!(key("hotkey", serde_json::json!({"keys": "ArrowUp"})));
+    assert!(key("hold_key", serde_json::json!({"key": "Space"})));
+    assert!(!key("hotkey", serde_json::json!({"keys": "ctrl+l"})));
+    assert!(!key("type_text", serde_json::json!({"key": "left"})));
 }
 
 #[test]
@@ -7966,6 +8230,11 @@ fn a_game_page_is_read_from_its_picture() {
         ..Default::default()
     };
     assert_eq!(media_region(&snap), Some(Rect { left: 330, top: 90, right: 2740, bottom: 1837 }));
+    // A small canvas in a maximized window, until the page has prose around it.
+    let mut small = UiSnapshot { nodes: vec![node("doc", 0, 135, 3840, 2100), node("img", 0, 135, 1200, 795)], ..snap.clone() };
+    assert_eq!(media_region(&small), Some(Rect { left: 0, top: 135, right: 1200, bottom: 795 }));
+    small.nodes.extend((0..5).map(|i| node("text", 1300, 200 + i * 60, 2000, 240 + i * 60)));
+    assert_eq!(media_region(&small), None);
     // A page full of controls is read whole.
     snap.nodes.extend((0..9).map(|i| node("btn", 10, 100 + i * 50, 60, 140 + i * 50)));
     assert_eq!(media_region(&snap), None);
@@ -8562,7 +8831,7 @@ pub fn standby_system_prompt(cfg: &AppConfig) -> String {
 
 fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
     let base = crate::model_profile::ModelPromptProfile::for_model(&cfg.provider, model, effort)
-        .build_system_prompt(crate::prompt::core_system_prompt());
+        .build_system_prompt(crate::prompt::planner_prompt(crate::drive::offered(cfg)));
     if cfg.shows_answers_on_screen() {
         base + crate::prompt::ON_SCREEN_ANSWERS
     } else {
@@ -8589,6 +8858,11 @@ fn violates_draft_hold(goal: &str, tool: &str, args: &serde_json::Value) -> bool
         "hotkey" | "press" | "key" | "press_key" | "keypress" | "hold_key" =>
             crate::executor::extract_hotkey_string(args).split('+')
                 .any(|key| matches!(key.trim().to_ascii_lowercase().as_str(), "enter" | "return")),
+        // A script names its keys in quotes.
+        "play" => args["script"].as_str().is_some_and(|s| {
+            let s = s.to_ascii_lowercase();
+            ["\"enter\"", "\"return\""].iter().any(|key| s.contains(key))
+        }),
         "type_text" | "set_value" => {
             let body = args["text"].as_str().or_else(|| args["value"].as_str()).unwrap_or("");
             args["press_enter"].as_bool() == Some(true)
@@ -9094,8 +9368,8 @@ mod tests {
         let m1 = merge_voice_clauses("Niko Omilana", "And play his most popular video");
         let m2 = merge_voice_clauses(&m1, "And comment Good video.");
         assert_eq!(m2, "Niko Omilana. And play his most popular video. And comment Good video.");
-        assert!(is_explicit_correction("Actually open Spotify instead"));
-        assert!(!is_explicit_correction("And play his most popular video"));
+        assert!(is_correction("Actually open Spotify instead"));
+        assert!(!is_correction("And play his most popular video"));
     }
 
     #[test]
@@ -9164,6 +9438,20 @@ mod tests {
             apply_cumulative_voice_update(&mut goal, &mut prefix, &e);
             assert_eq!(goal.text, tail);
         }
+    }
+
+    #[test]
+    fn a_short_correction_keeps_the_request_it_corrects() {
+        let mut goal = SteerEvent::voice_final("Search for flights to Dubai.", 5).in_session(1).in_utterance(1);
+        let mut prefix = String::new();
+        let part = SteerEvent::voice_partial("Actually, make that", "make that", 3).in_session(1).in_utterance(2);
+        let end = SteerEvent::voice_final("Actually, make that London.", 4).in_session(1).in_utterance(2);
+        for ev in [part, end] {
+            assert!(agenda::route(&goal, &ev).is_none());
+            apply_cumulative_voice_update(&mut goal, &mut prefix, &ev);
+        }
+        assert_eq!(goal.text, "Search for flights to Dubai. Actually, make that London.");
+        assert_eq!(latest_clause(&goal.text, &prefix), "Actually, make that London.");
     }
 
     #[test]
@@ -9602,6 +9890,8 @@ fn is_non_nav_interaction_tool(tool: &str) -> bool {
             | "select"
             | "expand"
             | "snippet"
+            | "play"
+            | "drive"
     )
 }
 

@@ -531,6 +531,35 @@ pub fn pointing_question(request: &str) -> bool {
     .any(|phrase| words.strip_prefix(phrase).is_some_and(|tail| tail.is_empty() || tail.starts_with(' ')))
 }
 
+/// The user changed their mind about what they just asked ("actually, make that London"), so
+/// work already under way should stop instead of finishing. Punctuation is the speech engine's
+/// choice and does not count.
+pub fn is_correction(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    let mut words = lower.as_str();
+    while let Some(rest) = ["okay", "ok", "oh", "uh", "um", "so", "well", "alright", "hey", "bro"]
+        .iter()
+        .find_map(|lead| words.strip_prefix(lead).filter(|rest| rest.starts_with([' ', ','])))
+    {
+        words = rest.trim_start_matches([' ', ',']);
+    }
+    // "No problem" and "wait for the page" are not corrections, "no, London" is.
+    let said_no = words.strip_prefix("no ").is_some_and(|rest| {
+        !["one", "problem", "worries", "need", "idea", "rush", "thanks", "way"]
+            .iter()
+            .any(|word| rest.starts_with(word))
+    });
+    said_no
+        || ["no,", "wait,", "sorry,"].iter().any(|lead| words.starts_with(lead))
+        || [
+            "actually", "but actually", "and actually", "instead", "but instead", "never mind",
+            "nevermind", "scratch that", "forget that", "wait no", "wait not", "wait actually",
+            "i meant", "i mean", "i said", "sorry i meant", "not that", "not the",
+        ]
+        .iter()
+        .any(|lead| words.strip_prefix(lead).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)))
+}
+
 const TAKEOVER_IDLE: u8 = 0;
 const TAKEOVER_ARMED: u8 = 1;
 const TAKEOVER_SUSPENDED: u8 = 2;
@@ -549,6 +578,7 @@ pub struct SteeringHub {
     cancel_flag: Arc<AtomicBool>,
     cancel_epoch: Arc<AtomicU64>,
     intent_generation: Arc<AtomicU64>,
+    redirect_epoch: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
     takeover: Arc<AtomicU8>,
@@ -579,6 +609,7 @@ impl SteeringHub {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             intent_generation: Arc::new(AtomicU64::new(0)),
+            redirect_epoch: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
             takeover: Arc::new(AtomicU8::new(TAKEOVER_IDLE)),
@@ -627,7 +658,16 @@ impl SteeringHub {
             event.queued_epoch.get_or_insert_with(|| self.cancel_epoch());
             event
         };
+        if event.is_user_intent() && event.text_changed && is_correction(&event.text) {
+            self.redirect_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         let _ = self.tx.send(event);
+    }
+
+    /// Counts the user's changes of mind. Long input, such as a drawing or a game script,
+    /// stops when this moves, without waiting for the agent loop to read what was said.
+    pub fn redirect_epoch(&self) -> u64 {
+        self.redirect_epoch.load(Ordering::SeqCst)
     }
 
     /// Commands for BUA Dive itself. They never start, steer or cancel a task.
@@ -925,6 +965,29 @@ fn casual_pointing_and_unrelated_requests() {
     ] {
         assert!(!pointing_question(text), "{text}");
     }
+}
+
+#[test]
+fn a_change_of_mind_counts_however_the_speech_engine_punctuates_it() {
+    for text in [
+        "Actually, make that London.", "actually make that London", "Okay, actually London",
+        "No, make it London.", "Wait, London instead.", "wait no, London", "I meant London",
+        "Sorry, London", "Not that one, the second", "Instead, open Notepad", "Never mind",
+    ] {
+        assert!(is_correction(text), "{text}");
+    }
+    for text in [
+        "And only show direct flights.", "Open Chrome and search for flights to Dubai.",
+        "Wait for the page to load", "Notice the price", "Actuality is a word", "Nothing else",
+        "No problem", "No one or",
+    ] {
+        assert!(!is_correction(text), "{text}");
+    }
+    let hub = SteeringHub::new();
+    hub.send(SteerEvent::voice_final("and only direct flights", 4));
+    assert_eq!(hub.redirect_epoch(), 0);
+    hub.send(SteerEvent::voice_partial("Actually, make that", "make that", 3));
+    assert_eq!(hub.redirect_epoch(), 1);
 }
 
 #[tokio::test]

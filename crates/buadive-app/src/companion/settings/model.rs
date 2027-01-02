@@ -417,7 +417,12 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 },
                 k,
             ));
-            if vision_needs_update {
+            let extra_mb = match &s.deps {
+                _ if vision_needs_update => 0,
+                Some(_) => crate::install::local_update_mb(),
+                None => s.preview_local_update,
+            };
+            if vision_needs_update || extra_mb > 0 {
                 let dl_mb = crate::install::vision_download_mb();
                 let upgrade_row = if let Some(p) = s.ultra_fast_installing {
                     row()
@@ -439,8 +444,15 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                                 .child(el().w(1.4 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
                         )
                 } else {
-                    let sub = s.ultra_fast_error.clone().unwrap_or_else(|| {
+                    let (title, button) = if vision_needs_update {
+                        (tr(lang, "Dive-Vision 0.8B v2.5 Upgrade"), i18n::update_to_v25_btn(lang, dl_mb))
+                    } else {
+                        (tr(lang, "Update your local models"), i18n::local_update_btn(lang, extra_mb))
+                    };
+                    let sub = s.ultra_fast_error.clone().unwrap_or_else(|| if vision_needs_update {
                         i18n::vision_v25_upgrade_desc(lang, dl_mb)
+                    } else {
+                        i18n::local_update_desc(lang, extra_mb)
                     });
                     row()
                         .w_full()
@@ -456,7 +468,7 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                                 .min_w(0.0)
                                 .gap(2.0)
                                 .child(
-                                    text(tr(lang, "Dive-Vision 0.8B v2.5 Upgrade"))
+                                    text(title)
                                         .font(ui_style(lang, 12.5, 600.0).lh(16.0))
                                         .color(text_primary()),
                                 )
@@ -468,11 +480,11 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                                 ),
                         )
                         .child(
-                            Button::new(&i18n::update_to_v25_btn(lang, dl_mb))
+                            Button::new(&button)
                                 .variant(ButtonVariant::Contrast)
                                 .control_size(ControlSize::Small)
                                 .disabled(s.reflex_installing.is_some() || s.onejev_installing.is_some())
-                                .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs(true))
+                                .on_press(move |s: &mut CompanionState| s.install_ultra_fast_packs(vision_needs_update))
                                 .build(k)
                                 .key("btn-upgrade-dive-vision"),
                         )
@@ -502,7 +514,7 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     )
             } else {
                 let sub = s.ultra_fast_error.clone().unwrap_or_else(|| {
-                    i18n::vision_v25_install_desc(lang, crate::install::vision_download_mb())
+                    i18n::vision_v25_install_desc(lang, crate::install::ultra_fast_missing_mb())
                 });
                 row()
                     .w_full()

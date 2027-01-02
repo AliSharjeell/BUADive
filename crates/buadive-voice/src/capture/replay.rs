@@ -97,6 +97,7 @@ fn spoken_controls_loopback() -> Result<()> {
             &ContextSpeechCorrector::new(),
             &mut SpeakerVerifier::new(false, 0.7, None),
             &feedback,
+            || ReplyEcho::Audible,
         )?;
         println!("Tested {phrase:?} (playback={playback})");
         assert_eq!(active.load(Ordering::SeqCst), wake, "{phrase}");
@@ -121,6 +122,70 @@ fn spoken_controls_loopback() -> Result<()> {
         }
         assert!(events.try_recv().is_err() && commands.try_recv().is_err());
         assert!(!hub.is_cancelled());
+    }
+    Ok(())
+}
+
+/// A 16 kHz mono 16-bit WAV, padded so the utterance starts and ends in silence.
+fn wav(path: &std::path::Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path)?;
+    let at = bytes.windows(4).position(|w| w == b"data").ok_or_else(|| anyhow!("no data chunk"))? + 8;
+    let mut samples = vec![0.; 4096];
+    samples.extend(bytes[at..].chunks_exact(2).map(|p| f32::from(i16::from_le_bytes([p[0], p[1]])) / 32768.));
+    samples.resize(samples.len() + 24000, 0.);
+    Ok(samples)
+}
+
+#[test]
+#[ignore = "Requires installed local STT and BUADIVE_SPEECH_WAV, a spoken command. No mic, speakers or network."]
+fn talking_over_a_reply() -> Result<()> {
+    let path = std::env::var_os("BUADIVE_SPEECH_WAV").ok_or_else(|| anyhow!("Set BUADIVE_SPEECH_WAV"))?;
+    let pcm = wav(Path::new(&path))?;
+    let cfg = VoiceConfig::default();
+    let mut stt = TranscribeEngine::load_for_voice(&cfg)?;
+    let mut vad = VadEngine::load_or_fallback(Path::new(&cfg.vad_model_path), cfg.vad_silence_ms, 32);
+    for heard_back in [ReplyEcho::None, ReplyEcho::Audible] {
+        let (tx, rx) = mpsc::channel();
+        for block in pcm.chunks(512) {
+            tx.send(block.to_vec())?;
+        }
+        drop(tx);
+        let hub = SteeringHub::new();
+        let mut events = hub.subscribe();
+        let feedback = SpeechFeedbackGuard::new(VoiceFeedbackMode::Conversational);
+        feedback.begin_utterance("I found three flights to Dubai, the cheapest one leaves at nine.", 10_000);
+        stt.reset();
+        vad.reset();
+        run_continuous_listening(
+            &mut stt,
+            &mut IncrementalWordSteerer::new(3),
+            &mut vad,
+            &hub,
+            &Arc::new(RwLock::new(VoiceUiState::default())),
+            &Arc::new(AtomicBool::new(true)),
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(RwLock::new(String::new())),
+            &mpsc::channel().1,
+            &mut None,
+            true,
+            &rx,
+            false,
+            &ContextSpeechCorrector::new(),
+            &mut SpeakerVerifier::new(false, 0.7, None),
+            &feedback,
+            || heard_back,
+        )?;
+        let mut said = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.is_user_intent() {
+                said.push(event.text);
+            }
+        }
+        println!("{heard_back:?}: heard {said:?}, still speaking {}", feedback.is_speaking());
+        match heard_back {
+            ReplyEcho::Audible => assert!(said.is_empty() && feedback.is_speaking()),
+            _ => assert!(!said.is_empty() && !feedback.is_speaking()),
+        }
     }
     Ok(())
 }

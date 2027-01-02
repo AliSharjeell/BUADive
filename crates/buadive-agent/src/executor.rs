@@ -12,6 +12,7 @@ use buadive_cursor::{
     wait_for_visual_transition, wait_for_visual_transition_cancellable,
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction, shell_covering,
+    arrange_windows, snap_window, Layout, Monitor, Side,
 };
 use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
@@ -64,6 +65,41 @@ pub struct ExecutedAction {
     pub new_snapshot: Option<UiSnapshot>,
     pub attached_image: Option<ChatImage>,
     pub aborted_by_user: bool,
+}
+
+impl ExecutedAction {
+    /// A result from work done outside the executor, such as the local driver.
+    pub(crate) fn from_local(
+        tool: &str,
+        summary: String,
+        output: String,
+        elapsed: Duration,
+        observed_effect: bool,
+        new_snapshot: Option<UiSnapshot>,
+    ) -> Self {
+        Self {
+            watch_matched: None,
+            #[cfg(target_os = "linux")]
+            opened_fallback: false,
+            tool: tool.into(),
+            summary,
+            output,
+            duration_ms: elapsed.as_millis() as u64,
+            dispatched_at_offset_ms: 0,
+            observation_ms: 0,
+            observed_effect,
+            cv_checked: false,
+            #[cfg(target_os = "linux")]
+            settled_visual_change: false,
+            uia_full_snapshots: usize::from(new_snapshot.is_some()),
+            image_meta: None,
+            scroll_panel_rect: None,
+            scroll_point: None,
+            new_snapshot,
+            attached_image: None,
+            aborted_by_user: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +209,8 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "drag" => "Dragging",
         "drag_drop" => "Dragging and dropping",
         "hold_key" => "Holding key",
+        "play" => "Playing",
+        "drive" => "Filling in",
         "relative_move" => "Moving pointer",
         "clipboard_copy_files" => "Copying files",
         "clipboard_read" => "Reading clipboard",
@@ -329,6 +367,11 @@ impl ToolExecutor {
             check_cancel()
         };
         check_cancel()?;
+        // A drag, a held key or a drawing ends early when the user stops the task or
+        // changes their mind, as the agent loop cannot step in while input is being sent.
+        let redirects = cancel_hub.as_ref().map_or(0, SteeringHub::redirect_epoch);
+        let interrupted = || interrupted()
+            || cancel_hub.as_ref().is_some_and(|hub| hub.redirect_epoch() != redirects);
         let started = Instant::now();
         let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
         let cursor = {
@@ -886,6 +929,62 @@ impl ToolExecutor {
                     .join("\n");
             }
 
+            // Placing a window is one native call, not drags or Win+arrow presses.
+            "window_control" if matches!(args["action"].as_str(), Some("snap" | "monitor" | "arrange")) => {
+                let text = |key: &str| match args.get(key) {
+                    Some(Value::String(s)) => s.trim().to_string(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => String::new(),
+                };
+                let action = args["action"].as_str().unwrap_or_default();
+                let monitor = match text("monitor") {
+                    m if m.is_empty() => None,
+                    m => Some(Monitor::parse(&m).ok_or_else(|| anyhow!("monitor is next, previous or a number, not '{m}'"))?),
+                };
+                if action == "arrange" {
+                    let titles: Vec<String> = args["windows"].as_array().into_iter().flatten()
+                        .filter_map(Value::as_str)
+                        .map(|t| t.trim().to_ascii_lowercase())
+                        .collect();
+                    anyhow::ensure!((2..=6).contains(&titles.len()), "arrange needs 'windows': the titles of 2 to 6 windows");
+                    // An app opened by the step before may still be showing its window.
+                    let deadline = Instant::now() + Duration::from_millis(2_500);
+                    let windows = loop {
+                        match match_windows(&self.uia.list_windows().await?, &titles) {
+                            Ok(windows) => break windows,
+                            Err(missing) if Instant::now() >= deadline || cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) => {
+                                return Err(anyhow!("no open window matching '{missing}'"));
+                            }
+                            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                        }
+                    };
+                    output = arrange_windows(&windows, Layout::parse(&text("layout")), monitor)?;
+                    summary = format!("Arranged {} windows", windows.len());
+                } else {
+                    let side = match text("side") {
+                        s if s.is_empty() => None,
+                        s => Some(Side::parse(&s).ok_or_else(|| anyhow!("side is left, right, top, bottom, a corner, center or full, not '{s}'"))?),
+                    };
+                    let monitor = monitor.or((action == "monitor").then_some(Monitor::Next));
+                    anyhow::ensure!(side.is_some() || monitor.is_some(), "snap needs a 'side' or a 'monitor'");
+                    let title = text("title").to_ascii_lowercase();
+                    let open = self.uia.list_windows().await?;
+                    let target = if title.is_empty() {
+                        open.iter()
+                            .find(|w| w.is_foreground && !buadive_uia::is_self_window(w))
+                            .map(|w| w.hwnd)
+                            .or_else(|| last_snap.map(|s| s.window.hwnd).filter(|&h| h != 0))
+                    } else {
+                        match_windows(&open, std::slice::from_ref(&title)).ok().map(|w| w[0])
+                    };
+                    let target = target.ok_or_else(|| anyhow!("no open window matching '{title}'"))?;
+                    output = snap_window(target, side, monitor)?;
+                    summary = "Placed the window".into();
+                }
+                need_dom_refresh = true;
+                settle_ms = 24;
+            }
+
             #[cfg(target_os = "linux")]
             "window_control"
                 if !matches!(
@@ -935,10 +1034,7 @@ impl ToolExecutor {
                     action_str.to_ascii_lowercase().as_str(),
                     "minimize" | "close"
                 );
-                let is_generic_browser = matches!(
-                    title_q.as_str(),
-                    "browser" | "my browser" | "the browser" | "web browser"
-                );
+                let is_generic_browser = is_generic_browser_query(&title_q);
                 let wins = self.uia.list_windows().await?;
                 let target_opt = if title_q.is_empty() {
                     wins.into_iter().find(|w| w.is_foreground).or_else(|| {
@@ -1750,11 +1846,10 @@ impl ToolExecutor {
                         .map(EaseCurve::from_str_loose)
                         .unwrap_or_default(),
                     relative: req.relative,
+                    quick: false,
                 };
                 cue(Some((req.fx, req.fy)), &format!("{} drag", req.button.label()), false)?;
-                let res = mouse_drag_cancellable(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor, || {
-                    interrupted()
-                });
+                let res = mouse_drag_cancellable(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor, &interrupted);
                 if res.is_err() {
                     let _ = emergency_release_all_inputs();
                 }
@@ -1780,14 +1875,56 @@ impl ToolExecutor {
                     .unwrap_or(300)
                     .clamp(20, 5000);
                 summary = format!("Holding '{}' ({}ms)", key, duration_ms);
-                let res = hold_key(window, key, duration_ms, || {
-                    interrupted()
-                });
+                let res = hold_key(window, key, duration_ms, &interrupted);
                 if res.is_err() {
                     let _ = emergency_release_all_inputs();
                 }
                 let held_ms = res?;
                 output = format!("Held '{}' for {}ms and released cleanly.", key, held_ms);
+                need_dom_refresh = true;
+                settle_ms = 20;
+            }
+
+            "play" => {
+                let script = args.get("script").and_then(Value::as_str).unwrap_or("").trim();
+                anyhow::ensure!(!script.is_empty(), "play requires a non-empty 'script'");
+                let seconds = args.get("seconds").and_then(Value::as_u64).unwrap_or(20).clamp(1, 180);
+                let area = *self.last_shot.lock();
+                let report = crate::play::on_desktop(
+                    script.to_string(),
+                    seconds,
+                    area,
+                    last_snap,
+                    !independent,
+                    cancel_hub.clone(),
+                )
+                .await?;
+                summary = format!("Played {:.0}s", report.elapsed.as_secs_f64());
+                output = report.to_string();
+                // The game as play left it, so the model judges it without another step.
+                let resolution = if area.is_some_and(|a| a.img_width.max(a.img_height) > 854) { ScreenResolution::P720 } else { ScreenResolution::P480 };
+                let region = area.map(|a| ScreenshotScope::Region { left: a.orig_left, top: a.orig_top, width: a.orig_width, height: a.orig_height });
+                if let Some(Ok(shot)) = region.map(|region| capture_screenshot(resolution, region, &[])) {
+                    *self.last_shot.lock() = Some(ShotTransform {
+                        orig_left: shot.orig_left,
+                        orig_top: shot.orig_top,
+                        orig_width: shot.orig_width,
+                        orig_height: shot.orig_height,
+                        img_width: shot.img_width as i32,
+                        img_height: shot.img_height as i32,
+                    });
+                    output.push_str(&format!("\nThe picture ({}x{}) is the game now; play uses its pixels.", shot.img_width, shot.img_height));
+                    image_meta = Some(ExecutedImageMeta {
+                        #[cfg(target_os = "linux")]
+                        progress_frame: shot.progress_frame,
+                        width: shot.img_width,
+                        height: shot.img_height,
+                        encode_ms: 0,
+                        encoded_bytes: shot.base64_data.len() as u64,
+                        is_snippet: false,
+                    });
+                    attached_image = Some(ChatImage { mime_type: shot.mime_type, base64_data: shot.base64_data });
+                }
                 need_dom_refresh = true;
                 settle_ms = 20;
             }
@@ -1807,9 +1944,7 @@ impl ToolExecutor {
                     .map(EaseCurve::from_str_loose)
                     .unwrap_or(EaseCurve::EaseInOut);
                 summary = format!("Moving pointer ({:+},{:+})", dx, dy);
-                relative_move(window, dx, dy, duration_ms, easing, || {
-                    interrupted()
-                })?;
+                relative_move(window, dx, dy, duration_ms, easing, &interrupted)?;
                 output = format!("Moved pointer relatively by ({:+},{:+}) over {}ms.", dx, dy, duration_ms);
                 need_dom_refresh = false;
                 settle_ms = 16;
@@ -2050,8 +2185,7 @@ impl ToolExecutor {
                 summary = format!("Drawing {} stroke(s)", strokes.len());
                 cue(strokes.iter().flatten().next().copied(), "Drawing", false)?;
                 let browser = last_snap.is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
-                let drawn = draw_paced(window, &strokes, smooth, cursor, browser,
-                    || interrupted())?;
+                let drawn = draw_paced(window, &strokes, smooth, cursor, browser, &interrupted)?;
                 output = format!("Drew {} smooth stroke(s) on canvas.", drawn);
                 need_dom_refresh = true;
                 settle_ms = 24;
@@ -3899,6 +4033,35 @@ fn window_matches_query(w: &WindowInfo, query_low: &str) -> bool {
     false
 }
 
+fn is_generic_browser_query(q: &str) -> bool {
+    matches!(q, "browser" | "my browser" | "the browser" | "web browser")
+}
+
+/// The window each lowercase title names, none used twice; `Err` is the first without one.
+fn match_windows(open: &[WindowInfo], titles: &[String]) -> std::result::Result<Vec<isize>, String> {
+    let mut chosen: Vec<isize> = Vec::new();
+    for title in titles {
+        let mut free = open.iter().filter(|w| !buadive_uia::is_self_window(w) && !chosen.contains(&w.hwnd));
+        let window = if is_generic_browser_query(title) {
+            best_browser_window(free.cloned().collect()).map(|w| w.hwnd)
+        } else {
+            free.find(|w| window_matches_query(w, title)).map(|w| w.hwnd)
+        };
+        chosen.push(window.ok_or_else(|| title.clone())?);
+    }
+    Ok(chosen)
+}
+
+#[test]
+fn arranged_windows_are_matched_once_each() {
+    let window = |hwnd, title: &str| WindowInfo { hwnd, title: title.into(), process_name: "notepad.exe".into(), ..Default::default() };
+    let open = [window(1, "a.txt - Notepad"), window(2, "b.txt - Notepad")];
+    let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(match_windows(&open, &names(&["notepad", "notepad"])), Ok(vec![1, 2]));
+    assert_eq!(match_windows(&open, &names(&["b.txt", "notepad"])), Ok(vec![2, 1]));
+    assert_eq!(match_windows(&open, &names(&["notepad", "paint"])), Err("paint".into()));
+}
+
 fn unique_open_label(wins: &[WindowInfo], query_low: &str) -> Option<WindowInfo> {
     let mut matches = wins.iter().filter(|w| {
         let proc = w.process_name.to_ascii_lowercase();
@@ -4853,7 +5016,14 @@ fn text_matches_needle(haystack: &str, needle: &str) -> bool {
         }
         return false;
     }
-    h.contains(&n)
+    if h.contains(&n) {
+        return true;
+    }
+    // A phrase's punctuation doesn't decide it: "RVT3672 landed, runway 1L" was watched for
+    // while the page said "RVT3672 landed runway 1L".
+    let words = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let wanted = words(&n);
+    wanted.len() > 1 && words(&h).windows(wanted.len()).any(|found| found == wanted)
 }
 
 /// A plain wait this long is waiting for something to happen, not for an
@@ -5885,6 +6055,11 @@ mod tests {
         )
         .unwrap();
         assert!(eval_dom_watch_predicate(&spec_multi, &sf_snap, Some(&s1)).is_some());
+
+        // 7. A phrase matches whatever its punctuation, by whole words
+        assert!(text_matches_needle("RVT3672 landed runway 1L", "RVT3672 landed, runway 1L"));
+        assert!(!text_matches_needle("RVT3672 landed runway 1R", "RVT3672 landed, runway 1L"));
+        assert!(!text_matches_needle("Loading complete", "Loading..."));
     }
 
     #[test]

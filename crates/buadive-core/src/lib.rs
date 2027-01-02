@@ -24,7 +24,7 @@ pub use network::{
     detect_quota_or_rate_limit, diagnose_provider_error, diagnose_slow_turn, FailureDiagnosis,
     NetworkMonitor, NetworkSnapshot, NetworkStatus,
 };
-pub use steer::{ControlPriority, SteerEvent, SteerSignal, SteerSource, SteeringHub};
+pub use steer::{is_correction, ControlPriority, SteerEvent, SteerSignal, SteerSource, SteeringHub};
 pub use trace::{
     fnv1a_64, AttemptOutcome, AttemptSpan, CorrelationIds, ImageSourceKind, ImageTelemetry,
     LatencyStats, RunMetrics, RunTrace, TraceEvent, TraceEventKind, TraceStore, VerificationState,
