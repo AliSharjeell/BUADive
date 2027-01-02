@@ -118,7 +118,7 @@ Keys are stored in Windows Credential Manager, macOS Keychain or a Linux Secret 
 
 | Option | What it does |
 | --- | --- |
-| “Open Downloads” | The [local command router](crates/buadive-agent/src/local.rs) recognizes a clear destination and opens it locally after the model check. |
+| “Open Downloads” | The [local command router](crates/buadive-agent/src/decision/local.rs) recognizes a clear destination and opens it locally after the model check. |
 | “Select the Save button” | [Windows UI Automation](crates/buadive-uia/src/types.rs) gives the model a compact, DOM-like list of controls with short IDs, positions, state and supported actions. Rust can invoke the control directly. |
 | “Wait until Uploading disappears” | [Semantic waits](crates/buadive-agent/src/executor.rs) check a specific element, value or phrase locally. The model can move on as soon as the condition is observed, without spending turns asking if the screen changed. |
 | “Draw a house with a red roof” | The [agent loop](crates/buadive-agent/src/harness.rs) batches drawing commands, skips redundant checks between strokes, then sends a 360p verification frame so the model can spot and repair mistakes. |
@@ -135,7 +135,10 @@ Open **Settings → Voice → Voice and pointer**. Point at a button, label or w
 - **Read replies aloud** is off by default. On Windows x64, choose **Install and enable** for the local English Piper Lessac voice and runtime (86 MB download). During playback, speech recognition uses the mic for local controls even when wake is off. Say **“quiet”** or **“shush”**, or click the stop button next to **Reading aloud**. This leaves the answer visible. If your speakers drown out your voice, try headphones.
 - **Read at your own pace.** The notch keeps the latest reply visible. On Windows, click the notch text area and press **Up Arrow** to reopen a hidden reply or look back at the preceding reply. **Down Arrow** returns to the newer reply or closes the drawer. Your draft stays untouched. Use **Previous** and **Next** on long answers. Click **Hide**, type **“hide the output”**, or say **“done reading”** while listening or in wake standby. This dismisses the reply.
 
-### Interrupt a task and come back to it
+### Speed settings
+
+| Setting | What it does |
+| --- | --- |
 | **Ultra-fast mode** | Less reasoning, no cursor glide, early navigation |
 | **Real-time mode** | No cursor glide, and actions start while the model is still replying |
 | **Codex Fast** (`--fast`) | Priority processing on supported Codex models. Can use more credits |
